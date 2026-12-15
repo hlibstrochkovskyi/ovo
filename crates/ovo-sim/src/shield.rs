@@ -92,7 +92,10 @@ pub fn filter_command(
             .get(forklifts.carried_pallet[oi])
             .map(|r| &world.pallets[r.archetype_idx as usize]);
         let oc = inflate_obb(o_spec.chassis_obb(o_pose), cfg.dynamic_margin_m);
-        let of = inflate_obb(forklift_front_obb(o_spec, o_pose, o_carried), cfg.dynamic_margin_m);
+        let of = inflate_obb(
+            forklift_front_obb(o_spec, o_pose, o_carried),
+            cfg.dynamic_margin_m,
+        );
         nearby.push((oc, of));
     });
 
@@ -184,10 +187,10 @@ fn evaluate_rollout(
     static_margin: f32,
     nearby: &[(Obb2, Obb2)],
 ) -> (bool, u16, f32) {
-    let v_max = init_state.v_rear.abs().max(cmd.target_v_rear.abs());
+    let v_max = init_state.v_rear.abs() + spec.max_accel_mps2 * dt;
     let t_stop = (v_max / spec.max_decel_mps2.max(0.5)) + cfg.lookahead_extra_s;
     let steps = cfg.rollout_steps.max(2) as usize;
-    let step_dt = (t_stop / steps as f32).max(dt);
+    let brake_dt = (t_stop / (steps - 1) as f32).max(dt);
 
     let mut cur = init_state;
     let mut min_clr = f32::INFINITY;
@@ -204,7 +207,13 @@ fn evaluate_rollout(
                 emergency_stop: false,
             }
         };
-        let out = step_kinematics(spec, cur, step_cmd, load_mass_kg, step_dt);
+        let out = step_kinematics(
+            spec,
+            cur,
+            step_cmd,
+            load_mass_kg,
+            if s == 0 { dt } else { brake_dt },
+        );
         cur = out.next;
 
         let chassis = spec.chassis_obb(cur.pose);

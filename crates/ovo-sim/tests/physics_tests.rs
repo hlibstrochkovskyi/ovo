@@ -1,6 +1,6 @@
 use ovo_schema::compiler::compile_layout;
 use ovo_schema::generator::{MegaWarehouseConfig, driving_school_spec, mega_warehouse_spec};
-use ovo_schema::spec::{PalletSpec, VelocityClass, VehicleSpec, WheelConfig};
+use ovo_schema::spec::{PalletSpec, VehicleSpec, VelocityClass, WheelConfig};
 use ovo_sim::collision::{
     CollisionKind, CollisionQuery, SimView, cast_virtual_lidar, check_forklift_collision,
 };
@@ -84,7 +84,17 @@ fn elevated_mast_limits_speed_and_hydraulic_lift_draws_energy() {
         emergency_stop: false,
     };
     for _ in 0..40 {
-        s_low = step_kinematics(&spec, s_low, ControlCmd { target_mast_h: 0.15, ..cmd }, 1000.0, 0.05).next;
+        s_low = step_kinematics(
+            &spec,
+            s_low,
+            ControlCmd {
+                target_mast_h: 0.15,
+                ..cmd
+            },
+            1000.0,
+            0.05,
+        )
+        .next;
         s_high = step_kinematics(&spec, s_high, cmd, 1000.0, 0.05).next;
     }
     assert!(s_low.v_front > 2.5);
@@ -148,7 +158,12 @@ fn safety_shield_prevents_wall_collision_when_enabled() {
     }
     assert_eq!(eng_on.total_collisions, 0);
     assert!(eng_on.total_shield_interventions > 0);
-    assert!(eng_on.traces.count_by_severity(TraceSeverity::ShieldIntervention) > 0);
+    assert!(
+        eng_on
+            .traces
+            .count_by_severity(TraceSeverity::ShieldIntervention)
+            > 0
+    );
 
     let mut cfg_off = SimConfig::default();
     cfg_off.shield.enabled = false;
@@ -169,7 +184,9 @@ fn pallet_engagement_and_two_layer_bay_collision() {
         .rack_slot_ids
         .iter()
         .copied()
-        .find(|&sid| world.slots.level_index[sid.index()] == 0 && world.slots.slot_in_bay[sid.index()] == 1)
+        .find(|&sid| {
+            world.slots.level_index[sid.index()] == 0 && world.slots.slot_in_bay[sid.index()] == 1
+        })
         .unwrap();
     let neighbor_slot = world
         .slots
@@ -183,9 +200,13 @@ fn pallet_engagement_and_two_layer_bay_collision() {
         })
         .unwrap();
 
-    let p_target = eng.pallets.spawn(0, 101, 650.0, VelocityClass::A, target_slot, 0);
+    let p_target = eng
+        .pallets
+        .spawn(0, 101, 650.0, VelocityClass::A, target_slot, 0);
     eng.slots.commit_place(target_slot, p_target);
-    let p_neighbor = eng.pallets.spawn(0, 102, 700.0, VelocityClass::B, neighbor_slot, 0);
+    let p_neighbor = eng
+        .pallets
+        .spawn(0, 102, 700.0, VelocityClass::B, neighbor_slot, 0);
     eng.slots.commit_place(neighbor_slot, p_neighbor);
 
     let v_spec = &world.vehicles[0];
@@ -219,7 +240,8 @@ fn pallet_engagement_and_two_layer_bay_collision() {
     );
     assert_eq!(clean_check.kind, CollisionKind::None);
 
-    let shifted_pose = ovo_schema::geom::Pose2D::new(dock_pose.x - 0.55, dock_pose.y, dock_pose.yaw);
+    let shifted_pose =
+        ovo_schema::geom::Pose2D::new(dock_pose.x - 0.55, dock_pose.y, dock_pose.yaw);
     let neighbor_hit = check_forklift_collision(
         view,
         CollisionQuery {
@@ -233,10 +255,16 @@ fn pallet_engagement_and_two_layer_bay_collision() {
     assert_eq!(neighbor_hit.kind, CollisionKind::NeighborPallet);
 
     eng.forklifts.x[0] = dock_pose.x + 0.30;
-    assert_eq!(eng.try_pick_pallet(0, target_slot), EngagementOutcome::Misaligned);
+    assert_eq!(
+        eng.try_pick_pallet(0, target_slot),
+        EngagementOutcome::Misaligned
+    );
 
     eng.forklifts.x[0] = dock_pose.x;
-    assert_eq!(eng.try_pick_pallet(0, target_slot), EngagementOutcome::Success);
+    assert_eq!(
+        eng.try_pick_pallet(0, target_slot),
+        EngagementOutcome::Success
+    );
     assert_eq!(eng.forklifts.carried_pallet[0], p_target);
 
     let view2 = SimView {
@@ -308,4 +336,41 @@ fn mega_fleet_parallel_and_sequential_are_bit_identical() {
         par_ms,
         par_ms / 100.0
     );
+}
+
+#[test]
+fn opposing_moves_cannot_commit_overlapping_forks() {
+    use ovo_schema::geom::Pose2D;
+    let mut spec = driving_school_spec(4.2);
+    spec.fleet[0].count = 2;
+    spec.fleet[0].explicit_spawns = vec![
+        Pose2D::new(8.0, 8.0, 0.0),
+        Pose2D::new(11.25, 8.0, std::f32::consts::PI),
+    ];
+    let world = Arc::new(compile_layout(&spec).unwrap());
+    let mut engine = SimEngine::new(world, SimConfig::default());
+    engine.config.shield.enabled = false;
+    engine.forklifts.v_rear.fill(3.0);
+    engine.forklifts.v_front.fill(3.0);
+    let initial = engine.forklifts.x.clone();
+    engine.step_physics(
+        &[ControlCmd {
+            target_v_rear: 3.0,
+            ..Default::default()
+        }; 2],
+    );
+    assert_eq!(engine.total_collisions, 2);
+    assert_eq!(engine.forklifts.x, initial);
+}
+
+#[test]
+fn high_steer_cannot_increase_the_speed_limit() {
+    use ovo_sim::kinematics::stability_speed_cap;
+    let spec = VehicleSpec::default_counterbalance_electric();
+    let mut previous = f32::INFINITY;
+    for angle in 0..=90 {
+        let cap = stability_speed_cap(&spec, (angle as f32).to_radians(), 0.15, 850.0, false);
+        assert!(cap <= previous);
+        previous = cap;
+    }
 }

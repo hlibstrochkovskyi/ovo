@@ -129,7 +129,8 @@ impl WarehouseSimulation {
             let active_tid = self.wms.active_task_by_forklift[i];
             if !active_tid.is_valid() {
                 let pos = self.engine.forklifts.pose(i).position();
-                let spec = &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
+                let spec =
+                    &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
                 let soc = self.engine.forklifts.soc(&self.engine.world, i);
 
                 self.wms.build_dispatch_candidates(
@@ -216,7 +217,8 @@ impl WarehouseSimulation {
                 if let Some(next_node) = plan.next_base_node() {
                     let p = self.engine.world.topology.nodes[next_node.index()].pos;
                     if self.engine.forklifts.pose(i).position().distance(p) < 1.1 {
-                        self.traffic.advance_cursor(&self.engine.world.topology, fid);
+                        self.traffic
+                            .advance_cursor(&self.engine.world.topology, fid);
                     }
                 } else if !plan.is_finished() {
                     let mut p = self.traffic.routes[i].take().unwrap();
@@ -305,11 +307,12 @@ impl WarehouseSimulation {
                     let yaw_ok = angle_diff(dock.yaw, pose.yaw).abs() < 0.14;
                     let z_ok = (self.engine.forklifts.mast_h[i] - slot_z).abs() < 0.06;
                     if near_pre && yaw_ok && z_ok {
-                        self.engine.forklifts.dock_phase[i] = if self.engine.forklifts.carried_pallet[i].is_valid() {
-                            DockPhase::DropPosition
-                        } else {
-                            DockPhase::InsertForks
-                        };
+                        self.engine.forklifts.dock_phase[i] =
+                            if self.engine.forklifts.carried_pallet[i].is_valid() {
+                                DockPhase::DropPosition
+                            } else {
+                                DockPhase::InsertForks
+                            };
                     }
                 }
                 DockPhase::InsertForks => {
@@ -401,19 +404,27 @@ impl WarehouseSimulation {
             };
             *cmd = pilot.compute_command(view, i, routes[i].as_ref(), task, dt);
             if let (Some(task), Some(route)) = (task, &routes[i])
-                && route.cursor == 0 && route.nodes.len() > 1
-                && view.world.topology.nodes[route.nodes[0].index()].kind == ovo_schema::topology::NodeKind::ParkingApproach
+                && route.cursor == 0
+                && route.nodes.len() > 1
+                && view.world.topology.nodes[route.nodes[0].index()].kind
+                    == ovo_schema::topology::NodeKind::ParkingApproach
             {
                 let exit = view.world.topology.nodes[route.nodes[1].index()].pos;
                 let spec = &view.world.vehicles[view.forklifts.archetype_idx[i] as usize];
                 let r = spec.max_bounding_radius_m(None);
                 view.spatial.query_radius(exit, 2.0 * r + 0.5, |other| {
                     let j = other as usize;
-                    if i == j { return; }
-                    let Some(other_task) = wms.tasks.get(wms.active_task_by_forklift[j].index()) else { return; };
+                    if i == j {
+                        return;
+                    }
+                    let Some(other_task) = wms.tasks.get(wms.active_task_by_forklift[j].index())
+                    else {
+                        return;
+                    };
                     let pos = view.forklifts.pose(j).position();
                     if (other_task.started_tick, j) < (task.started_tick, i)
-                        && pos.distance(exit) < 2.0 * r + 0.5 {
+                        && pos.distance(exit) < 2.0 * r + 0.5
+                    {
                         cmd.target_v_rear = 0.0;
                         cmd.target_steer_rad = 0.0;
                     }

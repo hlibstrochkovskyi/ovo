@@ -1,5 +1,6 @@
 use crate::collision::{
     CollisionCheckResult, CollisionKind, CollisionQuery, SimView, check_forklift_collision,
+    forklift_front_obb,
 };
 use crate::kinematics::{ControlCmd, KinematicState, KinematicStepOut, step_kinematics};
 use crate::shield::{SafetyShieldConfig, ShieldOutcome, filter_command};
@@ -170,15 +171,7 @@ impl SimEngine {
                 intervened,
                 reason_code,
                 ..
-            } = filter_command(
-                &cfg.shield,
-                view,
-                i,
-                cur_state,
-                raw_cmd,
-                load_mass,
-                cfg.dt,
-            );
+            } = filter_command(&cfg.shield, view, i, cur_state, raw_cmd, load_mass, cfg.dt);
 
             let kin = step_kinematics(spec, cur_state, safe_cmd, load_mass, cfg.dt);
             let collision = check_forklift_collision(
@@ -209,6 +202,10 @@ impl SimEngine {
             for (i, slot) in self.scratch.iter_mut().enumerate() {
                 compute_one(i, slot);
             }
+        }
+
+        if n > 1 {
+            self.resolve_simultaneous_moves();
         }
 
         let dt = self.config.dt;
@@ -287,6 +284,61 @@ impl SimEngine {
 
         self.spatial.rebuild(&self.forklifts.x, &self.forklifts.y);
         self.tick += 1;
+    }
+
+    fn resolve_simultaneous_moves(&mut self) {
+        let fleet = &self.forklifts;
+        let shapes = |i: usize, pose: Pose2D| {
+            let spec = &self.world.vehicles[fleet.archetype_idx[i] as usize];
+            let load = self
+                .pallets
+                .get(fleet.carried_pallet[i])
+                .map(|r| &self.world.pallets[r.archetype_idx as usize]);
+            [spec.chassis_obb(pose), forklift_front_obb(spec, pose, load)]
+        };
+        let reach = self
+            .scratch
+            .iter()
+            .enumerate()
+            .map(|(i, step)| {
+                let spec = &self.world.vehicles[fleet.archetype_idx[i] as usize];
+                let load = self
+                    .pallets
+                    .get(fleet.carried_pallet[i])
+                    .map(|r| &self.world.pallets[r.archetype_idx as usize]);
+                spec.max_bounding_radius_m(load) + step.kin.distance_traveled_m
+            })
+            .fold(0.0, f32::max);
+
+        for i in 0..self.scratch.len() {
+            if self.scratch[i].collision.kind != CollisionKind::None {
+                continue;
+            }
+            let pose = self.scratch[i].kin.next.pose;
+            let bodies = shapes(i, pose);
+            self.spatial
+                .query_radius(pose.position(), 2.0 * reach, |other| {
+                    let j = other as usize;
+                    if j <= i || self.scratch[j].collision.kind != CollisionKind::None {
+                        return;
+                    }
+                    let next = self.scratch[j].kin.next.pose;
+                    if pose.position().distance_sq(next.position()) > 4.0 * reach * reach {
+                        return;
+                    }
+                    let neighbors = shapes(j, next);
+                    if bodies
+                        .iter()
+                        .any(|a| neighbors.iter().any(|&b| a.intersects_obb(b)))
+                    {
+                        for (agent, partner) in [(i, j), (j, i)] {
+                            self.scratch[agent].collision.kind = CollisionKind::Forklift;
+                            self.scratch[agent].collision.other_forklift =
+                                ForkliftId::new(partner as u32);
+                        }
+                    }
+                });
+        }
     }
 
     pub fn try_pick_pallet(&mut self, agent_idx: usize, slot: SlotId) -> EngagementOutcome {
@@ -466,7 +518,12 @@ impl SimEngine {
     }
 }
 
-pub fn ideal_dock_pose(world: &CompiledWorld, vehicle: &ovo_schema::spec::VehicleSpec, slot: SlotId, pallet_length_m: f32) -> Pose2D {
+pub fn ideal_dock_pose(
+    world: &CompiledWorld,
+    vehicle: &ovo_schema::spec::VehicleSpec,
+    slot: SlotId,
+    pallet_length_m: f32,
+) -> Pose2D {
     let s_pose = world.slots.pose(slot);
     let back = Vec2::new(-(vehicle.front_overhang_m + 0.5 * pallet_length_m), 0.0);
     let p = s_pose.to_world(back);

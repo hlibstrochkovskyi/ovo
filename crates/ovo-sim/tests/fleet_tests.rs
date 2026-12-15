@@ -39,10 +39,26 @@ fn sipp_aisle_split_point_allows_opposite_end_entry() {
     let bay_high = aisle.bay_nodes[aisle.bay_nodes.len() - 2];
 
     let p1 = coord
-        .plan_sipp_route(&world, ForkliftId::new(0), aisle.gate_south, bay_low, 0.0, 3.0, 15.0)
+        .plan_sipp_route(
+            &world,
+            ForkliftId::new(0),
+            aisle.gate_south,
+            bay_low,
+            0.0,
+            3.0,
+            15.0,
+        )
         .unwrap();
     let p2 = coord
-        .plan_sipp_route(&world, ForkliftId::new(1), aisle.gate_north, bay_high, 0.0, 3.0, 15.0)
+        .plan_sipp_route(
+            &world,
+            ForkliftId::new(1),
+            aisle.gate_north,
+            bay_high,
+            0.0,
+            3.0,
+            15.0,
+        )
         .unwrap();
 
     assert!(
@@ -146,10 +162,18 @@ fn full_simulation_explicit_commands_and_hot_swap() {
         odo,
         sim.engine.total_collisions,
         sim.engine.total_shield_interventions,
-        sim.wms.active_task_by_forklift.iter().filter(|t| t.is_valid()).count()
+        sim.wms
+            .active_task_by_forklift
+            .iter()
+            .filter(|t| t.is_valid())
+            .count()
     );
     assert_eq!(sim.engine.total_collisions, 0);
-    assert!(sim.engine.forklifts.odometer_empty_m[..2].iter().all(|d| *d > 1.0));
+    assert!(
+        sim.engine.forklifts.odometer_empty_m[..2]
+            .iter()
+            .all(|d| *d > 1.0)
+    );
     assert!(odo > 5.0);
 }
 

@@ -93,7 +93,7 @@ pub fn stability_speed_cap(
 
     let load_ratio = (load_mass_kg / spec.max_payload_kg.max(1.0)).clamp(0.0, 1.0);
     let a_lat_max = spec.base_lateral_accel_mps2 / (1.0 + 0.55 * mast_h + 0.35 * load_ratio);
-    let sin2d = sin_f32(2.0 * steer_rad).abs();
+    let sin2d = sin_f32(2.0 * steer_rad.abs().min(std::f32::consts::FRAC_PI_4));
     let lat_v = if sin2d > 1e-4 {
         sqrt_f32((2.0 * spec.wheelbase_m * a_lat_max) / sin2d)
     } else {
@@ -187,9 +187,8 @@ pub fn step_kinematics(
         p_rolling / spec.drive_efficiency.max(0.1) + p_mech * spec.regen_efficiency
     };
     let lift_rate = (dh / dt.max(1e-4)).max(0.0);
-    let p_hyd =
-        ((spec.carriage_mass_kg + load_mass_kg) * GRAVITY_MPS2 * lift_rate)
-            / spec.hydraulic_efficiency.max(0.1);
+    let p_hyd = ((spec.carriage_mass_kg + load_mass_kg) * GRAVITY_MPS2 * lift_rate)
+        / spec.hydraulic_efficiency.max(0.1);
     let p_total = (spec.idle_power_w + p_traction + p_hyd).max(0.0);
     let energy_used_wh = p_total * dt / 3600.0;
     let battery_wh = (state.battery_wh - energy_used_wh).clamp(0.0, spec.battery_capacity_wh);
