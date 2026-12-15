@@ -358,7 +358,7 @@ impl WarehouseSimulation {
                 }
                 DockPhase::ApproachAlign => {
                     let near_pre = pose.position().distance(pre) < 0.35;
-                    let yaw_ok = angle_diff(dock.yaw, pose.yaw).abs() < 0.14;
+                    let yaw_ok = angle_diff(dock.yaw, pose.yaw).abs() < 0.055;
                     let z_ok = (self.engine.forklifts.mast_h[i] - slot_z).abs() < 0.06;
                     if near_pre && yaw_ok && z_ok {
                         self.engine.forklifts.dock_phase[i] =
@@ -525,6 +525,18 @@ impl WarehouseSimulation {
         let pos = self.engine.forklifts.pose(agent_idx).position();
         let Some(start) = self.engine.world.topology.nearest_node(pos) else {
             return;
+        };
+        let graph = &self.engine.world.topology;
+        let goal_aisle = graph.nodes[goal.index()].aisle_id;
+        let start = if goal_aisle.is_valid() && graph.nodes[start.index()].aisle_id != goal_aisle {
+            let origin = graph.nodes[start.index()].pos;
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.aisle_id == goal_aisle && n.pos.distance_sq(origin) < 1e-6)
+                .map_or(start, |n| n.id)
+        } else {
+            start
         };
         let fid = ForkliftId::new(agent_idx as u32);
         let plan = self.traffic.plan_sipp_route(

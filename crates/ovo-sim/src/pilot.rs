@@ -120,7 +120,7 @@ pub fn follow_corridor(
 
     let local = pose.to_local(target);
     let angle_err = atan2_f32(local.y, local.x);
-    if angle_err.abs() > 2.2 && dist_to_stop < 4.5 {
+    if angle_err.abs() > 2.2 {
         return follow_pose_rear_steer(spec, pose, target, desired_v.min(1.2), true);
     }
 
@@ -461,7 +461,37 @@ impl MotionPilot for DeterministicPilot {
                 let dock = ideal_dock_pose(world, spec, target_slot, p_len);
                 let pre = dock.to_world(Vec2::new(-(p_len + 0.45), 0.0));
                 let slot_z = world.slots.pos_z[target_slot.index()];
-                let (v, s) = follow_pose_rear_steer(spec, pose, pre, 1.0, true);
+                let yaw_err = angle_diff(dock.yaw, pose.yaw);
+                let dist = pose.position().distance(pre);
+                let (v, s) = if (dist < 0.18
+                    || (dist < 0.65
+                        && forklifts.steer[agent_idx].abs() > 0.8 * spec.max_steer_rad()))
+                    && yaw_err.abs() > 0.03
+                {
+                    let turn = spec.max_steer_rad();
+                    let radius = spec.inner_pivot_offset_m();
+                    let (sn, cs) = sincos_f32(yaw_err);
+                    let arc = Vec2::new(sn, 1.0 - cs).scale(radius * yaw_err.signum());
+                    let to_pre = pose.to_local(pre);
+                    let current = forklifts.steer[agent_idx];
+                    let direction = if current.abs() > 0.8 * turn {
+                        -(current * yaw_err).signum()
+                    } else if to_pre.dot(arc) < -0.01 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let steer = -direction * yaw_err.signum() * turn;
+                    let aligned = (current - steer).abs() < 0.12;
+                    let speed = if aligned {
+                        direction * (yaw_err.abs() * 2.8).min(1.0)
+                    } else {
+                        0.0
+                    };
+                    (speed, steer)
+                } else {
+                    follow_pose_rear_steer(spec, pose, pre, 1.0, true)
+                };
                 ControlCmd {
                     target_v_rear: v,
                     target_steer_rad: s,
@@ -478,9 +508,15 @@ impl MotionPilot for DeterministicPilot {
                 let slot_z = world.slots.pos_z[target_slot.index()];
                 let err = dock.to_local(pose.position());
                 let yaw_err = angle_diff(dock.yaw, pose.yaw);
-                let steer = atan_f32(-(1.8 * (-err.y) + 1.5 * yaw_err) * spec.wheelbase_m)
+                let remaining = (-err.x).max(0.35);
+                let curvature = (6.0 * err.y / remaining - 4.0 * yaw_err) / remaining;
+                let steer = atan_f32(curvature * spec.wheelbase_m)
                     .clamp(-spec.max_steer_rad(), spec.max_steer_rad());
-                let v = (-err.x * 1.4).clamp(-0.5, 0.65);
+                let v = if (steer - forklifts.steer[agent_idx]).abs() > 0.25 {
+                    0.0
+                } else {
+                    (-err.x * 1.4).clamp(-0.5, 0.65)
+                };
                 ControlCmd {
                     target_v_rear: v,
                     target_steer_rad: steer,
