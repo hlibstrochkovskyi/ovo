@@ -1,6 +1,6 @@
 use rand::RngCore;
-use rand_chacha::ChaCha8Rng;
 use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 
 #[derive(Clone, Debug)]
 pub struct DeterministicRng {

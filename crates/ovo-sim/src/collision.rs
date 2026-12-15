@@ -37,11 +37,7 @@ impl Default for CollisionCheckResult {
 }
 
 #[inline]
-pub fn forklift_front_obb(
-    spec: &VehicleSpec,
-    pose: Pose2D,
-    carried: Option<&PalletSpec>,
-) -> Obb2 {
+pub fn forklift_front_obb(spec: &VehicleSpec, pose: Pose2D, carried: Option<&PalletSpec>) -> Obb2 {
     match carried {
         Some(p) => spec.pallet_obb(pose, p),
         None => spec.forks_obb(pose),
@@ -66,10 +62,7 @@ pub struct CollisionQuery {
     pub target_slot: SlotId,
 }
 
-pub fn check_forklift_collision(
-    view: SimView<'_>,
-    query: CollisionQuery,
-) -> CollisionCheckResult {
+pub fn check_forklift_collision(view: SimView<'_>, query: CollisionQuery) -> CollisionCheckResult {
     let world = view.world;
     let forklifts = view.forklifts;
     let slots = view.slots;
@@ -256,7 +249,11 @@ pub fn check_forklift_collision(
 }
 
 #[inline]
-pub fn slot_pallet_obb(world: &CompiledWorld, slot_idx: usize, pallet: Option<&PalletSpec>) -> Obb2 {
+pub fn slot_pallet_obb(
+    world: &CompiledWorld,
+    slot_idx: usize,
+    pallet: Option<&PalletSpec>,
+) -> Obb2 {
     let cx = world.slots.pos_x[slot_idx];
     let cy = world.slots.pos_y[slot_idx];
     let yaw = world.slots.approach_yaw[slot_idx];
