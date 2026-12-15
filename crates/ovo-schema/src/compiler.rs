@@ -185,7 +185,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             NodeKind::DockApproach,
             EdgeKind::DockSpur,
             spec.traffic_policy.cross_aisle_speed_limit_mps,
-            cg,
+            (cg, alloc_cg()),
             &building_poly,
             &exclusions,
             &pillar_obbs,
@@ -265,7 +265,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             NodeKind::StagingApproach,
             EdgeKind::StagingSpur,
             spec.traffic_policy.rack_aisle_speed_limit_mps,
-            cg,
+            (cg, alloc_cg()),
             &building_poly,
             &exclusions,
             &pillar_obbs,
@@ -342,7 +342,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             NodeKind::ChargerApproach,
             EdgeKind::ChargerSpur,
             spec.traffic_policy.rack_aisle_speed_limit_mps,
-            cg,
+            (cg, alloc_cg()),
             &building_poly,
             &exclusions,
             &pillar_obbs,
@@ -371,7 +371,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             NodeKind::ParkingApproach,
             EdgeKind::ParkingSpur,
             spec.traffic_policy.rack_aisle_speed_limit_mps,
-            cg,
+            (cg, alloc_cg()),
             &building_poly,
             &exclusions,
             &pillar_obbs,
@@ -1496,6 +1496,15 @@ fn connect_cross_aisle_network(
             if d > max_link_dist {
                 continue;
             }
+            let shortcut = junctions.iter().any(|&w| {
+                w != u
+                    && w != v
+                    && crate::geom::point_segment_distance_sq(topology.nodes[w.index()].pos, pu, pv)
+                        < 1.0
+            });
+            if shortcut {
+                continue;
+            }
             if !segment_is_clear(
                 pu,
                 pv,
@@ -1564,7 +1573,7 @@ fn add_node_and_connect(
     node_kind: NodeKind,
     edge_kind: EdgeKind,
     speed_limit: f32,
-    cg: ConflictGroupId,
+    (cg, spur_cg): (ConflictGroupId, ConflictGroupId),
     building_poly: &Polygon2,
     exclusions: &[Polygon2],
     pillar_obbs: &[Obb2],
@@ -1620,7 +1629,7 @@ fn add_node_and_connect(
             speed_limit,
             0.0,
             AisleId::INVALID,
-            cg,
+            spur_cg,
         );
         push_graph_edge(
             topology,
@@ -1632,7 +1641,7 @@ fn add_node_and_connect(
             speed_limit,
             0.0,
             AisleId::INVALID,
-            cg,
+            spur_cg,
         );
     }
     nid
