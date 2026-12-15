@@ -62,12 +62,14 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
     let storage_x0 = 8.0;
     let storage_x1 = w - 8.0;
 
+    let rack = default_rack_spec(cfg.levels);
+    let row_pitch = cfg.aisle_width_m + 2.0 * rack.rack_depth_m + rack.flue_gap_m;
     let mut pillars = Vec::new();
-    if cfg.include_pillars {
+    if cfg.include_pillars && row_pitch >= 1.0 && w.is_finite() && d.is_finite() {
         let mut px = 28.0;
         let mut pid = 0u32;
         while px < w - 20.0 {
-            let mut py = storage_y0 + 18.0;
+            let mut py = storage_y0 + 3.0 * row_pitch - 0.5 * rack.flue_gap_m;
             while py < storage_y1 - 14.0 {
                 if !cfg.g_shaped || px < w * 0.60 || py < d * 0.60 {
                     pillars.push(PillarSpec::Rectangle {
@@ -79,7 +81,7 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
                     });
                     pid += 1;
                 }
-                py += 24.0;
+                py += 4.0 * row_pitch;
             }
             px += 32.0;
         }
@@ -114,7 +116,7 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
             cross_aisle_width_m: 5.0,
             cross_aisle_interval_bays: 12,
             aisle_direction: AisleDirectionPolicy::TwoWaySplit,
-            rack: default_rack_spec(cfg.levels),
+            rack,
             pillar_clearance_m: 0.30,
         }),
         speed_limit_mps: None,
@@ -132,7 +134,14 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
         HighwaySpec {
             id: "HW-NORTH".to_string(),
             start: [storage_x0, d - 5.0],
-            end: [if cfg.g_shaped { w * 0.65 - 6.0 } else { storage_x1 }, d - 5.0],
+            end: [
+                if cfg.g_shaped {
+                    w * 0.65 - 6.0
+                } else {
+                    storage_x1
+                },
+                d - 5.0,
+            ],
             width_m: 5.5,
             speed_limit_mps: 4.5,
             bidirectional: true,
@@ -192,7 +201,12 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
 
     let mut chargers = Vec::new();
     let ch_count = cfg.charger_count.max(1);
-    let ch_span = (if cfg.g_shaped { w * 0.65 - 16.0 } else { w - 20.0 }).max(10.0);
+    let ch_span = (if cfg.g_shaped {
+        w * 0.65 - 16.0
+    } else {
+        w - 20.0
+    })
+    .max(10.0);
     let ch_step = ch_span / ch_count as f32;
     for i in 0..ch_count {
         chargers.push(ChargerSpec {
@@ -205,25 +219,49 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
 
     let mut parking_bays = Vec::new();
     let p_count = cfg.forklift_count.max(4);
-    let mut py = dock_apron + 2.0;
-    let mut px = 2.4;
-    for i in 0..p_count {
-        parking_bays.push(ParkingBaySpec {
-            id: format!("PRK-{:03}", i),
-            position: [px, py],
-            yaw_deg: 0.0,
+    let east_y_limit = if cfg.g_shaped {
+        d * 0.65 - 6.0
+    } else {
+        d - 8.0
+    };
+    let west_y_limit = d - 8.0;
+    let north_x_limit = if cfg.g_shaped {
+        w * 0.65 - 8.0
+    } else {
+        w - 8.0
+    };
+
+    let add_bay = |bays: &mut Vec<ParkingBaySpec>, x: f32, y: f32, yaw_deg: f32| {
+        let id = format!("PRK-{:03}", bays.len());
+        bays.push(ParkingBaySpec {
+            id,
+            position: [x, y],
+            yaw_deg,
         });
-        py += 2.2;
-        if py > d - 8.0 {
-            py = dock_apron + 2.0;
-            px = w - 2.4;
-            if cfg.g_shaped {
-                py = dock_apron + 2.0;
-            }
-        }
+    };
+
+    let mut y = dock_apron + 2.5;
+    while parking_bays.len() < p_count as usize && y <= west_y_limit {
+        add_bay(&mut parking_bays, 2.6, y, 0.0);
+        y += 2.6;
+    }
+    let mut y = dock_apron + 2.5;
+    while parking_bays.len() < p_count as usize && y <= east_y_limit {
+        add_bay(&mut parking_bays, w - 2.6, y, 180.0);
+        y += 2.6;
+    }
+    let mut x = 10.0;
+    while parking_bays.len() < p_count as usize && x <= north_x_limit {
+        add_bay(&mut parking_bays, x, d - 7.5, -90.0);
+        x += 2.6;
+    }
+    let mut x = 10.0;
+    while parking_bays.len() < p_count as usize && x <= w - 10.0 {
+        add_bay(&mut parking_bays, x, dock_apron - 6.5, 90.0);
+        x += 2.6;
     }
 
-    let ceiling_height_m = (cfg.levels as f32 * 1.65 + 2.5).max(10.0);
+    let ceiling_height_m = (cfg.levels as f32 * 1.50 + 2.5).max(10.0);
 
     LayoutSpec {
         schema_version: "1.0".to_string(),
@@ -280,7 +318,12 @@ pub fn driving_school_spec(aisle_width_m: f32) -> LayoutSpec {
             id: "DS".to_string(),
             name: "Driving School".to_string(),
             kind: ZoneKind::Highway,
-            polygon: vec![[0.5, 0.5], [w - 0.5, 0.5], [w - 0.5, d - 0.5], [0.5, d - 0.5]],
+            polygon: vec![
+                [0.5, 0.5],
+                [w - 0.5, 0.5],
+                [w - 0.5, d - 0.5],
+                [0.5, d - 0.5],
+            ],
             storage_fill: None,
             speed_limit_mps: None,
         }],

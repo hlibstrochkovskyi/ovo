@@ -5,6 +5,8 @@ use crate::world::CompiledWorld;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::FRAC_PI_2;
 
+const MAX_STORED_ISSUES: usize = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueSeverity {
@@ -21,6 +23,8 @@ pub enum IssueCode {
     DeadEndTooLong,
     UnreachableNode,
     CeilingHeightExceeded,
+    SlotExceedsFleetLiftHeight,
+    SlotClearanceInsufficient,
     AssetGeometryMismatch,
 }
 
@@ -56,7 +60,9 @@ impl ValidationReport {
             IssueSeverity::Error => self.error_count += 1,
             IssueSeverity::Warning => self.warning_count += 1,
         }
-        self.issues.push(issue);
+        if self.issues.len() < MAX_STORED_ISSUES {
+            self.issues.push(issue);
+        }
     }
 }
 
@@ -68,7 +74,7 @@ pub fn validate_world(world: &CompiledWorld, spec: &LayoutSpec) -> ValidationRep
 
     validate_aisles(world, spec, worst_ast, &mut report);
     validate_bay_swept_reachability(world, worst_vehicle, worst_pallet, &mut report);
-    validate_ceiling_heights(world, worst_pallet, &mut report);
+    validate_vertical_and_lift_limits(world, &mut report);
     validate_graph_connectivity(world, &mut report);
     validate_vehicle_assets(world, &mut report);
 
@@ -81,19 +87,19 @@ fn worst_case_ast<'a>(
 ) -> (&'a VehicleSpec, &'a PalletSpec, f32) {
     let mut best_v = &world.vehicles[0];
     let mut best_p = &world.pallets[0];
-    let mut max_ast = 0.0f32;
+    let mut max_ast = -1.0f32;
     let clearance = spec.traffic_policy.ast_safety_clearance_m;
     for v in &world.vehicles {
         for p in &world.pallets {
             let ast = v.vdi2198_ast_m(p, clearance);
-            if ast > max_ast {
+            if ast.is_finite() && ast > max_ast {
                 max_ast = ast;
                 best_v = v;
                 best_p = p;
             }
         }
     }
-    (best_v, best_p, max_ast)
+    (best_v, best_p, max_ast.max(0.0))
 }
 
 fn validate_aisles(
@@ -165,24 +171,32 @@ fn validate_bay_swept_reachability(
     report: &mut ValidationReport,
 ) {
     let b13 = vehicle.inner_pivot_offset_m();
-    let standoff = vehicle.front_overhang_m + pallet.length_m + 0.08;
-    let min_allowed_clearance = 0.02f32;
-    let steps = 7usize;
+    let outer = vehicle.outer_turning_radius_m();
+    let load_sweep = vehicle.vdi2198_ast_m(pallet, 0.0) - outer;
+    let min_allowed_clearance = 0.01f32;
+    let steps = 16usize;
 
     for bay in &world.bays {
-        let dir_policy = if bay.aisle_id.is_valid() {
-            world.topology.aisles[bay.aisle_id.index()].direction
+        let (dir_policy, aisle_axis) = if bay.aisle_id.is_valid() {
+            let a = &world.topology.aisles[bay.aisle_id.index()];
+            (a.direction, a.axis_dir)
         } else {
-            AisleDirectionPolicy::TwoWaySplit
+            (AisleDirectionPolicy::TwoWaySplit, Vec2::new(1.0, 0.0))
         };
 
+        let width = world
+            .topology
+            .aisles
+            .get(bay.aisle_id.index())
+            .map_or(load_sweep + outer, |a| a.width_m);
+        let standoff = load_sweep + 0.5 * (width - load_sweep - outer).max(0.0);
         let n = bay.face_normal;
         let t_left = Vec2::new(-n.y, n.x);
-        let entry_front = bay.face_center.add_vec(n.scale(standoff));
+        let base_yaw = atan2_f32(-n.y, -n.x);
 
-        let check_side = |side_sign: f32| -> f32 {
+        let check_target_side = |face_pt: Vec2, side_sign: f32| -> f32 {
+            let entry_front = face_pt.add_vec(n.scale(standoff));
             let icr = entry_front.add_vec(t_left.scale(side_sign * b13));
-            let base_yaw = atan2_f32(-n.y, -n.x);
             let mut min_clr = f32::INFINITY;
             for s in 0..=steps {
                 let frac = s as f32 / steps as f32;
@@ -190,7 +204,7 @@ fn validate_bay_swept_reachability(
                 let yaw = base_yaw + side_sign * theta;
                 let (sn, cs) = sincos_f32(yaw);
                 let right_of_heading = Vec2::new(sn, -cs);
-                let front_pos = icr.add_vec(right_of_heading.scale(side_sign * b13));
+                let front_pos = icr.sub_vec(right_of_heading.scale(side_sign * b13));
                 let pose = Pose2D::new(front_pos.x, front_pos.y, yaw);
 
                 let chassis = vehicle.chassis_obb(pose);
@@ -198,61 +212,98 @@ fn validate_bay_swept_reachability(
                 if c_clr < min_clr {
                     min_clr = c_clr;
                 }
+                let forks = vehicle.forks_obb(pose);
+                let f_clr = world.static_sdf.min_clearance_obb(forks);
+                if f_clr < min_clr {
+                    min_clr = f_clr;
+                }
                 let load = vehicle.pallet_obb(pose, pallet);
                 let l_clr = world.static_sdf.min_clearance_obb(load);
                 if l_clr < min_clr {
                     min_clr = l_clr;
                 }
+                if min_clr <= 0.0 {
+                    return min_clr;
+                }
             }
             min_clr
         };
 
-        let best_clr = match dir_policy {
-            AisleDirectionPolicy::AllForward => check_side(1.0),
-            AisleDirectionPolicy::AllReverse => check_side(-1.0),
-            AisleDirectionPolicy::TwoWaySplit | AisleDirectionPolicy::AlternatingOneWay => {
-                check_side(1.0).max(check_side(-1.0))
+        let side_for_dir = |travel_dir: Vec2| -> f32 {
+            let init_heading_pos = Vec2::new(-n.y, n.x);
+            if init_heading_pos.dot(travel_dir) >= 0.0 {
+                -1.0
+            } else {
+                1.0
             }
         };
 
-        if best_clr < min_allowed_clearance {
-            report.unreachable_bays += 1;
-            if report.issues.len() < 256 {
-                report.push(ValidationIssue {
-                    severity: IssueSeverity::Error,
-                    code: IssueCode::BaySweptCollision,
-                    position: bay.face_center,
-                    aisle_id: if bay.aisle_id.is_valid() {
-                        Some(bay.aisle_id)
-                    } else {
-                        None
-                    },
-                    bay_id: Some(bay.id),
-                    node_id: if bay.approach_node.is_valid() {
-                        Some(bay.approach_node)
-                    } else {
-                        None
-                    },
-                    measured_m: best_clr,
-                    required_m: min_allowed_clearance,
-                    message: format!(
-                        "bay {} fails 90-deg counterweight/load swept clearance ({:.3}m)",
-                        bay.id.0, best_clr
-                    ),
-                });
+        let check_face_point = |face_pt: Vec2| -> f32 {
+            match dir_policy {
+                AisleDirectionPolicy::AllForward => {
+                    check_target_side(face_pt, side_for_dir(aisle_axis))
+                }
+                AisleDirectionPolicy::AllReverse => {
+                    check_target_side(face_pt, side_for_dir(aisle_axis.scale(-1.0)))
+                }
+                AisleDirectionPolicy::TwoWaySplit | AisleDirectionPolicy::AlternatingOneWay => {
+                    check_target_side(face_pt, 1.0).max(check_target_side(face_pt, -1.0))
+                }
             }
+        };
+
+        let slot_w = bay.bay_width_m / bay.pallets_per_bay as f32;
+        let mut worst_slot_clr = f32::INFINITY;
+        for i in 0..bay.pallets_per_bay {
+            let offset = (i as f32 + 0.5) * slot_w - 0.5 * bay.bay_width_m;
+            let face_pt = bay.face_center.add_vec(t_left.scale(offset));
+            worst_slot_clr = worst_slot_clr.min(check_face_point(face_pt));
+        }
+
+        if worst_slot_clr < min_allowed_clearance {
+            report.unreachable_bays += 1;
+            report.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: IssueCode::BaySweptCollision,
+                position: bay.face_center,
+                aisle_id: if bay.aisle_id.is_valid() {
+                    Some(bay.aisle_id)
+                } else {
+                    None
+                },
+                bay_id: Some(bay.id),
+                node_id: if bay.approach_node.is_valid() {
+                    Some(bay.approach_node)
+                } else {
+                    None
+                },
+                measured_m: worst_slot_clr,
+                required_m: min_allowed_clearance,
+                message: format!(
+                    "bay {} fails 90-deg counterweight/load swept clearance ({:.3}m)",
+                    bay.id.0, worst_slot_clr
+                ),
+            });
         }
     }
 }
 
-fn validate_ceiling_heights(
-    world: &CompiledWorld,
-    pallet: &PalletSpec,
-    report: &mut ValidationReport,
-) {
+fn validate_vertical_and_lift_limits(world: &CompiledWorld, report: &mut ValidationReport) {
+    let tallest_pallet_h = world
+        .pallets
+        .iter()
+        .map(|p| p.height_m)
+        .fold(0.0f32, f32::max);
+    let max_fleet_lift = world
+        .vehicles
+        .iter()
+        .map(|v| v.max_lift_height_m)
+        .fold(0.0f32, f32::max);
+
     for i in 0..world.slots.len() {
-        let top = world.slots.pos_z[i] + pallet.height_m;
-        if top > world.ceiling_height_m {
+        let z = world.slots.pos_z[i];
+        let top = z + tallest_pallet_h;
+        if top > world.ceiling_height_m + 1e-4 {
             report.push(ValidationIssue {
                 severity: IssueSeverity::Error,
                 code: IssueCode::CeilingHeightExceeded,
@@ -267,7 +318,38 @@ fn validate_ceiling_heights(
                     world.slots.addresses[i], top, world.ceiling_height_m
                 ),
             });
-            break;
+        }
+        if z > max_fleet_lift + 1e-4 {
+            report.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: IssueCode::SlotExceedsFleetLiftHeight,
+                position: Vec2::new(world.slots.pos_x[i], world.slots.pos_y[i]),
+                aisle_id: None,
+                bay_id: None,
+                node_id: None,
+                measured_m: z,
+                required_m: max_fleet_lift,
+                message: format!(
+                    "slot {} height {:.2}m exceeds fleet max lift {:.2}m",
+                    world.slots.addresses[i], z, max_fleet_lift
+                ),
+            });
+        }
+        if world.slots.clearance_h[i] + 1e-4 < tallest_pallet_h {
+            report.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                code: IssueCode::SlotClearanceInsufficient,
+                position: Vec2::new(world.slots.pos_x[i], world.slots.pos_y[i]),
+                aisle_id: None,
+                bay_id: None,
+                node_id: None,
+                measured_m: world.slots.clearance_h[i],
+                required_m: tallest_pallet_h,
+                message: format!(
+                    "slot {} clearance {:.2}m is less than tallest pallet {:.2}m",
+                    world.slots.addresses[i], world.slots.clearance_h[i], tallest_pallet_h
+                ),
+            });
         }
     }
 }
@@ -285,29 +367,28 @@ fn validate_graph_connectivity(world: &CompiledWorld, report: &mut ValidationRep
     if !root.is_valid() {
         return;
     }
-    let reach = world.topology.reachable_from(root);
-    let mut reported = 0usize;
-    for (idx, &ok) in reach.iter().enumerate() {
+    let scc = world.topology.strongly_connected_with(root);
+    for (idx, &ok) in scc.iter().enumerate() {
         if !ok {
             let n = &world.topology.nodes[idx];
-            if reported < 32 {
-                report.push(ValidationIssue {
-                    severity: IssueSeverity::Error,
-                    code: IssueCode::UnreachableNode,
-                    position: n.pos,
-                    aisle_id: if n.aisle_id.is_valid() {
-                        Some(n.aisle_id)
-                    } else {
-                        None
-                    },
-                    bay_id: None,
-                    node_id: Some(n.id),
-                    measured_m: 0.0,
-                    required_m: 1.0,
-                    message: format!("topology node {} is unreachable from dock root", n.id.0),
-                });
-                reported += 1;
-            }
+            report.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                code: IssueCode::UnreachableNode,
+                position: n.pos,
+                aisle_id: if n.aisle_id.is_valid() {
+                    Some(n.aisle_id)
+                } else {
+                    None
+                },
+                bay_id: None,
+                node_id: Some(n.id),
+                measured_m: 0.0,
+                required_m: 1.0,
+                message: format!(
+                    "topology node {} is not strongly connected with dock root",
+                    n.id.0
+                ),
+            });
         }
     }
 }

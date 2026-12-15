@@ -4,7 +4,7 @@ use crate::ids::{
     AisleId, BayId, ChargerId, ConflictGroupId, DockId, EdgeId, LaneId, NodeId, ParkingBayId,
     RackRowId, SlotId, ZoneId,
 };
-use crate::sdf::StaticSdf2D;
+use crate::sdf::{MAX_SDF_CELLS, StaticSdf2D};
 use crate::spec::{
     AisleDirectionPolicy, DockKind, LaneAccessRule, LayoutSpec, ParametricStorageSpec, PillarSpec,
     RackAccessSide, RackSpec, ZoneKind,
@@ -19,27 +19,21 @@ use crate::world::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
-    if spec.vehicle_catalog.is_empty() {
-        return Err(SchemaError::EmptyVehicleCatalog);
-    }
-    if spec.pallet_catalog.is_empty() {
-        return Err(SchemaError::EmptyPalletCatalog);
-    }
-    if spec.building.ceiling_height_m <= 1.0 {
-        return Err(SchemaError::InvalidDimension(
-            "ceiling_height_m",
-            spec.building.ceiling_height_m,
-        ));
-    }
-    if spec.sdf_resolution_m < 0.02 || spec.sdf_resolution_m > 1.0 {
-        return Err(SchemaError::InvalidDimension(
-            "sdf_resolution_m",
-            spec.sdf_resolution_m,
-        ));
-    }
+    validate_spec_preflight(spec)?;
 
     let building_poly = Polygon2::from_arrays(&spec.building.boundary_polygon)
         .ok_or(SchemaError::InvalidBuildingPolygon)?;
+
+    let bounds = building_poly.aabb.expand(1.0);
+    let b_size = bounds.size();
+    let est_w = ((b_size.x / spec.sdf_resolution_m).ceil() as usize).max(2);
+    let est_h = ((b_size.y / spec.sdf_resolution_m).ceil() as usize).max(2);
+    if est_w.saturating_mul(est_h) > MAX_SDF_CELLS {
+        return Err(SchemaError::SdfGridTooLarge {
+            width: est_w,
+            height: est_h,
+        });
+    }
 
     let mut exclusions = Vec::with_capacity(spec.building.exclusions.len());
     for ex in &spec.building.exclusions {
@@ -151,14 +145,31 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             &mut slots,
             &mut topology,
             &mut alloc_cg,
-        );
+        )?;
     }
 
     for hw in &spec.highways {
         compile_highway(hw, &mut topology, &mut alloc_cg);
     }
 
-    connect_cross_aisle_network(&mut topology, spec, &building_poly, &exclusions);
+    connect_cross_aisle_network(
+        &mut topology,
+        spec,
+        &building_poly,
+        &exclusions,
+        &pillar_obbs,
+        &pillar_circles,
+        &bays,
+        &mut alloc_cg,
+    );
+
+    for parking in &spec.parking_bays {
+        split_parking_access(
+            &mut topology,
+            Vec2::from_array(parking.position),
+            &mut alloc_cg,
+        );
+    }
 
     let mut docks = Vec::with_capacity(spec.docks.len());
     for (i, d) in spec.docks.iter().enumerate() {
@@ -175,6 +186,10 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             spec.traffic_policy.cross_aisle_speed_limit_mps,
             cg,
             &building_poly,
+            &exclusions,
+            &pillar_obbs,
+            &pillar_circles,
+            &bays,
         );
 
         let slot_start = slots.len() as u32;
@@ -214,7 +229,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
                     blocked_by_slot: SlotId::INVALID,
                     address: addr,
                 },
-            );
+            )?;
             match d.kind {
                 DockKind::Inbound | DockKind::AutoConveyorIn => slots.inbound_slot_ids.push(sid),
                 DockKind::Outbound | DockKind::AutoConveyorOut => slots.outbound_slot_ids.push(sid),
@@ -250,6 +265,10 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             spec.traffic_policy.rack_aisle_speed_limit_mps,
             cg,
             &building_poly,
+            &exclusions,
+            &pillar_obbs,
+            &pillar_circles,
+            &bays,
         );
 
         let slot_start = slots.len() as u32;
@@ -289,7 +308,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
                     blocked_by_slot: blocked_by,
                     address: addr,
                 },
-            );
+            )?;
             if prev_sid.is_valid() && lane.access_rule == LaneAccessRule::Lifo {
                 slots.unblocks_slot[prev_sid.index()] = sid;
             }
@@ -322,6 +341,10 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             spec.traffic_policy.rack_aisle_speed_limit_mps,
             cg,
             &building_poly,
+            &exclusions,
+            &pillar_obbs,
+            &pillar_circles,
+            &bays,
         );
         chargers.push(CompiledCharger {
             id: ChargerId::new(i as u32),
@@ -346,6 +369,10 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             spec.traffic_policy.rack_aisle_speed_limit_mps,
             cg,
             &building_poly,
+            &exclusions,
+            &pillar_obbs,
+            &pillar_circles,
+            &bays,
         );
         parking_bays.push(CompiledParkingBay {
             id: ParkingBayId::new(i as u32),
@@ -358,7 +385,6 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
     topology.conflict_group_count = next_conflict_group;
     topology.finalize(16);
 
-    let bounds = building_poly.aabb.expand(1.0);
     let static_sdf = rasterize_static_sdf(
         bounds,
         spec.sdf_resolution_m,
@@ -373,7 +399,14 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
     let bay_obbs: Vec<Obb2> = bays.iter().map(|b| b.obb).collect();
     let bay_grid = StaticSpatialGrid::build(bounds, 4.0, &bay_obbs);
 
-    let fleet_spawns = resolve_fleet_spawns(spec, &parking_bays, &topology)?;
+    let fleet_spawns = resolve_fleet_spawns(
+        spec,
+        &parking_bays,
+        &topology,
+        &building_poly,
+        &static_sdf,
+        &bay_obbs,
+    )?;
     let render_chunks = build_render_chunks(bounds, &bays, 32.0);
     let spec_hash = compute_spec_hash(spec);
 
@@ -475,6 +508,22 @@ fn compile_parametric_storage_zone(
     let mut aisle_v = aisle_v_start;
     let mut local_aisle_idx = 0usize;
 
+    let n_bays = ((u_end - u_start) / rack.bay_width_m).ceil();
+    let n_aisles = ((v_max - v_min) / pitch_v).ceil();
+    if !n_bays.is_finite()
+        || !n_aisles.is_finite()
+        || n_bays >= u16::MAX as f32
+        || n_aisles > u16::MAX as f32
+        || u_start + rack.bay_width_m <= u_start
+        || u_end + rack.bay_width_m <= u_end
+        || aisle_v + pitch_v <= aisle_v
+        || v_max + pitch_v <= v_max
+    {
+        return Err(SchemaError::InvalidDimension(
+            "storage_extent",
+            u_end - u_start,
+        ));
+    }
     let mut cross_u_positions = vec![u_min + 0.5 * cross_w];
     let mut bay_u_centers = Vec::new();
     let interval = fill.cross_aisle_interval_bays.max(1) as usize;
@@ -497,7 +546,10 @@ fn compile_parametric_storage_zone(
     while aisle_v + 0.5 * fill.aisle_width_m + rack.rack_depth_m <= v_max + 1e-4 {
         let aisle_id = AisleId::new(topology.aisles.len() as u32);
         let aisle_cg = alloc_cg();
-        let aisle_label = format!("{}-{}{:02}", zone_label, spec.addressing.aisle_prefix, local_aisle_idx);
+        let aisle_label = format!(
+            "{}-{}{:02}",
+            zone_label, spec.addressing.aisle_prefix, local_aisle_idx
+        );
 
         let dir_policy = match fill.aisle_direction {
             AisleDirectionPolicy::AlternatingOneWay => {
@@ -513,7 +565,14 @@ fn compile_parametric_storage_zone(
         let mut aisle_nodes: Vec<(f32, NodeId, bool)> = Vec::new();
         for (ci, &cu) in cross_u_positions.iter().enumerate() {
             let p = axis_u.scale(cu).add_vec(axis_v.scale(aisle_v));
-            if point_is_free(p, building_poly, exclusions, pillar_obbs, pillar_circles, 0.4) {
+            if point_is_free(
+                p,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                0.4,
+            ) {
                 let nid = push_graph_node(
                     topology,
                     p,
@@ -532,7 +591,14 @@ fn compile_parametric_storage_zone(
         let mut aisle_bay_nodes = Vec::new();
         for (b_idx, &bu) in bay_u_centers.iter().enumerate() {
             let p = axis_u.scale(bu).add_vec(axis_v.scale(aisle_v));
-            if point_is_free(p, building_poly, exclusions, pillar_obbs, pillar_circles, 0.4) {
+            if point_is_free(
+                p,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                0.4,
+            ) {
                 let nid = push_graph_node(
                     topology,
                     p,
@@ -553,7 +619,7 @@ fn compile_parametric_storage_zone(
         aisle_nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut gate_south = NodeId::INVALID;
         let mut gate_north = NodeId::INVALID;
-        for &( _, nid, is_gate) in &aisle_nodes {
+        for &(_, nid, is_gate) in &aisle_nodes {
             if is_gate {
                 if !gate_south.is_valid() {
                     gate_south = nid;
@@ -573,7 +639,14 @@ fn compile_parametric_storage_zone(
             let p0 = topology.nodes[n0.index()].pos;
             let p1 = topology.nodes[n1.index()].pos;
             let mid = p0.add_vec(p1).scale(0.5);
-            if !point_is_free(mid, building_poly, exclusions, pillar_obbs, pillar_circles, 0.3) {
+            if !point_is_free(
+                mid,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                0.3,
+            ) {
                 continue;
             }
             let speed = spec.traffic_policy.rack_aisle_speed_limit_mps;
@@ -672,8 +745,7 @@ fn compile_parametric_storage_zone(
                     sin_t,
                     cos_t,
                 );
-                let aisle_clearance_center =
-                    axis_u.scale(bu).add_vec(axis_v.scale(aisle_v));
+                let aisle_clearance_center = axis_u.scale(bu).add_vec(axis_v.scale(aisle_v));
                 let aisle_turn_obb = Obb2::from_sincos(
                     aisle_clearance_center,
                     Vec2::new(0.5 * rack.bay_width_m + 0.5, 0.5 * fill.aisle_width_m - 0.1),
@@ -721,19 +793,21 @@ fn compile_parametric_storage_zone(
                             RackAccessSide::Left => "L",
                         };
                         let addr = format!(
-                            "{}{}{}{}{:02}{}{}{:02}{}{}{}{}",
+                            "{}{}{}{:03}{}{}{:03}{}{}{}{:02}{}{}{:02}",
                             zone_label,
                             spec.addressing.prefix_separator,
                             spec.addressing.aisle_prefix,
                             local_aisle_idx,
+                            spec.addressing.prefix_separator,
+                            spec.addressing.bay_prefix,
                             b_idx,
                             side_tag,
+                            spec.addressing.prefix_separator,
                             spec.addressing.level_prefix,
                             lvl_idx,
                             spec.addressing.prefix_separator,
                             spec.addressing.slot_prefix,
-                            p_idx,
-                            ""
+                            p_idx
                         );
                         let sid = push_slot(
                             slots,
@@ -758,7 +832,7 @@ fn compile_parametric_storage_zone(
                                 blocked_by_slot: SlotId::INVALID,
                                 address: addr,
                             },
-                        );
+                        )?;
                         slots.rack_slot_ids.push(sid);
                     }
                 }
@@ -771,7 +845,10 @@ fn compile_parametric_storage_zone(
                         let up_center = axis_u.scale(eu).add_vec(axis_v.scale(row_v));
                         uprights.push(Obb2::from_sincos(
                             up_center,
-                            Vec2::new(0.5 * rack.upright_width_m, 0.5 * rack.upright_depth_m.min(rack.rack_depth_m)),
+                            Vec2::new(
+                                0.5 * rack.upright_width_m,
+                                0.5 * rack.upright_depth_m.min(rack.rack_depth_m),
+                            ),
                             sin_t,
                             cos_t,
                         ));
@@ -907,7 +984,15 @@ fn compile_explicit_rack_row(
     slots: &mut SlotRegistry,
     topology: &mut TopologyGraph,
     alloc_cg: &mut impl FnMut() -> ConflictGroupId,
-) {
+) -> Result<(), SchemaError> {
+    if exp.rack.level_heights_m.is_empty()
+        || exp.rack.level_heights_m.len() != exp.rack.level_clearances_m.len()
+    {
+        return Err(SchemaError::InvalidDimension(
+            "explicit_level_heights_m",
+            exp.rack.level_heights_m.len() as f32,
+        ));
+    }
     let yaw = exp.yaw_deg.to_radians();
     let (sin_t, cos_t) = sincos_f32(yaw);
     let axis_u = Vec2::new(cos_t, sin_t);
@@ -980,7 +1065,19 @@ fn compile_explicit_rack_row(
             for p_idx in 0..pallets_per_bay {
                 let local_u = (p_idx as f32 + 0.5) * slot_w - 0.5 * rack.bay_width_m;
                 let sp = center.add_vec(axis_u.scale(local_u));
-                let addr = format!("{}-B{:02}-L{:02}-P{}", exp.id, b, lvl_idx, p_idx);
+                let addr = format!(
+                    "{}{}{}{:03}{}{}{:02}{}{}{:02}",
+                    exp.id,
+                    spec.addressing.prefix_separator,
+                    spec.addressing.bay_prefix,
+                    b,
+                    spec.addressing.prefix_separator,
+                    spec.addressing.level_prefix,
+                    lvl_idx,
+                    spec.addressing.prefix_separator,
+                    spec.addressing.slot_prefix,
+                    p_idx
+                );
                 let sid = push_slot(
                     slots,
                     SlotInsert {
@@ -1004,7 +1101,7 @@ fn compile_explicit_rack_row(
                         blocked_by_slot: SlotId::INVALID,
                         address: addr,
                     },
-                );
+                )?;
                 slots.rack_slot_ids.push(sid);
             }
         }
@@ -1120,6 +1217,68 @@ fn compile_explicit_rack_row(
         rack_depth_m: rack.rack_depth_m,
         beam_height_m: rack.beam_height_m,
     });
+    Ok(())
+}
+
+fn split_parking_access(
+    graph: &mut TopologyGraph,
+    pos: Vec2,
+    alloc_cg: &mut impl FnMut() -> ConflictGroupId,
+) {
+    let Some((edge, point, dist)) = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Highway)
+        .map(|&e| {
+            let from = graph.nodes[e.from.index()].pos;
+            let delta = graph.nodes[e.to.index()].pos.sub_vec(from);
+            let t = (pos.sub_vec(from).dot(delta) / delta.norm_sq()).clamp(0.0, 1.0);
+            let point = from.add_vec(delta.scale(t));
+            (e, point, pos.distance(point))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+    else {
+        return;
+    };
+    let a = graph.nodes[edge.from.index()].pos;
+    let b = graph.nodes[edge.to.index()].pos;
+    if dist > edge.width_m || point.distance(a).min(point.distance(b)) < 0.4 {
+        return;
+    }
+    let nid = push_graph_node(
+        graph,
+        point,
+        None,
+        NodeKind::HighwayJunction,
+        AisleId::INVALID,
+        u16::MAX,
+        alloc_cg(),
+    );
+    let other_group = alloc_cg();
+    for idx in 0..graph.edges.len() {
+        let old = graph.edges[idx];
+        if old.kind != EdgeKind::Highway || old.conflict_group != edge.conflict_group {
+            continue;
+        }
+        let (first, second) = if old.from == edge.from {
+            (edge.conflict_group, other_group)
+        } else {
+            (other_group, edge.conflict_group)
+        };
+        graph.edges[idx] = GraphEdge {
+            to: nid,
+            length_m: graph.nodes[old.from.index()].pos.distance(point),
+            conflict_group: first,
+            ..old
+        };
+        graph.edges.push(GraphEdge {
+            id: EdgeId::new(graph.edges.len() as u32),
+            from: nid,
+            length_m: graph.nodes[old.to.index()].pos.distance(point),
+            conflict_group: second,
+            ..old
+        });
+    }
 }
 
 fn compile_highway(
@@ -1202,11 +1361,16 @@ fn find_or_push_junction(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connect_cross_aisle_network(
     topology: &mut TopologyGraph,
     spec: &LayoutSpec,
     building_poly: &Polygon2,
     exclusions: &[Polygon2],
+    pillar_obbs: &[Obb2],
+    pillar_circles: &[(Vec2, f32)],
+    bays: &[CompiledBay],
+    alloc_cg: &mut impl FnMut() -> ConflictGroupId,
 ) {
     let junctions: Vec<NodeId> = topology
         .nodes
@@ -1217,7 +1381,7 @@ fn connect_cross_aisle_network(
     if junctions.len() < 2 {
         return;
     }
-    let mut existing = FxHashSet::default();
+    let mut existing_undirected = FxHashSet::default();
     let n_total = topology.nodes.len();
     let mut parent: Vec<usize> = (0..n_total).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -1236,22 +1400,21 @@ fn connect_cross_aisle_network(
     }
 
     for e in &topology.edges {
-        existing.insert((e.from.0, e.to.0));
+        let pair = (e.from.0.min(e.to.0), e.from.0.max(e.to.0));
+        existing_undirected.insert(pair);
         unite(&mut parent, e.from.index(), e.to.index());
     }
 
     let max_link_dist = 24.0f32;
     let speed = spec.traffic_policy.highway_speed_limit_mps;
-    let mut next_cg = topology.nodes.len() as u32 + 10_000;
 
     let mut link_pair = |topology: &mut TopologyGraph,
-                         existing: &mut FxHashSet<(u32, u32)>,
+                         existing_undirected: &mut FxHashSet<(u32, u32)>,
                          parent: &mut [usize],
                          u: NodeId,
                          v: NodeId,
                          d: f32| {
-        let cg = ConflictGroupId::new(next_cg);
-        next_cg += 1;
+        let cg = alloc_cg();
         push_graph_edge(
             topology,
             u,
@@ -1276,8 +1439,7 @@ fn connect_cross_aisle_network(
             AisleId::INVALID,
             cg,
         );
-        existing.insert((u.0, v.0));
-        existing.insert((v.0, u.0));
+        existing_undirected.insert((u.0.min(v.0), u.0.max(v.0)));
         unite(parent, u.index(), v.index());
     };
 
@@ -1285,7 +1447,11 @@ fn connect_cross_aisle_network(
         let pu = topology.nodes[u.index()].pos;
         let mut best: Option<(f32, NodeId)> = None;
         for &v in &junctions {
-            if u == v || existing.contains(&(u.0, v.0)) {
+            if u == v {
+                continue;
+            }
+            let key = (u.0.min(v.0), u.0.max(v.0));
+            if existing_undirected.contains(&key) {
                 continue;
             }
             if topology.nodes[u.index()].kind == NodeKind::AisleGate
@@ -1298,10 +1464,15 @@ fn connect_cross_aisle_network(
             if d > max_link_dist {
                 continue;
             }
-            let mid = pu.add_vec(pv).scale(0.5);
-            if !building_poly.contains_point(mid)
-                || exclusions.iter().any(|ex| ex.contains_point(mid))
-            {
+            if !segment_is_clear(
+                pu,
+                pv,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                bays,
+            ) {
                 continue;
             }
             if best.is_none_or(|(bd, _)| d < bd) {
@@ -1309,7 +1480,7 @@ fn connect_cross_aisle_network(
             }
         }
         if let Some((d, v)) = best {
-            link_pair(topology, &mut existing, &mut parent, u, v, d);
+            link_pair(topology, &mut existing_undirected, &mut parent, u, v, d);
         }
     }
 
@@ -1325,10 +1496,18 @@ fn connect_cross_aisle_network(
                 }
                 let pv = topology.nodes[v.index()].pos;
                 let d = pu.distance(pv);
-                let mid = pu.add_vec(pv).scale(0.5);
-                if !building_poly.contains_point(mid)
-                    || exclusions.iter().any(|ex| ex.contains_point(mid))
-                {
+                if d > 45.0 {
+                    continue;
+                }
+                if !segment_is_clear(
+                    pu,
+                    pv,
+                    building_poly,
+                    exclusions,
+                    pillar_obbs,
+                    pillar_circles,
+                    bays,
+                ) {
                     continue;
                 }
                 if best_bridge.is_none_or(|(bd, _, _)| d < bd) {
@@ -1337,7 +1516,7 @@ fn connect_cross_aisle_network(
             }
         }
         match best_bridge {
-            Some((d, u, v)) => link_pair(topology, &mut existing, &mut parent, u, v, d),
+            Some((d, u, v)) => link_pair(topology, &mut existing_undirected, &mut parent, u, v, d),
             None => break,
         }
     }
@@ -1353,21 +1532,34 @@ fn add_node_and_connect(
     speed_limit: f32,
     cg: ConflictGroupId,
     building_poly: &Polygon2,
+    exclusions: &[Polygon2],
+    pillar_obbs: &[Obb2],
+    pillar_circles: &[(Vec2, f32)],
+    bays: &[CompiledBay],
 ) -> NodeId {
     let mut target = NodeId::INVALID;
     let mut best_d2 = f32::INFINITY;
     for n in &topology.nodes {
-        let priority = matches!(
+        if !matches!(
             n.kind,
             NodeKind::HighwayJunction | NodeKind::AisleGate | NodeKind::CrossAisleJunction
-        );
-        let d2 = n.pos.distance_sq(pos) * if priority { 1.0 } else { 4.0 };
-        if d2 < best_d2 {
-            let mid = n.pos.add_vec(pos).scale(0.5);
-            if building_poly.contains_point(mid) {
-                best_d2 = d2;
-                target = n.id;
-            }
+        ) {
+            continue;
+        }
+        let d2 = n.pos.distance_sq(pos);
+        if d2 < best_d2
+            && segment_is_clear(
+                n.pos,
+                pos,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                bays,
+            )
+        {
+            best_d2 = d2;
+            target = n.id;
         }
     }
 
@@ -1410,6 +1602,27 @@ fn add_node_and_connect(
     nid
 }
 
+fn segment_is_clear(
+    a: Vec2,
+    b: Vec2,
+    building: &Polygon2,
+    exclusions: &[Polygon2],
+    pillar_obbs: &[Obb2],
+    pillar_circles: &[(Vec2, f32)],
+    bays: &[CompiledBay],
+) -> bool {
+    let delta = b.sub_vec(a);
+    let corridor = Obb2::new(
+        a.add_vec(b).scale(0.5),
+        Vec2::new(0.5 * delta.norm() + 0.25, 0.25),
+        atan2_f32(delta.y, delta.x),
+    );
+    building.contains_obb(corridor)
+        && !obb_hits_obstacles(corridor, exclusions, pillar_obbs, pillar_circles, 0.0)
+        && !bays.iter().any(|bay| corridor.intersects_obb(bay.obb))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_graph_node(
     topology: &mut TopologyGraph,
     pos: Vec2,
@@ -1484,7 +1697,10 @@ struct SlotInsert {
     address: String,
 }
 
-fn push_slot(reg: &mut SlotRegistry, ins: SlotInsert) -> SlotId {
+fn push_slot(reg: &mut SlotRegistry, ins: SlotInsert) -> Result<SlotId, SchemaError> {
+    if reg.address_index.contains_key(&ins.address) {
+        return Err(SchemaError::DuplicateId(ins.address));
+    }
     let id = SlotId::new(reg.len() as u32);
     reg.pos_x.push(ins.pos.x);
     reg.pos_y.push(ins.pos.y);
@@ -1508,7 +1724,7 @@ fn push_slot(reg: &mut SlotRegistry, ins: SlotInsert) -> SlotId {
     reg.unblocks_slot.push(SlotId::INVALID);
     reg.address_index.insert(ins.address.clone(), id);
     reg.addresses.push(ins.address);
-    id
+    Ok(id)
 }
 
 fn point_is_free(
@@ -1549,7 +1765,10 @@ fn obb_hits_obstacles(
 ) -> bool {
     let expanded = Obb2::from_sincos(
         obb.center,
-        Vec2::new(obb.half_extents.x + clearance, obb.half_extents.y + clearance),
+        Vec2::new(
+            obb.half_extents.x + clearance,
+            obb.half_extents.y + clearance,
+        ),
         obb.sin,
         obb.cos,
     );
@@ -1583,28 +1802,35 @@ fn rasterize_static_sdf(
     let size = bounds.size();
     let width = ((size.x / resolution_m).ceil() as usize).max(2);
     let height = ((size.y / resolution_m).ceil() as usize).max(2);
-    let mut solid = vec![false; width * height];
+    if width.saturating_mul(height) > MAX_SDF_CELLS {
+        return Err(SchemaError::SdfGridTooLarge { width, height });
+    }
+    let mut solid = vec![true; width * height];
+    let inv = 1.0 / resolution_m;
 
-    for y in 0..height {
-        let wy = bounds.min.y + (y as f32 + 0.5) * resolution_m;
-        let row = y * width;
-        for x in 0..width {
-            let wx = bounds.min.x + (x as f32 + 0.5) * resolution_m;
-            let p = Vec2::new(wx, wy);
-            let mut is_solid = !building.contains_point(p);
-            if !is_solid {
-                for ex in exclusions {
-                    if ex.contains_point(p) {
-                        is_solid = true;
-                        break;
-                    }
-                }
-            }
-            solid[row + x] = is_solid;
-        }
+    scanline_fill_polygon(
+        building,
+        bounds.min,
+        resolution_m,
+        inv,
+        width,
+        height,
+        &mut solid,
+        false,
+    );
+    for ex in exclusions {
+        scanline_fill_polygon(
+            ex,
+            bounds.min,
+            resolution_m,
+            inv,
+            width,
+            height,
+            &mut solid,
+            true,
+        );
     }
 
-    let inv = 1.0 / resolution_m;
     let mark_obb = |solid: &mut [bool], obb: Obb2| {
         let a = obb.aabb();
         let x0 = (((a.min.x - bounds.min.x) * inv).floor() as isize).clamp(0, width as isize - 1)
@@ -1658,24 +1884,99 @@ fn rasterize_static_sdf(
     StaticSdf2D::build_from_occupancy(bounds, resolution_m, &solid, width, height)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scanline_fill_polygon(
+    poly: &Polygon2,
+    origin: Vec2,
+    resolution_m: f32,
+    inv: f32,
+    width: usize,
+    height: usize,
+    grid: &mut [bool],
+    fill_value: bool,
+) {
+    let n = poly.vertices.len();
+    let y0 = (((poly.aabb.min.y - origin.y) * inv).floor() as isize).clamp(0, height as isize - 1)
+        as usize;
+    let y1 = (((poly.aabb.max.y - origin.y) * inv).ceil() as isize).clamp(0, height as isize - 1)
+        as usize;
+    let mut xs = Vec::with_capacity(n);
+
+    for y in y0..=y1 {
+        let wy = origin.y + (y as f32 + 0.5) * resolution_m;
+        xs.clear();
+        for i in 0..n {
+            let a = poly.vertices[i];
+            let b = poly.vertices[(i + 1) % n];
+            if (a.y > wy) != (b.y > wy) {
+                let ix = a.x + (wy - a.y) * (b.x - a.x) / (b.y - a.y);
+                xs.push(ix);
+            }
+        }
+        xs.sort_by(f32::total_cmp);
+        let row = y * width;
+        let mut k = 0usize;
+        while k + 1 < xs.len() {
+            let x_lo = (((xs[k] - origin.x) * inv - 0.5).ceil() as isize).clamp(0, width as isize)
+                as usize;
+            let x_hi = (((xs[k + 1] - origin.x) * inv - 0.5).floor() as isize)
+                .clamp(-1, width as isize - 1);
+            if x_hi >= x_lo as isize {
+                for x in x_lo..=(x_hi as usize) {
+                    grid[row + x] = fill_value;
+                }
+            }
+            k += 2;
+        }
+    }
+}
+
 fn resolve_fleet_spawns(
     spec: &LayoutSpec,
     parking_bays: &[CompiledParkingBay],
     topology: &TopologyGraph,
+    building_poly: &Polygon2,
+    sdf: &StaticSdf2D,
+    bays: &[Obb2],
 ) -> Result<Vec<FleetSpawnResolved>, SchemaError> {
     let mut out = Vec::new();
+    let mut placed_obbs: Vec<Obb2> = Vec::new();
     let mut parking_cursor = 0usize;
     let mut node_cursor = 0usize;
 
+    let fits_cleanly = |pose: Pose2D, v: &crate::spec::VehicleSpec, placed: &[Obb2]| -> bool {
+        if !pose.x.is_finite() || !pose.y.is_finite() || !pose.yaw.is_finite() {
+            return false;
+        }
+        for body in [v.chassis_obb(pose), v.forks_obb(pose)] {
+            let expanded = Obb2::from_sincos(
+                body.center,
+                body.half_extents.add_vec(Vec2::new(0.15, 0.15)),
+                body.sin,
+                body.cos,
+            );
+            if !building_poly.contains_obb(body)
+                || sdf.min_clearance_obb(body) <= 0.0
+                || placed.iter().any(|&other| expanded.intersects_obb(other))
+                || bays.iter().any(|&bay| body.intersects_obb(bay))
+            {
+                return false;
+            }
+        }
+        true
+    };
+
     for group in &spec.fleet {
-        let (arch_idx, _) =
+        let (arch_idx, v_spec) =
             spec.find_vehicle(&group.vehicle_id)
                 .ok_or_else(|| SchemaError::UnknownReference {
                     kind: "vehicle",
                     id: group.vehicle_id.clone(),
                 })?;
-        let soc_min = group.initial_soc_min.unwrap_or(0.65).clamp(0.15, 1.0);
-        let soc_max = group.initial_soc_max.unwrap_or(1.0).clamp(soc_min, 1.0);
+        let soc_min = group
+            .initial_soc_min
+            .unwrap_or(0.65_f32.min(group.initial_soc_max.unwrap_or(1.0)));
+        let soc_max = group.initial_soc_max.unwrap_or(1.0);
 
         for i in 0..group.count {
             let frac = if group.count <= 1 {
@@ -1685,20 +1986,36 @@ fn resolve_fleet_spawns(
             };
             let soc = soc_min + frac * (soc_max - soc_min);
 
-            let pose = if let Some(&p) = group.explicit_spawns.get(i as usize) {
-                p
-            } else if parking_cursor < parking_bays.len() {
-                let p = parking_bays[parking_cursor].pose;
-                parking_cursor += 1;
-                p
-            } else if !topology.nodes.is_empty() {
-                let n = &topology.nodes[node_cursor % topology.nodes.len()];
-                node_cursor += 1;
-                Pose2D::new(n.pos.x, n.pos.y, n.yaw_hint)
+            let mut chosen: Option<Pose2D> = None;
+            if let Some(&p) = group.explicit_spawns.get(i as usize) {
+                if fits_cleanly(p, v_spec, &placed_obbs) {
+                    chosen = Some(p);
+                }
             } else {
-                Pose2D::default()
-            };
+                while parking_cursor < parking_bays.len() {
+                    let p = parking_bays[parking_cursor].pose;
+                    parking_cursor += 1;
+                    if fits_cleanly(p, v_spec, &placed_obbs) {
+                        chosen = Some(p);
+                        break;
+                    }
+                }
+                while chosen.is_none() && node_cursor < topology.nodes.len() {
+                    let n = &topology.nodes[node_cursor];
+                    node_cursor += 1;
+                    let p = Pose2D::new(n.pos.x, n.pos.y, n.yaw_hint);
+                    if fits_cleanly(p, v_spec, &placed_obbs) {
+                        chosen = Some(p);
+                    }
+                }
+            }
 
+            let Some(pose) = chosen else {
+                return Err(SchemaError::InsufficientSpawnCapacity {
+                    requested: group.count as usize,
+                });
+            };
+            placed_obbs.extend([v_spec.chassis_obb(pose), v_spec.forks_obb(pose)]);
             out.push(FleetSpawnResolved {
                 vehicle_archetype_idx: arch_idx as u16,
                 spawn_pose: pose,
@@ -1764,8 +2081,8 @@ pub fn default_rack_spec(levels: usize) -> RackSpec {
     let mut level_heights_m = Vec::with_capacity(levels);
     let mut level_clearances_m = Vec::with_capacity(levels);
     for l in 0..levels {
-        level_heights_m.push(l as f32 * 1.65);
-        level_clearances_m.push(1.50);
+        level_heights_m.push(l as f32 * 1.50);
+        level_clearances_m.push(1.42);
     }
     RackSpec {
         bay_width_m: 2.70,
@@ -1780,4 +2097,207 @@ pub fn default_rack_spec(levels: usize) -> RackSpec {
         max_weight_per_slot_kg: 1500.0,
         back_to_back: true,
     }
+}
+
+fn validate_spec_preflight(spec: &LayoutSpec) -> Result<(), SchemaError> {
+    if spec.vehicle_catalog.is_empty() {
+        return Err(SchemaError::EmptyVehicleCatalog);
+    }
+    if spec.pallet_catalog.is_empty() {
+        return Err(SchemaError::EmptyPalletCatalog);
+    }
+    let check_pos = |name: &'static str, v: f32| -> Result<(), SchemaError> {
+        if !v.is_finite() {
+            return Err(SchemaError::NonFiniteValue(name));
+        }
+        if v <= 0.0 {
+            return Err(SchemaError::InvalidDimension(name, v));
+        }
+        Ok(())
+    };
+    let check_nonneg = |name: &'static str, v: f32| -> Result<(), SchemaError> {
+        if !v.is_finite() {
+            return Err(SchemaError::NonFiniteValue(name));
+        }
+        if v < 0.0 {
+            return Err(SchemaError::InvalidDimension(name, v));
+        }
+        Ok(())
+    };
+
+    check_pos("ceiling_height_m", spec.building.ceiling_height_m)?;
+    if spec.building.ceiling_height_m <= 1.0 {
+        return Err(SchemaError::InvalidDimension(
+            "ceiling_height_m",
+            spec.building.ceiling_height_m,
+        ));
+    }
+    check_pos("sdf_resolution_m", spec.sdf_resolution_m)?;
+    if spec.sdf_resolution_m < 0.02 || spec.sdf_resolution_m > 1.0 {
+        return Err(SchemaError::InvalidDimension(
+            "sdf_resolution_m",
+            spec.sdf_resolution_m,
+        ));
+    }
+
+    let mut seen_vehicles = FxHashSet::default();
+    for v in &spec.vehicle_catalog {
+        if !seen_vehicles.insert(v.id.as_str()) {
+            return Err(SchemaError::DuplicateId(v.id.clone()));
+        }
+        check_pos("wheelbase_m", v.wheelbase_m)?;
+        check_pos("track_width_m", v.track_width_m)?;
+        check_nonneg("front_overhang_m", v.front_overhang_m)?;
+        check_nonneg("rear_overhang_m", v.rear_overhang_m)?;
+        check_pos("chassis_width_m", v.chassis_width_m)?;
+        check_pos("counterweight_width_m", v.counterweight_width_m)?;
+        check_pos("fork_length_m", v.fork_length_m)?;
+        check_pos("max_lift_height_m", v.max_lift_height_m)?;
+        check_pos("max_steer_deg", v.max_steer_deg)?;
+        if v.max_steer_deg > 90.0 {
+            return Err(SchemaError::InvalidDimension(
+                "max_steer_deg",
+                v.max_steer_deg,
+            ));
+        }
+        check_pos("max_speed_empty_mps", v.max_speed_empty_mps)?;
+        check_pos("max_accel_mps2", v.max_accel_mps2)?;
+        check_pos("max_decel_mps2", v.max_decel_mps2)?;
+        check_pos("battery_capacity_wh", v.battery_capacity_wh)?;
+        check_pos("fork_width_m", v.fork_width_m)?;
+        check_pos("fork_spacing_m", v.fork_spacing_m)?;
+        check_pos("fork_thickness_m", v.fork_thickness_m)?;
+        check_pos("max_speed_loaded_mps", v.max_speed_loaded_mps)?;
+        check_pos("max_reverse_speed_mps", v.max_reverse_speed_mps)?;
+        check_pos("max_steer_rate_rad_s", v.max_steer_rate_rad_s)?;
+        check_pos("max_payload_kg", v.max_payload_kg)?;
+        check_pos("max_emergency_decel_mps2", v.max_emergency_decel_mps2)?;
+        if !v.mast_tilt_min_deg.is_finite()
+            || !v.mast_tilt_max_deg.is_finite()
+            || v.mast_tilt_min_deg > v.mast_tilt_max_deg
+        {
+            return Err(SchemaError::InvalidDimension(
+                "mast_tilt_min_deg",
+                v.mast_tilt_min_deg,
+            ));
+        }
+    }
+
+    let mut seen_pallets = FxHashSet::default();
+    for p in &spec.pallet_catalog {
+        if !seen_pallets.insert(p.id.as_str()) {
+            return Err(SchemaError::DuplicateId(p.id.clone()));
+        }
+        check_pos("pallet.length_m", p.length_m)?;
+        check_pos("pallet.width_m", p.width_m)?;
+        check_pos("pallet.height_m", p.height_m)?;
+        check_pos("pallet.max_mass_kg", p.max_mass_kg)?;
+    }
+
+    for hw in &spec.highways {
+        check_pos("highway.width_m", hw.width_m)?;
+        check_pos("highway.speed_limit_mps", hw.speed_limit_mps)?;
+        let length = Vec2::from_array(hw.start).distance(Vec2::from_array(hw.end));
+        if !length.is_finite() || length > 12.0 * u16::MAX as f32 {
+            return Err(SchemaError::InvalidDimension("highway.length_m", length));
+        }
+    }
+    let mut seen_docks = FxHashSet::default();
+    for d in &spec.docks {
+        if !seen_docks.insert(d.id.as_str()) {
+            return Err(SchemaError::DuplicateId(d.id.clone()));
+        }
+        check_pos("dock.slot_pitch_m", d.slot_pitch_m)?;
+    }
+
+    let mut seen_lanes = FxHashSet::default();
+    for l in &spec.staging_lanes {
+        if !seen_lanes.insert(l.id.as_str()) {
+            return Err(SchemaError::DuplicateId(l.id.clone()));
+        }
+        check_pos("lane.slot_pitch_m", l.slot_pitch_m)?;
+        check_pos("lane.lane_width_m", l.lane_width_m)?;
+    }
+
+    let mut seen_chargers = FxHashSet::default();
+    for c in &spec.chargers {
+        if !seen_chargers.insert(c.id.as_str()) {
+            return Err(SchemaError::DuplicateId(c.id.clone()));
+        }
+        check_pos("charger.power_w", c.power_w)?;
+    }
+
+    let mut seen_parking = FxHashSet::default();
+    for pb in &spec.parking_bays {
+        if !seen_parking.insert(pb.id.as_str()) {
+            return Err(SchemaError::DuplicateId(pb.id.clone()));
+        }
+    }
+
+    let validate_rack = |rack: &RackSpec| -> Result<(), SchemaError> {
+        check_pos("rack.bay_width_m", rack.bay_width_m)?;
+        check_pos("rack.rack_depth_m", rack.rack_depth_m)?;
+        check_nonneg("rack.flue_gap_m", rack.flue_gap_m)?;
+        check_pos("rack.pallets_per_bay", rack.pallets_per_bay as f32)?;
+        check_pos("rack.max_weight_per_slot_kg", rack.max_weight_per_slot_kg)?;
+        check_pos("rack.upright_width_m", rack.upright_width_m)?;
+        check_pos("rack.upright_depth_m", rack.upright_depth_m)?;
+        check_pos("rack.beam_height_m", rack.beam_height_m)?;
+        if rack.level_heights_m.len() > u8::MAX as usize {
+            return Err(SchemaError::InvalidDimension(
+                "rack.level_count",
+                rack.level_heights_m.len() as f32,
+            ));
+        }
+        for &h in &rack.level_heights_m {
+            check_nonneg("rack.level_height_m", h)?;
+        }
+        for &h in &rack.level_clearances_m {
+            check_pos("rack.level_clearance_m", h)?;
+        }
+        Ok(())
+    };
+    for row in &spec.explicit_racks {
+        validate_rack(&row.rack)?;
+        check_pos("aisle_width_m", row.aisle_width_m)?;
+        check_pos("bay_count", row.bay_count as f32)?;
+    }
+    for z in &spec.zones {
+        if let Some(fill) = &z.storage_fill {
+            if !fill.orientation_deg.is_finite() {
+                return Err(SchemaError::NonFiniteValue("orientation_deg"));
+            }
+            check_pos("aisle_width_m", fill.aisle_width_m)?;
+            check_pos("cross_aisle_width_m", fill.cross_aisle_width_m)?;
+            validate_rack(&fill.rack)?;
+            check_nonneg("pillar_clearance_m", fill.pillar_clearance_m)?;
+        }
+    }
+
+    let fleet_count: u64 = spec.fleet.iter().map(|g| u64::from(g.count)).sum();
+    if fleet_count > u16::MAX as u64 {
+        return Err(SchemaError::InvalidDimension(
+            "fleet_count",
+            fleet_count as f32,
+        ));
+    }
+    for g in &spec.fleet {
+        for (name, value) in [
+            ("initial_soc_min", g.initial_soc_min),
+            ("initial_soc_max", g.initial_soc_max),
+        ] {
+            if let Some(s) = value
+                && !(0.0..=1.0).contains(&s)
+            {
+                return Err(SchemaError::InvalidDimension(name, s));
+            }
+        }
+        if let (Some(min), Some(max)) = (g.initial_soc_min, g.initial_soc_max)
+            && min > max
+        {
+            return Err(SchemaError::InvalidDimension("initial_soc_max", max));
+        }
+    }
+
+    Ok(())
 }

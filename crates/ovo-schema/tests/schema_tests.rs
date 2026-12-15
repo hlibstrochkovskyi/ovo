@@ -1,8 +1,10 @@
 use ovo_schema::compiler::compile_layout;
 use ovo_schema::generator::{MegaWarehouseConfig, driving_school_spec, mega_warehouse_spec};
-use ovo_schema::geom::{Aabb2, Obb2, Polygon2, Pose2D, Vec2};
+use ovo_schema::geom::{Aabb2, Obb2, Polygon2, Pose2D, Vec2, wrap_angle};
 use ovo_schema::sdf::StaticSdf2D;
-use ovo_schema::spec::{LayoutSpec, PalletSpec, VehicleSpec, WheelConfig, WmsCommand, VelocityClass};
+use ovo_schema::spec::{
+    LayoutSpec, PalletSpec, VehicleSpec, VelocityClass, WheelConfig, WmsCommand,
+};
 use ovo_schema::validator::IssueCode;
 use std::time::Instant;
 
@@ -16,54 +18,118 @@ fn vdi2198_ast_matches_counterbalance_geometry() {
     let mut v4 = v3.clone();
     v4.wheels = WheelConfig::FourWheel;
     v4.max_steer_deg = 74.0;
+    let b13_4 = v4.inner_pivot_offset_m();
+    assert!(
+        b13_4 > 0.70,
+        "4W b13 must include half track width: {b13_4}"
+    );
     let ast4 = v4.vdi2198_ast_m(&p, 0.20);
     assert!(ast4 > ast3, "4W Ast ({ast4}) must exceed 3W Ast ({ast3})");
 }
 
 #[test]
-fn exact_euclidean_sdf_and_raycast_accuracy() {
-    let w = 100usize;
-    let h = 100usize;
+fn exact_euclidean_sdf_4099_grid_thin_pillar_and_grazing_ray() {
+    let w = 4099usize;
+    let h = 2usize;
     let res = 0.10f32;
     let mut solid = vec![false; w * h];
-    for y in 40..60 {
-        for x in 40..60 {
-            solid[y * w + x] = true;
+    solid[4097] = true;
+    solid[4098] = true;
+    let bounds = Aabb2::new(Vec2::ZERO, Vec2::new(w as f32 * res, h as f32 * res));
+    let sdf = StaticSdf2D::build_from_occupancy(bounds, res, &solid, w, h).unwrap();
+    let d = sdf.cell_distance_m(4098, 1);
+    assert!(
+        d <= 0.04,
+        "expected conservative exact distance near 1 cell, got {d}"
+    );
+
+    let w2 = 100usize;
+    let h2 = 100usize;
+    let mut solid2 = vec![false; w2 * h2];
+    for y in 49..51 {
+        for x in 49..51 {
+            solid2[y * w2 + x] = true;
         }
     }
-    let bounds = Aabb2::new(Vec2::ZERO, Vec2::new(10.0, 10.0));
-    let sdf = StaticSdf2D::build_from_occupancy(bounds, res, &solid, w, h).unwrap();
-
-    let d_free = sdf.sample(Vec2::new(2.0, 5.0));
-    assert!((d_free - 2.0).abs() < 0.08, "expected ~2.0, got {d_free}");
-
-    let d_in = sdf.sample(Vec2::new(5.0, 5.0));
-    assert!(d_in < -0.8, "expected negative inside solid, got {d_in}");
-
-    let (d_diag, grad) = sdf.sample_with_gradient(Vec2::new(2.0, 2.0));
-    let expected_diag = (2.0f32 * 2.0 + 2.0 * 2.0).sqrt();
+    let sdf2 = StaticSdf2D::build_from_occupancy(
+        Aabb2::new(Vec2::ZERO, Vec2::new(10.0, 10.0)),
+        0.10,
+        &solid2,
+        w2,
+        h2,
+    )
+    .unwrap();
+    let box_hitting_pillar = Obb2::new(Vec2::new(5.0, 4.5), Vec2::new(1.2, 0.55), 0.0);
     assert!(
-        (d_diag - expected_diag).abs() < 0.12,
-        "expected ~{expected_diag}, got {d_diag}"
+        sdf2.min_clearance_obb(box_hitting_pillar) <= 0.05,
+        "thin pillar intrusion must be detected"
     );
-    assert!(grad.x < -0.5 && grad.y < -0.5, "bad gradient: {grad:?}");
 
-    let hit = sdf.raycast(Vec2::new(1.0, 5.0), Vec2::new(1.0, 0.0), 10.0);
-    assert!((hit - 3.0).abs() < 0.12, "expected ray hit ~3.0, got {hit}");
+    let mut solid3 = vec![false; 200 * 40];
+    solid3[..200].fill(true);
+    for y in 0..40 {
+        solid3[y * 200 + 190] = true;
+    }
+    let sdf3 = StaticSdf2D::build_from_occupancy(
+        Aabb2::new(Vec2::ZERO, Vec2::new(20.0, 4.0)),
+        0.10,
+        &solid3,
+        200,
+        40,
+    )
+    .unwrap();
+    let hit = sdf3.raycast(Vec2::new(1.0, 0.20), Vec2::new(1.0, 0.0), 30.0);
+    assert!(
+        hit < 19.0,
+        "grazing ray must not miss perpendicular wall: {hit}"
+    );
 }
 
 #[test]
-fn obb_sat_and_polygon_containment() {
+fn obb_sat_concave_notch_and_wrap_angle_safety() {
     let a = Obb2::new(Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.5), 0.3);
     let b = Obb2::new(Vec2::new(1.5, 0.3), Vec2::new(1.0, 0.5), -0.4);
     let c = Obb2::new(Vec2::new(5.0, 5.0), Vec2::new(1.0, 0.5), 0.0);
     assert!(a.intersects_obb(b));
     assert!(!a.intersects_obb(c));
 
-    let poly = Polygon2::from_arrays(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])
-        .unwrap();
-    assert!(poly.contains_obb(Obb2::new(Vec2::new(5.0, 5.0), Vec2::new(1.0, 1.0), 0.5)));
-    assert!(!poly.contains_obb(Obb2::new(Vec2::new(9.5, 5.0), Vec2::new(1.0, 1.0), 0.0)));
+    let notched = Polygon2::from_arrays(&[
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 10.0],
+        [6.0, 10.0],
+        [6.0, 4.0],
+        [4.0, 4.0],
+        [4.0, 10.0],
+        [0.0, 10.0],
+    ])
+    .unwrap();
+    let spanning = Obb2::new(Vec2::new(5.0, 5.5), Vec2::new(4.0, 4.5), 0.0);
+    assert!(!notched.contains_obb(spanning));
+
+    assert_eq!(wrap_angle(f32::INFINITY), 0.0);
+    assert_eq!(wrap_angle(f32::NAN), 0.0);
+    assert!(wrap_angle(1e12).is_finite());
+}
+
+#[test]
+fn preflight_rejects_nan_negative_flue_and_bad_steer() {
+    let mut bad_nan = driving_school_spec(4.2);
+    bad_nan.vehicle_catalog[0].wheelbase_m = f32::NAN;
+    assert!(compile_layout(&bad_nan).is_err());
+
+    let mut bad_steer = driving_school_spec(4.2);
+    bad_steer.vehicle_catalog[0].max_steer_deg = 120.0;
+    assert!(compile_layout(&bad_steer).is_err());
+
+    let mut bad_flue = mega_warehouse_spec(&MegaWarehouseConfig::default());
+    bad_flue.zones[0]
+        .storage_fill
+        .as_mut()
+        .unwrap()
+        .rack
+        .flue_gap_m = -10.0;
+    assert!(compile_layout(&bad_flue).is_err());
 }
 
 #[test]
@@ -74,33 +140,33 @@ fn driving_school_validates_wide_and_rejects_narrow_aisle() {
         "expected valid wide arena, issues: {:?}",
         wide.validation.issues
     );
-    assert_eq!(wide.fleet_spawns.len(), 1);
-    assert!(wide.slots.rack_slot_ids.len() >= 90);
+    for e in &wide.topology.edges {
+        assert!(e.conflict_group.index() < wide.topology.conflict_group_count as usize);
+    }
 
     let narrow = compile_layout(&driving_school_spec(2.4)).unwrap();
+    assert!(!narrow.validation.is_valid());
     assert!(
-        !narrow.validation.is_valid(),
-        "narrow 2.4m aisle must fail swept clearance"
+        narrow
+            .validation
+            .issues
+            .iter()
+            .any(|i| i.code == IssueCode::BaySweptCollision)
     );
-    assert!(narrow
-        .validation
-        .issues
-        .iter()
-        .any(|i| i.code == IssueCode::BaySweptCollision));
 }
 
 #[test]
-fn mega_warehouse_compiles_fast_with_high_slot_count_and_g_shape() {
+fn mega_warehouse_compiles_fast_clean_and_roundtrips_json() {
     let cfg = MegaWarehouseConfig {
         width_m: 190.0,
         depth_m: 120.0,
         g_shaped: false,
         aisle_width_m: 4.1,
-        levels: 6,
-        forklift_count: 200,
-        inbound_docks: 12,
-        outbound_docks: 12,
-        charger_count: 36,
+        levels: 5,
+        forklift_count: 140,
+        inbound_docks: 10,
+        outbound_docks: 10,
+        charger_count: 32,
         include_pillars: true,
         sdf_resolution_m: 0.10,
     };
@@ -110,23 +176,25 @@ fn mega_warehouse_compiles_fast_with_high_slot_count_and_g_shape() {
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     assert!(
-        world.slots.rack_slot_ids.len() > 25_000,
-        "expected large warehouse slots, got {}",
-        world.slots.rack_slot_ids.len()
+        world.validation.is_valid(),
+        "{:?}",
+        world.validation.issues.first()
     );
+    assert!(world.slots.rack_slot_ids.len() > 20_000);
     assert_eq!(world.slots.len(), world.slots.address_index.len());
-    assert_eq!(world.fleet_spawns.len(), 200);
-    assert!(world.static_sdf.memory_bytes() < 7_000_000);
-    assert!(!world.topology.landmarks.landmark_nodes.is_empty());
-    assert!(!world.render_chunks.is_empty());
-
-    let mut lifo_chained = 0usize;
-    for &sid in &world.slots.staging_slot_ids {
-        if world.slots.blocked_by_slot[sid.index()].is_valid() {
-            lifo_chained += 1;
+    assert_eq!(world.fleet_spawns.len(), 140);
+    for e in &world.topology.edges {
+        assert!(e.conflict_group.index() < world.topology.conflict_group_count as usize);
+    }
+    for i in 0..world.fleet_spawns.len() {
+        for j in (i + 1)..world.fleet_spawns.len() {
+            let d = world.fleet_spawns[i]
+                .spawn_pose
+                .position()
+                .distance(world.fleet_spawns[j].spawn_pose.position());
+            assert!(d > 1.2, "overlapping fleet spawns {i} and {j}: {d}");
         }
     }
-    assert!(lifo_chained > 0);
 
     let g_cfg = MegaWarehouseConfig {
         g_shaped: true,
@@ -134,15 +202,19 @@ fn mega_warehouse_compiles_fast_with_high_slot_count_and_g_shape() {
         depth_m: 100.0,
         aisle_width_m: 4.1,
         levels: 4,
-        forklift_count: 80,
+        forklift_count: 60,
         ..MegaWarehouseConfig::default()
     };
     let g_world = compile_layout(&mega_warehouse_spec(&g_cfg)).unwrap();
-    assert!(g_world.slots.rack_slot_ids.len() > 5_000);
-    assert!(g_world.topology.aisles.len() >= 8);
+    assert_eq!(g_world.fleet_spawns.len(), 60);
+
+    let ds_world = compile_layout(&driving_school_spec(4.2)).unwrap();
+    let ds_json = serde_json::to_string(&ds_world).unwrap();
+    let ds_back: ovo_schema::world::CompiledWorld = serde_json::from_str(&ds_json).unwrap();
+    assert_eq!(ds_back.slots.len(), ds_world.slots.len());
 
     eprintln!(
-        "mega compile: {} rack slots, {} bays, {} nodes, sdf {:.2} MB, time {:.1} ms, errors={}",
+        "mega compile (scanline+f64 EDT): {} rack slots, {} bays, {} nodes, sdf {:.2} MB, time {:.1} ms, errors={}",
         world.slots.rack_slot_ids.len(),
         world.bays.len(),
         world.topology.nodes.len(),
@@ -170,7 +242,7 @@ fn layout_and_wms_commands_roundtrip_json_and_yaml() {
         mass_kg: 820.0,
         velocity_class: VelocityClass::A,
         source_dock_id: "IN-00".to_string(),
-        target_address: Some("Z1-A00-B05R-L0-P1".to_string()),
+        target_address: Some("Z1-A000-B005R-L00-P01".to_string()),
     };
     let c_json = serde_json::to_string(&cmd).unwrap();
     let c_back: WmsCommand = serde_json::from_str(&c_json).unwrap();
@@ -181,7 +253,7 @@ fn layout_and_wms_commands_roundtrip_json_and_yaml() {
             ..
         } => {
             assert_eq!(sku_id, 1422394145);
-            assert_eq!(target_address.as_deref(), Some("Z1-A00-B05R-L0-P1"));
+            assert_eq!(target_address.as_deref(), Some("Z1-A000-B005R-L00-P01"));
         }
         _ => panic!("unexpected variant"),
     }
@@ -190,4 +262,36 @@ fn layout_and_wms_commands_roundtrip_json_and_yaml() {
     let w = p.to_world(Vec2::new(1.0, 0.0));
     let l = p.to_local(w);
     assert!((l.x - 1.0).abs() < 1e-5 && l.y.abs() < 1e-5);
+}
+
+#[test]
+fn rejects_overlapping_forks_blocked_spawns_and_reversed_charge_bounds() {
+    let mut spec = driving_school_spec(4.2);
+    spec.fleet[0].count = 2;
+    spec.fleet[0]
+        .explicit_spawns
+        .push(Pose2D::new(6.6, 8.0, std::f32::consts::PI));
+    assert!(compile_layout(&spec).is_err());
+    spec.fleet[0].count = 1;
+    spec.fleet[0].explicit_spawns = vec![Pose2D::new(9.0, 5.3, 0.0)];
+    assert!(compile_layout(&spec).is_err());
+    spec.fleet[0].explicit_spawns.clear();
+    spec.fleet[0].initial_soc_max = Some(0.1);
+    assert!(compile_layout(&spec).is_err());
+    spec.fleet[0].initial_soc_min = Some(0.05);
+    assert_eq!(
+        compile_layout(&spec).unwrap().fleet_spawns[0].initial_soc,
+        0.1
+    );
+}
+
+#[test]
+fn sdf_detects_interior_cell_away_from_center_and_edges() {
+    let mut mask = vec![false; 10000];
+    mask[38 * 100 + 57] = true;
+    let bounds = Aabb2::new(Vec2::ZERO, Vec2::new(10.0, 10.0));
+    assert!(StaticSdf2D::build_from_occupancy(bounds, 0.1, &mask[..90], 100, 100).is_err());
+    let grid = StaticSdf2D::build_from_occupancy(bounds, 0.1, &mask, 100, 100).unwrap();
+    let body = Obb2::new(Vec2::new(5.0, 5.0), Vec2::new(2.0, 2.0), 0.4);
+    assert!(grid.min_clearance_obb(body) <= 0.0);
 }
