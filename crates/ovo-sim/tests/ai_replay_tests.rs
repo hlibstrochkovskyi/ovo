@@ -22,7 +22,8 @@ fn pure_rust_mlp_inference_and_neural_hot_swap() {
             DenseLayer::zeros(128, 128, Activation::Tanh),
             DenseLayer::zeros(128, 2, Activation::Tanh),
         ],
-    );
+    )
+    .unwrap();
     let slot_model = MlpModel::new(
         "slotter_v1",
         1,
@@ -30,7 +31,8 @@ fn pure_rust_mlp_inference_and_neural_hot_swap() {
             DenseLayer::zeros(SLOT_FEAT_DIM, 64, Activation::Relu),
             DenseLayer::zeros(64, 1, Activation::Linear),
         ],
-    );
+    )
+    .unwrap();
     let disp_model = MlpModel::new(
         "dispatcher_v1",
         1,
@@ -38,13 +40,14 @@ fn pure_rust_mlp_inference_and_neural_hot_swap() {
             DenseLayer::zeros(DISPATCH_FEAT_DIM, 64, Activation::Relu),
             DenseLayer::zeros(64, 1, Activation::Linear),
         ],
-    );
+    )
+    .unwrap();
 
     let obs = [0.25f32; MICRO_OBS_DIM];
     let mut out = [0.0f32; 2];
     let t0 = Instant::now();
     for _ in 0..10_000 {
-        pilot_model.forward_stack::<256>(&obs, &mut out);
+        pilot_model.forward_stack::<256>(&obs, &mut out).unwrap();
     }
     let us_per_inf = t0.elapsed().as_secs_f64() * 1e6 / 10_000.0;
     assert!(out[0].is_finite() && out[1].is_finite());
@@ -100,7 +103,10 @@ fn vec_micro_env_throughput_and_bc_dataset_recording() {
     let mut small_env = VecMicroEnv::new(4, 11, CurriculumStage::AngledAlignment, 4.2, true);
     let bc = small_env.record_bc_dataset(50);
     assert_eq!(bc.len(), 200);
-    assert!(bc.iter().all(|t| t.action[0].is_finite() && t.action[1].is_finite()));
+    assert!(
+        bc.iter()
+            .all(|t| t.action[0].is_finite() && t.action[1].is_finite())
+    );
 
     eprintln!(
         "VecMicroEnv (128 envs): {:.0} env-steps/sec ({:.2} ms for {} steps)",
@@ -135,7 +141,11 @@ fn replay_recorder_fits_8_hour_200_bot_shift_under_50mb() {
     }
 
     let mb = rec.memory_bytes() as f64 / (1024.0 * 1024.0);
-    assert!(mb < 50.0, "expected < 50 MB for 8h replay, got {:.2} MB", mb);
+    assert!(
+        mb < 50.0,
+        "expected < 50 MB for 8h replay, got {:.2} MB",
+        mb
+    );
 
     let t0 = Instant::now();
     let (kf_tick, frames) = rec.decode_keyframe_at_or_before(300_123).unwrap();
@@ -146,4 +156,26 @@ fn replay_recorder_fits_8_hour_200_bot_shift_under_50mb() {
         "8h Replay (200 bots, 2880 LZ4 keyframes): {:.2} MB, seek decode: {:.1} us",
         mb, seek_us
     );
+}
+
+#[test]
+fn malformed_models_and_nonfinite_inference_are_rejected() {
+    let layer = DenseLayer::zeros(2, 1, Activation::Linear);
+    let mut bad = layer.clone();
+    bad.layer_norm_beta = Some(vec![1.0]);
+    assert!(MlpModel::new("bad", 1, vec![bad]).is_err());
+    let mut bad = layer.clone();
+    bad.weights[0] = f32::INFINITY;
+    assert!(MlpModel::new("bad", 1, vec![bad]).is_err());
+    assert!(MlpModel::new("bad", 1, vec![layer.clone(), layer.clone()]).is_err());
+    let mut huge = layer;
+    huge.weights.fill(f32::MAX);
+    let model = MlpModel::new("huge", 1, vec![huge]).unwrap();
+    let mut out = [3.0];
+    assert!(model.forward_stack::<1>(&[0.0, 0.0], &mut out).is_err());
+    assert!(model.forward_stack::<2>(&[2.0, 2.0], &mut out).is_err());
+    assert_eq!(out, [3.0]);
+    let mut json = serde_json::to_value(model).unwrap();
+    json["layers"][0]["weights"] = serde_json::json!([]);
+    assert!(MlpModel::from_bytes(&serde_json::to_vec(&json).unwrap()).is_err());
 }

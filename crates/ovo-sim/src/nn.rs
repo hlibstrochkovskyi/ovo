@@ -1,6 +1,7 @@
 use crate::collision::{SimView, cast_virtual_lidar};
 use crate::engine::ideal_dock_pose;
 use crate::kinematics::ControlCmd;
+use crate::pilot::DeterministicPilot;
 use crate::state::DockPhase;
 use crate::trace::CandidateScore;
 use crate::traffic::RoutePlan;
@@ -8,8 +9,8 @@ use crate::traits::{
     DispatchAction, DispatchCandidateFeatures, DispatchDecision, Dispatcher, MotionPilot,
     SlotCandidateFeatures, SlotDecision, Slotter,
 };
-use crate::wms::{Task, TaskStatus, WmsState};
-use ovo_schema::geom::{Vec2, angle_diff, sincos_f32, sqrt_f32};
+use crate::wms::{Task, WmsState};
+use ovo_schema::geom::{Vec2, angle_diff, sincos_f32};
 use ovo_schema::ids::ForkliftId;
 use ovo_schema::spec::VelocityClass;
 use ovo_schema::world::CompiledWorld;
@@ -52,7 +53,7 @@ impl DenseLayer {
         }
     }
 
-    pub fn forward_into(&self, input: &[f32], output: &mut [f32]) {
+    fn forward_into(&self, input: &[f32], output: &mut [f32]) -> Result<(), &'static str> {
         debug_assert_eq!(input.len(), self.in_dim);
         debug_assert_eq!(output.len(), self.out_dim);
         let in_dim = self.in_dim;
@@ -72,23 +73,29 @@ impl DenseLayer {
                 sum += row[k] * input[k];
                 k += 1;
             }
+            if !sum.is_finite() {
+                return Err("non-finite layer output");
+            }
             *out_val = sum;
         }
 
         if let (Some(gamma), Some(beta)) = (&self.layer_norm_gamma, &self.layer_norm_beta) {
-            let n = self.out_dim as f32;
-            let mean = output.iter().sum::<f32>() / n;
+            let n = self.out_dim as f64;
+            let mean = output.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
             let var = output
                 .iter()
                 .map(|&v| {
-                    let d = v - mean;
+                    let d = f64::from(v) - mean;
                     d * d
                 })
-                .sum::<f32>()
+                .sum::<f64>()
                 / n;
-            let inv_std = 1.0 / sqrt_f32(var + 1e-5);
+            let inv_std = 1.0 / libm::sqrt(var + 1e-5);
             for i in 0..self.out_dim {
-                output[i] = ((output[i] - mean) * inv_std) * gamma[i] + beta[i];
+                output[i] = ((f64::from(output[i]) - mean) * inv_std) as f32 * gamma[i] + beta[i];
+                if !output[i].is_finite() {
+                    return Err("non-finite normalization");
+                }
             }
         }
 
@@ -113,36 +120,95 @@ impl DenseLayer {
                 }
             }
         }
+        Ok(())
     }
 }
 
+#[derive(Deserialize)]
+struct ModelData {
+    name: String,
+    version: u32,
+    layers: Vec<DenseLayer>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "ModelData")]
 pub struct MlpModel {
     pub name: String,
     pub version: u32,
-    pub layers: Vec<DenseLayer>,
-    pub max_hidden: usize,
+    layers: Vec<DenseLayer>,
+    max_hidden: usize,
+}
+
+impl TryFrom<ModelData> for MlpModel {
+    type Error = &'static str;
+    fn try_from(data: ModelData) -> Result<Self, Self::Error> {
+        Self::new(data.name, data.version, data.layers)
+    }
 }
 
 impl MlpModel {
-    pub fn new(name: impl Into<String>, version: u32, layers: Vec<DenseLayer>) -> Self {
-        let max_hidden = layers
-            .iter()
-            .map(|l| l.in_dim.max(l.out_dim))
-            .max()
-            .unwrap_or(1);
-        Self {
+    pub fn new(
+        name: impl Into<String>,
+        version: u32,
+        layers: Vec<DenseLayer>,
+    ) -> Result<Self, &'static str> {
+        if layers.is_empty() || layers.len() > 64 {
+            return Err("expected 1 to 64 dense layers");
+        }
+        let mut prev = layers[0].in_dim;
+        let mut max_hidden = prev;
+        for l in &layers {
+            if l.in_dim != prev || !(1..=256).contains(&l.in_dim) || !(1..=256).contains(&l.out_dim)
+            {
+                return Err("invalid or disconnected layer dimensions");
+            }
+            let valid = |values: &[f32], n: usize| {
+                values.len() == n && values.iter().all(|v| v.is_finite())
+            };
+            if !valid(&l.weights, l.in_dim * l.out_dim) || !valid(&l.bias, l.out_dim) {
+                return Err("invalid layer weights or bias");
+            }
+            match (&l.layer_norm_gamma, &l.layer_norm_beta) {
+                (None, None) => {}
+                (Some(g), Some(b)) if valid(g, l.out_dim) && valid(b, l.out_dim) => {}
+                _ => return Err("invalid layer normalization parameters"),
+            }
+            prev = l.out_dim;
+            max_hidden = max_hidden.max(prev);
+        }
+        Ok(Self {
             name: name.into(),
             version,
             layers,
             max_hidden,
-        }
+        })
     }
 
-    pub fn forward_stack<const MAX_W: usize>(&self, input: &[f32], out: &mut [f32]) {
+    pub fn check_shape(
+        &self,
+        inputs: usize,
+        outputs: usize,
+        capacity: usize,
+    ) -> Result<(), &'static str> {
+        if self.max_hidden > capacity
+            || self.layers[0].in_dim != inputs
+            || self.layers.last().unwrap().out_dim != outputs
+        {
+            return Err("model dimensions do not match inference target");
+        }
+        Ok(())
+    }
+
+    pub fn forward_stack<const MAX_W: usize>(
+        &self,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), &'static str> {
+        self.check_shape(input.len(), out.len(), MAX_W)?;
         let mut buf_a = [0.0f32; MAX_W];
         let mut buf_b = [0.0f32; MAX_W];
-        let n_in = input.len().min(MAX_W);
+        let n_in = input.len();
         buf_a[..n_in].copy_from_slice(&input[..n_in]);
         let mut cur_len = n_in;
         let mut a_is_src = true;
@@ -150,17 +216,21 @@ impl MlpModel {
         for layer in &self.layers {
             let next_len = layer.out_dim;
             if a_is_src {
-                layer.forward_into(&buf_a[..cur_len], &mut buf_b[..next_len]);
+                layer.forward_into(&buf_a[..cur_len], &mut buf_b[..next_len])?;
             } else {
-                layer.forward_into(&buf_b[..cur_len], &mut buf_a[..next_len]);
+                layer.forward_into(&buf_b[..cur_len], &mut buf_a[..next_len])?;
             }
             cur_len = next_len;
             a_is_src = !a_is_src;
         }
 
-        let src = if a_is_src { &buf_a[..cur_len] } else { &buf_b[..cur_len] };
-        let copy_n = out.len().min(src.len());
-        out[..copy_n].copy_from_slice(&src[..copy_n]);
+        let src = if a_is_src {
+            &buf_a[..cur_len]
+        } else {
+            &buf_b[..cur_len]
+        };
+        out.copy_from_slice(src);
+        Ok(())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -251,60 +321,36 @@ impl MotionPilot for NeuralPilot {
         agent_idx: usize,
         route: Option<&RoutePlan>,
         active_task: Option<&Task>,
-        _dt: f32,
+        dt: f32,
     ) -> ControlCmd {
-        let world = view.world;
+        let mut cmd = DeterministicPilot.compute_command(view, agent_idx, route, active_task, dt);
         let f = view.forklifts;
-        let spec = &world.vehicles[f.archetype_idx[agent_idx] as usize];
-        let pose = f.pose(agent_idx);
-
-        let (goal_pose, goal_z) = if let Some(task) = active_task {
-            let target_slot = match task.status {
-                TaskStatus::Assigned | TaskStatus::PickingUp => task.source_slot,
-                _ => task.target_slot,
-            };
-            if f.dock_phase[agent_idx] != DockPhase::Transit && target_slot.is_valid() {
-                let p_len = world.pallets[0].length_m;
-                (
-                    ideal_dock_pose(world, spec, target_slot, p_len),
-                    world.slots.pos_z[target_slot.index()],
-                )
-            } else if let Some(r) = route
-                && let Some(nid) = r.next_base_node().or_else(|| r.base_end_node())
-            {
-                let n = &world.topology.nodes[nid.index()];
-                (ovo_schema::geom::Pose2D::new(n.pos.x, n.pos.y, n.yaw_hint), 0.15)
-            } else {
-                (pose, 0.15)
-            }
-        } else {
-            return ControlCmd {
-                target_v_rear: 0.0,
-                target_steer_rad: 0.0,
-                target_mast_h: 0.15,
-                target_tilt_deg: -2.0,
-                emergency_stop: false,
-            };
+        let Some(task) = active_task else {
+            return cmd;
         };
-
+        if f.dock_phase[agent_idx] != DockPhase::InsertForks || !task.source_slot.is_valid() {
+            return cmd;
+        }
+        let world = view.world;
+        let spec = &world.vehicles[f.archetype_idx[agent_idx] as usize];
+        let Some(load) = view.pallets.get(task.pallet_id) else {
+            return cmd;
+        };
+        let goal_pose = ideal_dock_pose(
+            world,
+            spec,
+            task.source_slot,
+            world.pallets[load.archetype_idx as usize].length_m,
+        );
+        let goal_z = world.slots.pos_z[task.source_slot.index()];
         let mut obs = [0.0f32; MICRO_OBS_DIM];
         build_micro_observation(view, agent_idx, goal_pose, goal_z, &mut obs);
         let mut act = [0.0f32; 2];
-        self.model.forward_stack::<256>(&obs, &mut act);
-
-        let v_cmd = act[0].clamp(-1.0, 1.0) * spec.max_speed_empty_mps;
-        let steer_cmd = act[1].clamp(-1.0, 1.0) * spec.max_steer_rad();
-        ControlCmd {
-            target_v_rear: v_cmd,
-            target_steer_rad: steer_cmd,
-            target_mast_h: goal_z,
-            target_tilt_deg: if f.dock_phase[agent_idx] == DockPhase::Transit {
-                -2.5
-            } else {
-                0.0
-            },
-            emergency_stop: false,
+        if self.model.forward_stack::<256>(&obs, &mut act).is_ok() {
+            cmd.target_v_rear = act[0].clamp(-1.0, 1.0) * spec.max_speed_empty_mps;
+            cmd.target_steer_rad = act[1].clamp(-1.0, 1.0) * spec.max_steer_rad();
         }
+        cmd
     }
 }
 
@@ -339,7 +385,7 @@ impl Slotter for NeuralSlotter {
                 c.weight_margin_ratio,
             ];
             let mut out = [0.0f32; 1];
-            self.scorer.forward_stack::<128>(&feat, &mut out);
+            self.scorer.forward_stack::<128>(&feat, &mut out).ok()?;
             scored.push((out[0], i));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -419,7 +465,13 @@ impl Dispatcher for NeuralDispatcher {
                 c.aisle_congestion,
             ];
             let mut out = [0.0f32; 1];
-            self.scorer.forward_stack::<128>(&feat, &mut out);
+            if self.scorer.forward_stack::<128>(&feat, &mut out).is_err() {
+                return DispatchDecision {
+                    action: DispatchAction::Hold,
+                    top_candidates: [CandidateScore::default(); 3],
+                    candidate_count: 0,
+                };
+            }
             scored.push((out[0], i));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
