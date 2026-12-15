@@ -331,6 +331,14 @@ fn mega_fleet_parallel_and_sequential_are_bit_identical() {
     }
 
     assert_eq!(eng_seq.state_hash(), eng_par.state_hash());
+    assert_eq!(
+        eng_seq.traces.total_written(),
+        eng_par.traces.total_written()
+    );
+    assert_eq!(
+        serde_json::to_vec(&eng_seq.traces.iter_chronological().collect::<Vec<_>>()).unwrap(),
+        serde_json::to_vec(&eng_par.traces.iter_chronological().collect::<Vec<_>>()).unwrap()
+    );
     eprintln!(
         "200 forklifts x 100 ticks parallel: {:.2} ms ({:.3} ms/tick)",
         par_ms,
@@ -373,4 +381,23 @@ fn high_steer_cannot_increase_the_speed_limit() {
         assert!(cap <= previous);
         previous = cap;
     }
+}
+
+#[test]
+fn physics_hash_detects_inventory_and_actuator_divergence() {
+    use ovo_schema::ids::TaskId;
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+    let mut engine = SimEngine::new(world, SimConfig::default());
+    let slot = engine.world.slots.rack_slot_ids[0];
+    let pid = engine.pallets.spawn(0, 7, 300.0, VelocityClass::A, slot, 0);
+    assert!(engine.slots.commit_place(slot, pid));
+    let original = engine.state_hash();
+    engine.forklifts.mast_tilt_deg[0] += 0.1;
+    let tilted = engine.state_hash();
+    assert_ne!(original, tilted);
+    engine.pallets.records[pid.index()].mass_kg += 1.0;
+    let heavier = engine.state_hash();
+    assert_ne!(heavier, tilted);
+    engine.slots.reserved_by_task[slot.index()] = TaskId::new(42);
+    assert_ne!(engine.state_hash(), heavier);
 }

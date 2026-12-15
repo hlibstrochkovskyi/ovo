@@ -514,18 +514,52 @@ impl SimEngine {
             }
         };
         mix(&self.tick.to_le_bytes());
-        for i in 0..self.forklifts.len() {
-            mix(&self.forklifts.x[i].to_bits().to_le_bytes());
-            mix(&self.forklifts.y[i].to_bits().to_le_bytes());
-            mix(&self.forklifts.yaw[i].to_bits().to_le_bytes());
-            mix(&self.forklifts.v_rear[i].to_bits().to_le_bytes());
-            mix(&self.forklifts.steer[i].to_bits().to_le_bytes());
-            mix(&self.forklifts.mast_h[i].to_bits().to_le_bytes());
-            mix(&self.forklifts.battery_wh[i].to_bits().to_le_bytes());
-            mix(&self.forklifts.carried_pallet[i].0.to_le_bytes());
+        mix(&self.total_collisions.to_le_bytes());
+        mix(&self.total_shield_interventions.to_le_bytes());
+        let fleet = &self.forklifts;
+        mix(&(fleet.len() as u64).to_le_bytes());
+        for i in 0..fleet.len() {
+            for field in [
+                fleet.x[i],
+                fleet.y[i],
+                fleet.yaw[i],
+                fleet.v_rear[i],
+                fleet.v_front[i],
+                fleet.omega[i],
+                fleet.steer[i],
+                fleet.mast_h[i],
+                fleet.mast_tilt_deg[i],
+                fleet.battery_wh[i],
+                fleet.odometer_loaded_m[i],
+                fleet.odometer_empty_m[i],
+                fleet.energy_consumed_wh[i],
+            ] {
+                mix(&field.to_le_bytes());
+            }
+            mix(&fleet.archetype_idx[i].to_le_bytes());
+            mix(&fleet.carried_pallet[i].0.to_le_bytes());
+            mix(&fleet.target_slot[i].0.to_le_bytes());
+            mix(&[fleet.dock_phase[i] as u8]);
+            mix(&fleet.status_flags[i].to_le_bytes());
+            mix(&fleet.fault_until_tick[i].to_le_bytes());
         }
-        for &occ in &self.slots.occupancy {
+        mix(&(self.slots.occupancy.len() as u64).to_le_bytes());
+        for (i, &occ) in self.slots.occupancy.iter().enumerate() {
             mix(&[occ as u8]);
+            mix(&self.slots.pallet_id[i].0.to_le_bytes());
+            mix(&self.slots.reserved_by_task[i].0.to_le_bytes());
+        }
+        mix(&(self.pallets.records.len() as u64).to_le_bytes());
+        for pallet in &self.pallets.records {
+            mix(&pallet.id.0.to_le_bytes());
+            mix(&pallet.archetype_idx.to_le_bytes());
+            mix(&pallet.sku_id.to_le_bytes());
+            mix(&pallet.mass_kg.to_le_bytes());
+            mix(&[pallet.velocity_class as u8, pallet.location as u8]);
+            mix(&pallet.holder_slot.0.to_le_bytes());
+            mix(&pallet.holder_forklift.0.to_le_bytes());
+            mix(&pallet.reserved_by_task.0.to_le_bytes());
+            mix(&pallet.created_tick.to_le_bytes());
         }
         h
     }
