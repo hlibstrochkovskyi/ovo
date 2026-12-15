@@ -53,7 +53,7 @@ class ExtensionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ovo.run_surrogate_shift_json(dock_rate_per_hour=rate)
         metrics = json.loads(ovo.run_surrogate_shift_json(
-            hours=0.01, forklift_count=4, orders_per_hour=36000,
+            hours=0.05, forklift_count=4, orders_per_hour=7200,
             dock_queue_capacity=2, dock_rate_per_hour=5,
         ))
         self.assertEqual(len(metrics["docks"]), 16)
@@ -67,6 +67,12 @@ class ExtensionTests(unittest.TestCase):
             self.assertLessEqual(dock["peak_waiting"], 2)
             if dock["inbound"]:
                 self.assertLessEqual(dock["admitted"], 1)
+
+        faster = json.loads(ovo.run_surrogate_shift_json(
+            hours=0.05, forklift_count=4, orders_per_hour=7200,
+            dock_queue_capacity=2, dock_rate_per_hour=45,
+        ))
+        self.assertTrue(any(d["inbound"] and d["admitted"] > 1 for d in faster["docks"]))
 
     def test_expert_and_shift(self):
         obs, actions, rewards = self.env.record_bc(150)

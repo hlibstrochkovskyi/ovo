@@ -213,7 +213,7 @@ fn run_surrogate_shift_json(
         let world =
             Arc::new(compile_layout(&layout).map_err(|e| PyValueError::new_err(e.to_string()))?);
         let mut eng = SurrogateEngine::new(world, seed, 0.45, 400);
-        eng.dock_queue_capacity = dock_queue_capacity;
+        eng.set_dock_queue_capacity(dock_queue_capacity);
         let metrics = eng.run_shift(
             hours * 3600.0,
             orders_per_hour,

@@ -43,7 +43,7 @@ fn split_shift_matches_uninterrupted_run() {
 #[test]
 fn demand_arrives_while_agents_are_busy_and_stops_at_zero_rate() {
     let mut sim = school();
-    sim.dock_queue_capacity = 0;
+    sim.set_dock_queue_capacity(0);
     let metrics = run(&mut sim, 3.0, 36000.0);
     assert_eq!(metrics.demand_arrivals, 30);
     assert_eq!(metrics.rejected_arrivals, 29);
@@ -173,7 +173,7 @@ fn arrival_wakes_a_capable_forklift_in_a_mixed_fleet() {
 fn inbound_queue_has_finite_capacity_and_preserves_arrival_times() {
     use ovo_sim::wms::TaskKind;
     let mut sim = school();
-    sim.dock_queue_capacity = 2;
+    sim.set_dock_queue_capacity(2);
     let burst = run(&mut sim, 4.0, 3600.0);
     assert_eq!(
         (
@@ -246,4 +246,89 @@ fn outbound_service_owns_the_pallet_until_shipment_and_releases_the_forklift() {
         sim.slots.occupancy[task.target_slot.index()],
         SlotOccupancy::Empty
     );
+}
+
+#[test]
+fn matching_fractional_headways_do_not_reject_on_roundoff() {
+    let mut spec = driving_school_spec(4.2);
+    spec.docks[0].throughput_pallets_per_hr = 27.0;
+    let world = Arc::new(compile_layout(&spec).unwrap());
+    let mut sim = SurrogateEngine::new(world, 42, 0.0, 5);
+    sim.set_dock_queue_capacity(0);
+    run(&mut sim, 800.0, 27.0);
+    let hour = run(&mut sim, 2800.0, 27.0);
+    assert_eq!(hour.demand_arrivals, 27);
+    assert_eq!(hour.completed_arrivals, 27);
+    assert_eq!(hour.rejected_arrivals, 0);
+}
+
+#[test]
+fn manual_work_is_independent_of_generated_demand() {
+    use ovo_schema::spec::{VelocityClass, WmsCommand};
+    let mut sim = school();
+    let command = WmsCommand::Putaway {
+        command_id: 99,
+        sku_id: 5,
+        pallet_spec_id: sim.world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "DS-IN".into(),
+        target_address: None,
+    };
+    let ack = sim.wms.submit_command(
+        &sim.world,
+        &mut sim.slots,
+        &mut sim.pallets,
+        &AbcCongestionSlotter,
+        &sim.traffic.aisle_congestion,
+        &command,
+        0,
+        &mut Vec::new(),
+    );
+    assert!(matches!(ack, ovo_sim::wms::CommandAck::Accepted(_)));
+    let shift = run(&mut sim, 100.0, 0.0);
+    assert_eq!(shift.completed_putaways, 1);
+    assert_eq!(shift.completed_arrivals, 0);
+    assert_eq!(shift.in_progress, 0);
+    assert_eq!(shift.demand_arrivals, 0);
+}
+
+#[test]
+fn shrinking_the_queue_keeps_the_oldest_requests_and_counts_overflow() {
+    let mut sim = school();
+    let before = run(&mut sim, 12.0, 3600.0);
+    assert_eq!(before.waiting_arrivals, 11);
+    sim.set_dock_queue_capacity(2);
+    let after = run(&mut sim, 1.0, 0.0);
+    assert_eq!(after.rejected_arrivals, 9);
+    assert_eq!(after.waiting_arrivals, 2);
+    assert_eq!(after.docks[0].oldest_wait_s, 12.0);
+}
+
+#[test]
+fn corrupt_shipment_is_isolated_and_the_next_slot_can_ship() {
+    use ovo_schema::ids::TaskId;
+    use ovo_schema::spec::DockKind;
+    use ovo_sim::wms::TaskStatus;
+    let mut spec = driving_school_spec(4.2);
+    spec.docks[0].kind = DockKind::Outbound;
+    spec.docks[0].throughput_pallets_per_hr = 6.0;
+    spec.docks[0].slot_count = 2;
+    let world = Arc::new(compile_layout(&spec).unwrap());
+    let mut sim = SurrogateEngine::new(world, 42, 0.9, 1);
+    sim.run_shift(2.0, 3600.0, 1, &HeuristicDispatcher, &AbcCongestionSlotter);
+    run(&mut sim, 300.0, 0.0);
+    let first = sim.wms.tasks[0];
+    assert_eq!(first.status, TaskStatus::AwaitingShipment);
+    sim.slots.reserved_by_task[first.target_slot.index()] = TaskId::new(42);
+    let shift = run(&mut sim, 1500.0, 0.0);
+    assert_eq!(shift.transfer_failures, 1);
+    assert_eq!(shift.blocked_arrivals, 1);
+    assert_eq!(shift.completed_orders, 1);
+    assert_eq!(shift.in_progress, 0);
+    assert_eq!(
+        sim.slots.pallet_id[first.target_slot.index()],
+        first.pallet_id
+    );
+    assert_eq!(sim.wms.tasks[0].status, TaskStatus::ShipmentBlocked);
 }

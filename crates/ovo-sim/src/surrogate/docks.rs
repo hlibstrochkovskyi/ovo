@@ -5,6 +5,7 @@ use crate::wms::CommandAck;
 use ovo_schema::ids::{DockId, ForkliftId, TaskId};
 use ovo_schema::spec::{DockKind, VelocityClass, WmsCommand};
 use ovo_schema::world::CompiledDock;
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -15,6 +16,7 @@ pub struct DockMetrics {
     pub arrivals: u64,
     pub admitted: u64,
     pub completed: u64,
+    pub blocked: u64,
     pub waiting: usize,
     pub peak_waiting: usize,
     pub queue_full: u64,
@@ -38,6 +40,7 @@ struct Request {
 pub(super) struct DockQueue {
     waiting: VecDeque<Request>,
     outbound_service: VecDeque<TaskId>,
+    admitted_tasks: FxHashSet<TaskId>,
     ready_s: f64,
     interval_s: f64,
     pub(super) metrics: DockMetrics,
@@ -48,13 +51,32 @@ impl DockQueue {
         Self {
             waiting: VecDeque::new(),
             outbound_service: VecDeque::new(),
+            admitted_tasks: FxHashSet::default(),
             ready_s: 0.0,
-            interval_s: 3600.0 / f64::from(dock.throughput_pallets_per_hr),
+            interval_s: if dock.throughput_pallets_per_hr.is_finite()
+                && dock.throughput_pallets_per_hr > 0.0
+            {
+                3600.0 / f64::from(dock.throughput_pallets_per_hr)
+            } else {
+                0.0
+            },
             metrics: DockMetrics {
                 dock_id: dock.spec_id.clone(),
                 inbound: matches!(dock.kind, DockKind::Inbound | DockKind::AutoConveyorIn),
                 ..DockMetrics::default()
             },
+        }
+    }
+
+    pub(super) fn complete(&mut self, tid: TaskId) {
+        if self.admitted_tasks.remove(&tid) {
+            self.metrics.completed += 1;
+        }
+    }
+
+    fn block(&mut self, tid: TaskId) {
+        if self.admitted_tasks.remove(&tid) {
+            self.metrics.blocked += 1;
         }
     }
 
@@ -68,6 +90,19 @@ impl DockQueue {
 }
 
 impl SurrogateEngine {
+    pub fn set_dock_queue_capacity(&mut self, capacity: usize) {
+        self.dock_queue_capacity = capacity;
+        for dock in &mut self.docks {
+            let removed = dock.waiting.len().saturating_sub(capacity);
+            dock.waiting.truncate(capacity);
+            dock.metrics.queue_full += removed as u64;
+        }
+    }
+
+    pub fn dock_queue_capacity(&self) -> usize {
+        self.dock_queue_capacity
+    }
+
     pub(super) fn arrive(&mut self, skus: u32, slotter: &dyn Slotter) {
         let sku_id = 1 + self.rng.next_u32() % skus;
         let inbound = self.rng.next_f32() < 0.5;
@@ -87,6 +122,10 @@ impl SurrogateEngine {
         let dock = choices[(dock_draw % choices.len() as u64) as usize];
         let di = dock.index();
         self.docks[di].metrics.arrivals += 1;
+        if self.docks[di].interval_s == 0.0 {
+            self.docks[di].metrics.invalid += 1;
+            return;
+        }
         let dock_name = self.world.docks[di].spec_id.clone();
         let command = if is_inbound {
             WmsCommand::Putaway {
@@ -156,6 +195,7 @@ impl SurrogateEngine {
             match ack {
                 CommandAck::Accepted(tid) => {
                     queue.metrics.admitted += 1;
+                    queue.admitted_tasks.insert(tid);
                     queue.metrics.total_wait_s += self.now_s - request.time_s;
                     if queue.metrics.inbound {
                         self.pallets.records[self.wms.tasks[tid.index()].pallet_id.index()]
@@ -183,7 +223,13 @@ impl SurrogateEngine {
             .handoff_shipment(&mut self.slots, &self.pallets, agent)
         else {
             self.transfer_failures += 1;
-            self.push_event(self.now_s + 2.0, agent, EventKind::RetryHandoff);
+            let tid = self.wms.active_task_by_forklift[agent.index()];
+            let task = &mut self.wms.tasks[tid.index()];
+            task.status = crate::wms::TaskStatus::ShipmentBlocked;
+            let dock = self.world.slots.dock_id[task.target_slot.index()];
+            self.docks[dock.index()].block(tid);
+            self.wms.active_task_by_forklift[agent.index()] = TaskId::INVALID;
+            self.push_event(self.now_s + 0.5, agent, EventKind::AgentIdle);
             return;
         };
         let slot = self.wms.tasks[tid.index()].target_slot;
@@ -206,12 +252,13 @@ impl SurrogateEngine {
             (self.now_s * 20.0) as u64,
         ) {
             self.transfer_failures += 1;
-            self.schedule(self.now_s + 2.0, Event::Ship(dock));
-            return;
+            self.wms.tasks[tid.index()].status = crate::wms::TaskStatus::ShipmentBlocked;
+            self.docks[dock.index()].block(tid);
+        } else {
+            self.docks[dock.index()].complete(tid);
         }
         let queue = &mut self.docks[dock.index()];
         queue.outbound_service.pop_front();
-        queue.metrics.completed += 1;
         if !queue.outbound_service.is_empty() {
             let at = self.now_s + queue.interval_s;
             self.schedule(at, Event::Ship(dock));

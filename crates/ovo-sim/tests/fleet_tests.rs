@@ -236,7 +236,7 @@ fn mode_b_surrogate_runs_8_hour_mega_shift_fast() {
         for d in docks {
             assert_eq!(d.arrivals, d.admitted + d.waiting as u64 + d.rejected());
             assert!(d.completed <= 45 * 8);
-            assert!(d.peak_waiting <= sur.dock_queue_capacity);
+            assert!(d.peak_waiting <= sur.dock_queue_capacity());
         }
     }
     assert_eq!(metrics.demand_arrivals, 19_200);

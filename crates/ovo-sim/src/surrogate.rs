@@ -22,7 +22,6 @@ enum EventKind {
     RetryRoute,
     Arrived(Leg),
     RetryTransfer,
-    RetryHandoff,
     FinishedCharge,
 }
 
@@ -77,6 +76,8 @@ pub struct SurrogateShiftMetrics {
     pub rejected_arrivals: u64,
     pub waiting_arrivals: u64,
     pub in_progress: u64,
+    pub completed_arrivals: u64,
+    pub blocked_arrivals: u64,
     pub no_dock: u64,
     pub docks: Vec<DockMetrics>,
     pub route_failures: u64,
@@ -114,7 +115,7 @@ pub struct SurrogateEngine {
     demand_start_s: f64,
     arrivals_at_rate: u64,
     demand_arrivals: u64,
-    pub dock_queue_capacity: usize,
+    dock_queue_capacity: usize,
     docks: Vec<DockQueue>,
     inbound: Vec<DockId>,
     outbound: Vec<DockId>,
@@ -256,17 +257,27 @@ impl SurrogateEngine {
                     f64::INFINITY
                 };
                 let event_s = self.heap.peek().map_or(f64::INFINITY, |e| e.time_s);
-                let next_s = demand_s.min(event_s);
+                let simultaneous = (event_s - demand_s).abs() <= 1e-9;
+                let idle = self
+                    .heap
+                    .peek()
+                    .is_some_and(|ev| matches!(ev.event, Event::Agent(_, EventKind::AgentIdle)));
+                let demand_first = if simultaneous {
+                    idle
+                } else {
+                    demand_s < event_s
+                };
+                let next_s = if demand_first { demand_s } else { event_s };
                 if next_s >= end_s {
                     break;
                 }
-                self.now_s = next_s;
+                self.now_s = next_s.max(self.now_s);
                 self.events_processed += 1;
                 if self.now_s - self.last_prune_s >= 15.0 {
                     self.traffic.prune_expired(self.now_s as f32);
                     self.last_prune_s = self.now_s;
                 }
-                if demand_s < event_s || (demand_s == event_s && self.now_s == 0.0) {
+                if demand_first {
                     self.arrivals_at_rate += 1;
                     self.demand_arrivals += 1;
                     self.arrive(sku_count.max(1), slotter);
@@ -298,7 +309,12 @@ impl SurrogateEngine {
             demand_arrivals: self.demand_arrivals,
             rejected_arrivals: self.no_dock + docks.iter().map(DockMetrics::rejected).sum::<u64>(),
             waiting_arrivals: docks.iter().map(|d| d.waiting as u64).sum(),
-            in_progress: docks.iter().map(|d| d.admitted - d.completed).sum(),
+            in_progress: docks
+                .iter()
+                .map(|d| d.admitted - d.completed - d.blocked)
+                .sum(),
+            completed_arrivals: docks.iter().map(|d| d.completed).sum(),
+            blocked_arrivals: docks.iter().map(|d| d.blocked).sum(),
             no_dock: self.no_dock,
             docks,
             route_failures: self.route_failures,
@@ -413,7 +429,6 @@ impl SurrogateEngine {
                 }
             }
             EventKind::RetryTransfer => self.transfer(agent),
-            EventKind::RetryHandoff => self.unload(agent),
             EventKind::FinishedCharge => {
                 self.agent_soc[fi] = self.wms.charge_release_soc;
                 self.finish_task(agent);
@@ -575,7 +590,7 @@ impl SurrogateEngine {
             } else {
                 if task.kind == TaskKind::Putaway {
                     let dock = self.world.slots.dock_id[src.index()];
-                    self.docks[dock.index()].metrics.completed += 1;
+                    self.docks[dock.index()].complete(tid);
                 }
                 self.finish_task(agent);
             }

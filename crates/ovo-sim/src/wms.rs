@@ -32,6 +32,7 @@ pub enum TaskStatus {
     Completed = 5,
     Cancelled = 6,
     AwaitingShipment = 7,
+    ShipmentBlocked = 8,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -980,16 +981,20 @@ impl WmsState {
         pallets: &mut PalletStore,
         forklift: ForkliftId,
         tick: u64,
-    ) {
+    ) -> bool {
         let tid = self.active_task_by_forklift[forklift.index()];
         if !tid.is_valid() {
-            return;
+            return false;
         }
         if self.tasks[tid.index()].kind == TaskKind::Retrieve {
-            if let Some(tid) = self.handoff_shipment(slots, pallets, forklift) {
-                self.finish_shipment(slots, pallets, tid, tick);
+            let Some(tid) = self.handoff_shipment(slots, pallets, forklift) else {
+                return false;
+            };
+            if self.finish_shipment(slots, pallets, tid, tick) {
+                return true;
             }
-            return;
+            self.tasks[tid.index()].status = TaskStatus::ShipmentBlocked;
+            return false;
         }
         let t = &mut self.tasks[tid.index()];
         t.status = TaskStatus::Completed;
@@ -1021,6 +1026,7 @@ impl WmsState {
         }
 
         self.active_task_by_forklift[forklift.index()] = TaskId::INVALID;
+        true
     }
 
     pub fn seed_initial_inventory(
