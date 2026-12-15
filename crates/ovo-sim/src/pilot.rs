@@ -6,7 +6,7 @@ use crate::traffic::RoutePlan;
 use crate::traits::MotionPilot;
 use crate::wms::{Task, TaskKind, TaskStatus};
 use ovo_schema::geom::{
-    Pose2D, Vec2, angle_diff, atan_f32, atan2_f32, sincos_f32, sqrt_f32, wrap_angle,
+    Pose2D, Vec2, angle_diff, atan_f32, atan2_f32, sincos_f32, sqrt_f32, tan_f32, wrap_angle,
 };
 use ovo_schema::spec::{PalletSpec, VehicleSpec};
 use ovo_schema::world::CompiledWorld;
@@ -493,17 +493,34 @@ impl MotionPilot for DeterministicPilot {
                 }
             }
             DockPhase::ApproachAlign => {
-                let p_len = world.pallets
-                    [view.pallets.records[task.pallet_id.index()].archetype_idx as usize]
-                    .length_m;
-                let dock = ideal_dock_pose(world, spec, target_slot, p_len);
-                let pre = dock.to_world(Vec2::new(-(p_len + 0.45), 0.0));
+                let pallet = &world.pallets
+                    [view.pallets.records[task.pallet_id.index()].archetype_idx as usize];
+                let dock = ideal_dock_pose(world, spec, target_slot, pallet.length_m);
+                let pre = pre_insertion_point(world, spec, target_slot, pallet);
                 let slot_z = world.slots.pos_z[target_slot.index()];
-                let (v, s) = align_for_insertion(spec, pose, dock, pre, forklifts.steer[agent_idx]);
+                let steer_now = forklifts.steer[agent_idx];
+                let in_aisle = world.slots.aisle_id[target_slot.index()].is_valid();
+                let (v, s) = if in_aisle {
+                    approach_rack(
+                        spec,
+                        pose,
+                        dock,
+                        pre,
+                        steer_now,
+                        forklifts.v_rear[agent_idx],
+                    )
+                } else {
+                    align_for_insertion(spec, pose, dock, pre, steer_now)
+                };
+                let squared = angle_diff(dock.yaw, pose.yaw).abs() < 0.1;
                 ControlCmd {
                     target_v_rear: v,
                     target_steer_rad: s,
-                    target_mast_h: slot_z,
+                    target_mast_h: if squared || !in_aisle {
+                        slot_z
+                    } else {
+                        0.15f32.min(spec.max_lift_height_m)
+                    },
                     target_tilt_deg: 0.0,
                     emergency_stop: false,
                 }
@@ -568,6 +585,112 @@ impl MotionPilot for DeterministicPilot {
             },
         }
     }
+}
+
+pub fn pivot_radius_m(spec: &VehicleSpec) -> f32 {
+    spec.wheelbase_m / tan_f32(spec.max_steer_rad()).abs().max(1e-3)
+}
+
+pub fn pre_insertion_point(
+    world: &CompiledWorld,
+    spec: &VehicleSpec,
+    slot: ovo_schema::ids::SlotId,
+    pallet: &PalletSpec,
+) -> Vec2 {
+    let dock = ideal_dock_pose(world, spec, slot, pallet.length_m);
+    let fallback = dock.to_world(Vec2::new(-(pallet.length_m + 0.45), 0.0));
+    let Some(aisle) = world
+        .topology
+        .aisles
+        .get(world.slots.aisle_id[slot.index()].index())
+    else {
+        return fallback;
+    };
+    let r = pivot_radius_m(spec);
+    let half = 0.5 * spec.chassis_width_m.max(spec.counterweight_width_m);
+    let rear = spec.wheelbase_m + spec.rear_overhang_m;
+    let tail = sqrt_f32(rear * rear + (half + r) * (half + r));
+    let reach = spec.front_overhang_m + spec.fork_length_m.max(pallet.length_m);
+    let nose_half = 0.5 * pallet.width_m.max(spec.fork_spacing_m + spec.fork_width_m);
+    let nose = sqrt_f32(reach * reach + (nose_half + r) * (nose_half + r));
+    let hi = aisle.width_m - tail;
+    let from_face = if nose <= hi { 0.5 * (nose + hi) } else { hi };
+    let (sn, cs) = sincos_f32(dock.yaw);
+    let toward = Vec2::new(cs, sn);
+    let normal = aisle.axis_dir.perp();
+    let offset = (dock.position() - aisle.start_pos).dot(normal);
+    let to_center = (normal * offset).dot(toward).abs();
+    let back = to_center - 0.5 * aisle.width_m + from_face;
+    if !back.is_finite() || back <= 0.2 {
+        return fallback;
+    }
+    dock.to_world(Vec2::new(-back, 0.0))
+}
+
+pub(crate) fn approach_rack(
+    spec: &VehicleSpec,
+    pose: Pose2D,
+    dock: Pose2D,
+    pre: Vec2,
+    current_steer: f32,
+    current_v: f32,
+) -> (f32, f32) {
+    let err = angle_diff(dock.yaw, pose.yaw);
+    let (dn, dc) = sincos_f32(dock.yaw);
+    let toward = Vec2::new(dc, dn);
+    let axis = toward.perp();
+    if err.abs() < 0.008 && (pose.position() - pre).dot(axis).abs() < 0.05 {
+        return follow_pose_rear_steer(spec, pose, pre, 0.6, true);
+    }
+    let turn = -err.signum() * spec.max_steer_rad();
+    let pivot = |speed: f32| {
+        if (current_steer - turn).abs() < 0.1 {
+            (speed, turn)
+        } else {
+            (0.0, turn)
+        }
+    };
+    let r = pivot_radius_m(spec);
+    let (sn, cs) = sincos_f32(pose.yaw);
+    let heading = Vec2::new(cs, sn);
+    let along = if heading.dot(axis) >= 0.0 {
+        axis
+    } else {
+        -axis
+    };
+    let start = pre - along * r - toward * r;
+    let offset = pose.position() - start;
+    let ahead = -offset.dot(along);
+    let lateral = offset.dot(toward);
+    let skew = angle_diff(atan2_f32(along.y, along.x), pose.yaw);
+    let at_start = ahead.abs() < 0.25 && lateral.abs() < 0.3;
+    if err.abs() < 1.45 && at_start && (current_steer - turn).abs() < 0.3 {
+        return pivot((err.abs() * 2.0).clamp(0.06, 0.8));
+    }
+    let committed = (current_steer - turn).abs() < 0.3 && ahead.abs() < 0.2;
+    if ahead.abs() <= 0.006 || committed {
+        return pivot(0.6);
+    }
+    let misaligned = lateral.abs() > 0.12 || skew.abs() > 0.12;
+    let backing = current_v < -0.01;
+    if misaligned && (ahead < 0.5 || (backing && ahead < 1.5)) {
+        return if current_steer.abs() > 0.1 {
+            (0.0, 0.0)
+        } else {
+            (-0.5, 0.0)
+        };
+    }
+    let foot = start - along * ahead;
+    let steer = if ahead > 0.0 {
+        follow_pose_rear_steer(spec, pose, foot + along * ahead.clamp(0.9, 2.0), 1.0, false).1
+    } else {
+        0.0
+    };
+    if (steer - current_steer).abs() > 0.3 {
+        return (0.0, steer);
+    }
+    let speed = (ahead * 1.5).clamp(-0.5, 0.9);
+    (speed.signum() * speed.abs().max(0.04), steer)
 }
 
 pub(crate) fn align_for_insertion(

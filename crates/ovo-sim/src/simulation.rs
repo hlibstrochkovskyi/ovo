@@ -1,7 +1,7 @@
 use crate::collision::SimView;
 use crate::engine::{EngagementOutcome, SimConfig, SimEngine, ideal_dock_pose};
 use crate::kinematics::ControlCmd;
-use crate::pilot::{DeterministicPilot, transfer_height};
+use crate::pilot::{DeterministicPilot, pre_insertion_point, transfer_height};
 use crate::state::{DockPhase, status_flags};
 use crate::surrogate::calibrated_dock_time_s;
 use crate::trace::{DecisionLayer, DecisionTrace, TraceSeverity, reason};
@@ -13,7 +13,7 @@ use crate::traits::{
 use crate::wms::{
     AbcCongestionSlotter, CommandAck, HeuristicDispatcher, TaskKind, TaskStatus, WmsState,
 };
-use ovo_schema::geom::{Vec2, angle_diff};
+use ovo_schema::geom::angle_diff;
 use ovo_schema::ids::{ForkliftId, NodeId};
 use ovo_schema::spec::WmsCommand;
 use ovo_schema::world::CompiledWorld;
@@ -331,7 +331,12 @@ impl WarehouseSimulation {
             };
             let p_len = self.engine.world.pallets[record.archetype_idx as usize].length_m;
             let dock = ideal_dock_pose(&self.engine.world, spec, target_slot, p_len);
-            let pre = dock.to_world(Vec2::new(-(p_len + 0.45), 0.0));
+            let pre = pre_insertion_point(
+                &self.engine.world,
+                spec,
+                target_slot,
+                &self.engine.world.pallets[record.archetype_idx as usize],
+            );
             let slot_z = self.engine.world.slots.pos_z[target_slot.index()];
 
             match self.engine.forklifts.dock_phase[i] {

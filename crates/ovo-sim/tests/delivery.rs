@@ -185,3 +185,50 @@ fn shared_junction_deliveries_reach_storage() {
         }
     }
 }
+
+#[test]
+fn single_forklift_serves_narrow_aisle_racks_without_contact() {
+    let cfg = MegaWarehouseConfig {
+        width_m: 80.0,
+        depth_m: 55.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: 1,
+        inbound_docks: 3,
+        outbound_docks: 3,
+        charger_count: 6,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    for &slot in world.slots.rack_slot_ids.iter().step_by(3) {
+        let address = &world.slots.addresses[slot.index()];
+        let mut sim = WarehouseSimulation::new(world.clone(), Default::default());
+        let command = WmsCommand::Putaway {
+            command_id: 1,
+            sku_id: 1,
+            pallet_spec_id: world.pallets[0].id.clone(),
+            mass_kg: 500.0,
+            velocity_class: VelocityClass::A,
+            source_dock_id: "IN-01".into(),
+            target_address: Some(address.clone()),
+        };
+        assert!(matches!(
+            sim.submit_command(&command),
+            CommandAck::Accepted(_)
+        ));
+        for _ in 0..6000 {
+            sim.step();
+            if sim.wms.completed_putaways == 1 {
+                break;
+            }
+        }
+        assert_eq!(sim.wms.completed_putaways, 1, "{address}");
+        assert_eq!(sim.engine.total_collisions, 0, "{address}");
+        assert_ne!(
+            sim.engine.slots.pallet_id[slot.index()],
+            ovo_schema::ids::PalletId::INVALID,
+            "{address}"
+        );
+    }
+}
