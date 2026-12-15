@@ -196,12 +196,16 @@ impl SurrogateEngine {
             .map(|d| d.spec_id.clone())
             .collect();
 
-        let order_interval_s = if orders_per_hour > 1.0 {
+        let order_interval_s = if orders_per_hour.is_finite() && orders_per_hour > 0.0 {
             3600.0 / orders_per_hour
         } else {
-            10.0
+            f64::INFINITY
         };
-        let mut next_order_s = 0.0f64;
+        let mut next_order_s = if order_interval_s.is_finite() {
+            0.0f64
+        } else {
+            f64::INFINITY
+        };
         let mut last_prune_s = 0.0f64;
         let skus = sku_count.max(1);
 

@@ -270,3 +270,64 @@ fn rejected_putaways_are_atomic_and_queued_orders_retry_after_vacancy() {
     assert_eq!(sim.engine.pallets.records.len(), 2);
     assert_eq!(sim.wms.tasks[0].target_slot, target);
 }
+
+#[test]
+fn reservations_cover_travel_without_claiming_the_wait_and_failed_replans_release_locks() {
+    use ovo_schema::topology::EdgeKind;
+    use ovo_sim::traffic::TimeInterval;
+    let world = compile_layout(&driving_school_spec(4.2)).unwrap();
+    let mut traffic = TrafficCoordinator::from_world(&world);
+    let agent = ForkliftId::new(0);
+    let edge = world
+        .topology
+        .edges
+        .iter()
+        .find(|e| e.kind == EdgeKind::ParkingSpur)
+        .unwrap();
+    let cg = edge.conflict_group.index();
+    for i in (0..12).rev() {
+        traffic.group_reservations[cg].push(TimeInterval {
+            start_s: i as f32,
+            end_s: (i + 1) as f32,
+            holder: ForkliftId::new(1),
+        });
+    }
+    let route = traffic
+        .plan_sipp_route(&world, agent, edge.from, edge.to, 0.0, 2.0, 1.0)
+        .unwrap();
+    let depart = route.departure_times_s[0];
+    assert!(depart >= 12.0);
+    let booking = traffic.group_reservations[cg]
+        .iter()
+        .find(|r| r.holder == agent)
+        .unwrap();
+    assert_eq!(booking.start_s, depart);
+    assert!(booking.end_s >= route.arrival_times_s[1] + 1.0);
+    traffic.set_edge_blocked(edge.id, true);
+    assert!(
+        traffic
+            .plan_sipp_route(&world, agent, edge.from, edge.to, 0.0, 2.0, 0.0)
+            .is_none()
+    );
+    assert!(
+        traffic.group_reservations[cg]
+            .iter()
+            .all(|r| r.holder != agent)
+    );
+    assert!(!traffic.group_active_lock[cg].is_valid());
+}
+
+#[test]
+fn zero_demand_never_generates_orders() {
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+    let mut shift = SurrogateEngine::new(world, 123, 0.0, 5);
+    let metrics = shift.run_shift(120.0, 0.0, 5, &HeuristicDispatcher, &AbcCongestionSlotter);
+    assert_eq!(metrics.completed_orders + metrics.completed_putaways, 0);
+    assert!(
+        shift
+            .wms
+            .tasks
+            .iter()
+            .all(|task| !task.pallet_id.is_valid())
+    );
+}

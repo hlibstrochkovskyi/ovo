@@ -33,6 +33,7 @@ pub struct RoutePlan {
     pub nodes: Vec<NodeId>,
     pub edges: Vec<EdgeId>,
     pub arrival_times_s: Vec<f32>,
+    pub departure_times_s: Vec<f32>,
     pub base_len: usize,
     pub cursor: usize,
     pub target_dock_dwell_s: f32,
@@ -61,7 +62,10 @@ impl RoutePlan {
 
     #[inline]
     pub fn base_end_node(&self) -> Option<NodeId> {
-        let idx = self.base_len.saturating_sub(1).min(self.nodes.len().saturating_sub(1));
+        let idx = self
+            .base_len
+            .saturating_sub(1)
+            .min(self.nodes.len().saturating_sub(1));
         self.nodes.get(idx).copied()
     }
 }
@@ -71,6 +75,8 @@ pub struct SippScratch {
     stamp: u32,
     node_stamps: Vec<u32>,
     best_g: Vec<f32>,
+    arrival: Vec<f32>,
+    departure: Vec<f32>,
     came_from_node: Vec<NodeId>,
     came_from_edge: Vec<EdgeId>,
     heap: BinaryHeap<SippHeapNode>,
@@ -85,7 +91,9 @@ struct SippHeapNode {
 
 impl PartialEq for SippHeapNode {
     fn eq(&self, other: &Self) -> bool {
-        self.f.to_bits() == other.f.to_bits() && self.node == other.node
+        self.f.to_bits() == other.f.to_bits()
+            && self.g.to_bits() == other.g.to_bits()
+            && self.node == other.node
     }
 }
 impl Eq for SippHeapNode {}
@@ -112,6 +120,8 @@ impl SippScratch {
             stamp: 1,
             node_stamps: vec![0; node_count],
             best_g: vec![f32::INFINITY; node_count],
+            arrival: vec![0.0; node_count],
+            departure: vec![0.0; node_count],
             came_from_node: vec![NodeId::INVALID; node_count],
             came_from_edge: vec![EdgeId::INVALID; node_count],
             heap: BinaryHeap::with_capacity(256),
@@ -242,7 +252,11 @@ impl TrafficCoordinator {
         target_dock_dwell_s: f32,
     ) -> Option<RoutePlan> {
         let graph = &world.topology;
-        if !start.is_valid() || !goal.is_valid() {
+        self.clear_agent_reservations(agent);
+        if agent.index() >= self.routes.len()
+            || start.index() >= graph.nodes.len()
+            || goal.index() >= graph.nodes.len()
+        {
             return None;
         }
         if start == goal {
@@ -250,6 +264,7 @@ impl TrafficCoordinator {
                 nodes: vec![start],
                 edges: Vec::new(),
                 arrival_times_s: vec![start_time_s],
+                departure_times_s: Vec::new(),
                 base_len: 1,
                 cursor: 0,
                 target_dock_dwell_s,
@@ -266,6 +281,7 @@ impl TrafficCoordinator {
         let si = start.index();
         self.scratch.node_stamps[si] = stamp;
         self.scratch.best_g[si] = start_time_s;
+        self.scratch.arrival[si] = start_time_s;
         self.scratch.came_from_node[si] = NodeId::INVALID;
         self.scratch.came_from_edge[si] = EdgeId::INVALID;
         let h0 = graph.heuristic_time_s(start, goal, max_v);
@@ -306,30 +322,23 @@ impl TrafficCoordinator {
                     0.0
                 };
 
-                let cong_pen = if e.aisle_id.is_valid() && e.aisle_id.index() < self.aisle_congestion.len() {
-                    self.aisle_congestion[e.aisle_id.index()] * 4.0
-                } else {
-                    0.0
-                };
+                let cong_pen =
+                    if e.aisle_id.is_valid() && e.aisle_id.index() < self.aisle_congestion.len() {
+                        self.aisle_congestion[e.aisle_id.index()] * 4.0
+                    } else {
+                        0.0
+                    };
 
+                let ready = self.scratch.arrival[u.index()];
+                let duration = trav_s + 0.5 + if v == goal { target_dock_dwell_s } else { 0.0 };
                 let earliest_depart = if e.kind == EdgeKind::RackAisle && e.aisle_id.is_valid() {
-                    self.earliest_aisle_safe_time(
-                        graph,
-                        e.aisle_id,
-                        u,
-                        v,
-                        agent,
-                        g,
-                        trav_s + if v == goal { target_dock_dwell_s } else { 0.0 },
-                    )
-                } else if matches!(e.kind, EdgeKind::Highway | EdgeKind::CrossAisle) {
-                    g
+                    self.earliest_aisle_safe_time(graph, e.aisle_id, u, v, agent, ready, duration)
                 } else {
-                    self.earliest_group_safe_time(e.conflict_group, agent, g, trav_s)
+                    self.earliest_group_safe_time(e.conflict_group, agent, ready, duration)
                 };
 
                 let arrive_v = earliest_depart + trav_s;
-                let score_v = arrive_v + transit_pen + cong_pen;
+                let score_v = arrive_v + (g - ready) + transit_pen + cong_pen;
                 let vi = v.index();
                 let prev_best = if self.scratch.node_stamps[vi] == stamp {
                     self.scratch.best_g[vi]
@@ -339,6 +348,8 @@ impl TrafficCoordinator {
                 if score_v < prev_best {
                     self.scratch.node_stamps[vi] = stamp;
                     self.scratch.best_g[vi] = score_v;
+                    self.scratch.arrival[vi] = arrive_v;
+                    self.scratch.departure[vi] = earliest_depart;
                     self.scratch.came_from_node[vi] = u;
                     self.scratch.came_from_edge[vi] = eid;
                     let h = graph.heuristic_time_s(v, goal, max_v);
@@ -370,41 +381,21 @@ impl TrafficCoordinator {
         nodes.reverse();
         edges.reverse();
 
-        let mut arrival_times_s = Vec::with_capacity(nodes.len());
-        let mut t = start_time_s;
-        arrival_times_s.push(t);
-        for (idx, &eid) in edges.iter().enumerate() {
-            let e = &graph.edges[eid.index()];
-            let eff_speed = e.speed_limit_mps.min(max_v).max(0.4);
-            let trav = e.length_m / eff_speed;
-            let depart = if e.kind == EdgeKind::RackAisle && e.aisle_id.is_valid() {
-                self.earliest_aisle_safe_time(
-                    graph,
-                    e.aisle_id,
-                    e.from,
-                    e.to,
-                    agent,
-                    t,
-                    trav + if idx + 1 == edges.len() {
-                        target_dock_dwell_s
-                    } else {
-                        0.0
-                    },
-                )
-            } else if matches!(e.kind, EdgeKind::Highway | EdgeKind::CrossAisle) {
-                t
-            } else {
-                self.earliest_group_safe_time(e.conflict_group, agent, t, trav)
-            };
-            t = depart + trav;
-            arrival_times_s.push(t);
-        }
-
-        let total_est = (t - start_time_s) + target_dock_dwell_s;
+        let arrival_times_s = nodes
+            .iter()
+            .map(|n| self.scratch.arrival[n.index()])
+            .collect();
+        let departure_times_s = nodes
+            .iter()
+            .skip(1)
+            .map(|n| self.scratch.departure[n.index()])
+            .collect();
+        let total_est = self.scratch.arrival[goal.index()] - start_time_s + target_dock_dwell_s;
         let mut plan = RoutePlan {
             nodes,
             edges,
             arrival_times_s,
+            departure_times_s,
             base_len: 1,
             cursor: 0,
             target_dock_dwell_s,
@@ -428,7 +419,7 @@ impl TrafficCoordinator {
         }
         let mut t = earliest;
         let list = &self.group_reservations[cg.index()];
-        for _ in 0..8 {
+        for _ in 0..=list.len() {
             let mut shifted = false;
             for iv in list {
                 if iv.holder == agent {
@@ -473,7 +464,7 @@ impl TrafficCoordinator {
         let target_bay = graph.nodes[to.index()].bay_index;
 
         let mut t = earliest;
-        for _ in 0..8 {
+        for _ in 0..=list.len() {
             let mut shifted = false;
             for res in list {
                 if res.holder == agent {
@@ -509,17 +500,16 @@ impl TrafficCoordinator {
         agent: ForkliftId,
         plan: &RoutePlan,
     ) {
-        self.clear_agent_reservations(agent);
         for (idx, &eid) in plan.edges.iter().enumerate() {
             let e = &graph.edges[eid.index()];
-            let t0 = plan.arrival_times_s[idx];
+            let t0 = plan.departure_times_s[idx];
             let mut t1 = plan.arrival_times_s[idx + 1] + 0.5;
             if idx + 1 == plan.edges.len() {
                 t1 += plan.target_dock_dwell_s;
             }
             if e.conflict_group.is_valid()
                 && e.conflict_group.index() < self.group_reservations.len()
-                && !matches!(e.kind, EdgeKind::Highway | EdgeKind::CrossAisle)
+                && e.kind != EdgeKind::RackAisle
             {
                 self.group_reservations[e.conflict_group.index()].push(TimeInterval {
                     start_s: t0,
@@ -577,10 +567,6 @@ impl TrafficCoordinator {
                 continue;
             }
             let e = &graph.edges[plan.edges[edge_idx].index()];
-            if matches!(e.kind, EdgeKind::Highway | EdgeKind::CrossAisle) {
-                plan.base_len += 1;
-                continue;
-            }
             let cg = e.conflict_group;
             if cg.is_valid() && cg.index() < self.group_active_lock.len() {
                 let holder = self.group_active_lock[cg.index()];
@@ -609,13 +595,16 @@ impl TrafficCoordinator {
         let Some(mut plan) = self.routes[agent.index()].take() else {
             return;
         };
-        if plan.cursor < plan.edges.len() {
+        if plan.next_base_node().is_some() {
             let passed_edge = &graph.edges[plan.edges[plan.cursor].index()];
             let cg = passed_edge.conflict_group;
-            let still_needed = plan.edges[plan.cursor + 1..plan.base_len.saturating_sub(1).min(plan.edges.len())]
+            let still_needed = plan.edges
+                [plan.cursor + 1..plan.base_len.saturating_sub(1).min(plan.edges.len())]
                 .iter()
                 .any(|&eid| graph.edges[eid.index()].conflict_group == cg);
+            let docking = plan.cursor + 1 == plan.edges.len() && plan.target_dock_dwell_s > 0.0;
             if !still_needed
+                && !docking
                 && cg.is_valid()
                 && cg.index() < self.group_active_lock.len()
                 && self.group_active_lock[cg.index()] == agent

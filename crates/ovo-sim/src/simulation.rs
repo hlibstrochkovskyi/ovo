@@ -219,11 +219,55 @@ impl WarehouseSimulation {
                     DispatchAction::Hold => {}
                 }
             } else if self.engine.forklifts.dock_phase[i] == DockPhase::Transit
+                && self.traffic.routes[i].is_none()
+                && tick.is_multiple_of(20)
+            {
+                let task = self.wms.tasks[active_tid.index()];
+                let world = &self.engine.world;
+                let spec = &world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
+                let (goal, speed, dwell) = match task.kind {
+                    TaskKind::Charge => (
+                        world.chargers[task.charger_id.index()].approach_node,
+                        spec.max_speed_empty_mps,
+                        2.0,
+                    ),
+                    TaskKind::EvacuateToParking => (
+                        world.parking_bays[task.parking_bay_id.index()].approach_node,
+                        spec.max_speed_empty_mps,
+                        0.0,
+                    ),
+                    _ => {
+                        let loaded = self.engine.forklifts.carried_pallet[i].is_valid();
+                        let slot = if loaded {
+                            task.target_slot
+                        } else {
+                            task.source_slot
+                        };
+                        let mass = if loaded {
+                            self.engine.pallets.records[task.pallet_id.index()].mass_kg
+                        } else {
+                            0.0
+                        };
+                        (
+                            world.slots.approach_node[slot.index()],
+                            if loaded {
+                                spec.max_speed_loaded_mps
+                            } else {
+                                spec.max_speed_empty_mps
+                            },
+                            calibrated_dock_time_s(spec, world.slots.pos_z[slot.index()], mass),
+                        )
+                    }
+                };
+                self.plan_route_for(i, goal, now_s, speed, dwell);
+            } else if self.engine.forklifts.dock_phase[i] == DockPhase::Transit
                 && let Some(plan) = &self.traffic.routes[i]
             {
                 if let Some(next_node) = plan.next_base_node() {
                     let p = self.engine.world.topology.nodes[next_node.index()].pos;
-                    if self.engine.forklifts.pose(i).position().distance(p) < 1.1 {
+                    if now_s >= plan.departure_times_s[plan.cursor]
+                        && self.engine.forklifts.pose(i).position().distance(p) < 1.1
+                    {
                         self.traffic
                             .advance_cursor(&self.engine.world.topology, fid);
                     }
@@ -298,7 +342,7 @@ impl WarehouseSimulation {
                 DockPhase::Transit => {
                     let route_done = self.traffic.routes[i]
                         .as_ref()
-                        .is_none_or(|r| r.is_finished());
+                        .is_some_and(|r| r.is_finished());
                     let approach_pos = self.engine.world.topology.nodes
                         [self.engine.world.slots.approach_node[target_slot.index()].index()]
                     .pos;
@@ -407,6 +451,7 @@ impl WarehouseSimulation {
         let wms = &self.wms;
         let pilot = self.pilot.as_ref();
         let dt = self.engine.config.dt;
+        let now_s = self.engine.tick as f32 * dt;
 
         let compute = |i: usize, cmd: &mut ControlCmd| {
             let tid = wms.active_task_by_forklift[i];
@@ -416,6 +461,18 @@ impl WarehouseSimulation {
                 None
             };
             *cmd = pilot.compute_command(view, i, routes[i].as_ref(), task, dt);
+            if task.is_some()
+                && view.forklifts.dock_phase[i] == DockPhase::Transit
+                && routes[i].as_ref().is_none_or(|r| {
+                    r.departure_times_s
+                        .get(r.cursor)
+                        .is_some_and(|&t| now_s < t)
+                })
+            {
+                cmd.target_v_rear = 0.0;
+                cmd.target_steer_rad = 0.0;
+                return;
+            }
             if let (Some(task), Some(route)) = (task, &routes[i])
                 && route.cursor == 0
                 && route.nodes.len() > 1
