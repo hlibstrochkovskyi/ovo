@@ -400,6 +400,25 @@ impl WarehouseSimulation {
                 None
             };
             *cmd = pilot.compute_command(view, i, routes[i].as_ref(), task, dt);
+            if let (Some(task), Some(route)) = (task, &routes[i])
+                && route.cursor == 0 && route.nodes.len() > 1
+                && view.world.topology.nodes[route.nodes[0].index()].kind == ovo_schema::topology::NodeKind::ParkingApproach
+            {
+                let exit = view.world.topology.nodes[route.nodes[1].index()].pos;
+                let spec = &view.world.vehicles[view.forklifts.archetype_idx[i] as usize];
+                let r = spec.max_bounding_radius_m(None);
+                view.spatial.query_radius(exit, 2.0 * r + 0.5, |other| {
+                    let j = other as usize;
+                    if i == j { return; }
+                    let Some(other_task) = wms.tasks.get(wms.active_task_by_forklift[j].index()) else { return; };
+                    let pos = view.forklifts.pose(j).position();
+                    if (other_task.started_tick, j) < (task.started_tick, i)
+                        && pos.distance(exit) < 2.0 * r + 0.5 {
+                        cmd.target_v_rear = 0.0;
+                        cmd.target_steer_rad = 0.0;
+                    }
+                });
+            }
         };
 
         if self.engine.config.parallel && n >= 16 {

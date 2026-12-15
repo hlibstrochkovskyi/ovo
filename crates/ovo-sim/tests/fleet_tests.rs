@@ -148,6 +148,8 @@ fn full_simulation_explicit_commands_and_hot_swap() {
         sim.engine.total_shield_interventions,
         sim.wms.active_task_by_forklift.iter().filter(|t| t.is_valid()).count()
     );
+    assert_eq!(sim.engine.total_collisions, 0);
+    assert!(sim.engine.forklifts.odometer_empty_m[..2].iter().all(|d| *d > 1.0));
     assert!(odo > 5.0);
 }
 
