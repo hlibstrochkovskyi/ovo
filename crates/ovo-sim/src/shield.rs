@@ -197,8 +197,8 @@ fn evaluate_rollout(
 ) -> (bool, u16, f32) {
     let v_max = init_state.v_rear.abs() + spec.max_accel_mps2 * dt;
     let t_stop = (v_max / spec.max_decel_mps2.max(0.5)) + cfg.lookahead_extra_s;
-    let steps = cfg.rollout_steps.max(2) as usize;
-    let brake_dt = (t_stop / (steps - 1) as f32).max(dt);
+    let steps = (cfg.rollout_steps.max(2) as usize)
+        .max(((t_stop / dt.max(0.001)).ceil() as usize).saturating_add(1));
 
     let mut cur = init_state;
     let mut min_clr = f32::INFINITY;
@@ -215,20 +215,14 @@ fn evaluate_rollout(
                 emergency_stop: false,
             }
         };
-        let out = step_kinematics(
-            spec,
-            cur,
-            step_cmd,
-            load_mass_kg,
-            if s == 0 { dt } else { brake_dt },
-        );
+        let out = step_kinematics(spec, cur, step_cmd, load_mass_kg, dt);
         cur = out.next;
 
         let chassis = spec.chassis_obb(cur.pose);
         let front = forklift_front_obb(spec, cur.pose, carried_spec);
 
-        let c_clr = world.static_sdf.min_clearance_obb(chassis);
-        let f_clr = world.static_sdf.min_clearance_obb(front);
+        let c_clr = world.static_clearance_obb(chassis);
+        let f_clr = world.static_clearance_obb(front);
         let step_min = c_clr.min(f_clr);
         if step_min < min_clr {
             min_clr = step_min;
@@ -253,6 +247,9 @@ fn evaluate_rollout(
             {
                 return (false, reason::SHIELD_DYNAMIC_HEADWAY, 0.0);
             }
+        }
+        if s > 0 && cur.v_rear.abs() < 1e-5 {
+            break;
         }
     }
 
