@@ -48,6 +48,26 @@ class ExtensionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.env.reset_into(self.obs)
 
+    def test_dock_capacity_and_demand_balance(self):
+        for rate in [0.0, -1.0, float("nan")]:
+            with self.assertRaises(ValueError):
+                ovo.run_surrogate_shift_json(dock_rate_per_hour=rate)
+        metrics = json.loads(ovo.run_surrogate_shift_json(
+            hours=0.01, forklift_count=4, orders_per_hour=36000,
+            dock_queue_capacity=2, dock_rate_per_hour=5,
+        ))
+        self.assertEqual(len(metrics["docks"]), 16)
+        self.assertEqual(metrics["demand_arrivals"], 360)
+        self.assertGreater(metrics["rejected_arrivals"], 0)
+        self.assertEqual(metrics["demand_arrivals"], sum(metrics[k] for k in [
+            "waiting_arrivals", "rejected_arrivals", "in_progress",
+            "completed_orders", "completed_putaways",
+        ]))
+        for dock in metrics["docks"]:
+            self.assertLessEqual(dock["peak_waiting"], 2)
+            if dock["inbound"]:
+                self.assertLessEqual(dock["admitted"], 1)
+
     def test_expert_and_shift(self):
         obs, actions, rewards = self.env.record_bc(150)
         self.assertEqual(obs.shape, (600, self.env.obs_dim))

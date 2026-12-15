@@ -171,19 +171,23 @@ impl PyVecMicroEnv {
 }
 
 #[pyfunction]
-#[pyo3(signature = (hours=8.0, forklift_count=120, orders_per_hour=1800.0, seed=42))]
+#[pyo3(signature = (hours=8.0, forklift_count=120, orders_per_hour=1800.0, seed=42, *, dock_queue_capacity=64, dock_rate_per_hour=45.0))]
 fn run_surrogate_shift_json(
     py: Python<'_>,
     hours: f64,
     forklift_count: u32,
     orders_per_hour: f64,
     seed: u64,
+    dock_queue_capacity: usize,
+    dock_rate_per_hour: f32,
 ) -> PyResult<String> {
     if !hours.is_finite()
         || !(hours * 3600.0).is_finite()
         || hours <= 0.0
         || !orders_per_hour.is_finite()
         || orders_per_hour < 0.0
+        || !dock_rate_per_hour.is_finite()
+        || dock_rate_per_hour <= 0.0
         || forklift_count == 0
     {
         return Err(PyValueError::new_err("invalid shift parameters"));
@@ -202,11 +206,14 @@ fn run_surrogate_shift_json(
             sdf_resolution_m: 0.20,
             ..MegaWarehouseConfig::default()
         };
-        let world = Arc::new(
-            compile_layout(&mega_warehouse_spec(&cfg))
-                .map_err(|e| PyValueError::new_err(e.to_string()))?,
-        );
+        let mut layout = mega_warehouse_spec(&cfg);
+        for dock in &mut layout.docks {
+            dock.throughput_pallets_per_hr = dock_rate_per_hour;
+        }
+        let world =
+            Arc::new(compile_layout(&layout).map_err(|e| PyValueError::new_err(e.to_string()))?);
         let mut eng = SurrogateEngine::new(world, seed, 0.45, 400);
+        eng.dock_queue_capacity = dock_queue_capacity;
         let metrics = eng.run_shift(
             hours * 3600.0,
             orders_per_hour,
