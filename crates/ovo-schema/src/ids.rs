@@ -4,8 +4,19 @@ use serde::{Deserialize, Serialize};
 macro_rules! define_id {
     ($name:ident) => {
         #[derive(
-            Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize,
-            Deserialize, Pod, Zeroable,
+            Clone,
+            Copy,
+            Debug,
+            Default,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            Serialize,
+            Deserialize,
+            Pod,
+            Zeroable,
         )]
         #[repr(transparent)]
         pub struct $name(pub u32);

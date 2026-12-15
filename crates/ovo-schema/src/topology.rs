@@ -96,7 +96,7 @@ impl LandmarkTable {
             let base = l * n;
             let d_lv = self.dist_from_landmark[base + v];
             let d_lu = self.dist_from_landmark[base + u];
-            if d_lv.is_finite() && d_lu.is_finite() {
+            if d_lv >= 0.0 && d_lu >= 0.0 {
                 let lb = d_lv - d_lu;
                 if lb > best {
                     best = lb;
@@ -104,7 +104,7 @@ impl LandmarkTable {
             }
             let d_ul = self.dist_to_landmark[base + u];
             let d_vl = self.dist_to_landmark[base + v];
-            if d_ul.is_finite() && d_vl.is_finite() {
+            if d_ul >= 0.0 && d_vl >= 0.0 {
                 let lb = d_ul - d_vl;
                 if lb > best {
                     best = lb;
@@ -125,6 +125,7 @@ pub struct TopologyGraph {
     pub incoming_edges: Vec<EdgeId>,
     pub aisles: Vec<AisleMeta>,
     pub conflict_group_count: u32,
+    pub max_edge_speed_mps: f32,
     pub landmarks: LandmarkTable,
 }
 
@@ -150,7 +151,11 @@ impl TopologyGraph {
         self.incoming_edges = vec![EdgeId::INVALID; m];
         let mut out_cur = self.outgoing_offsets[..n].to_vec();
         let mut in_cur = self.incoming_offsets[..n].to_vec();
+        let mut max_speed = 0.25f32;
         for e in &self.edges {
+            if e.speed_limit_mps > max_speed {
+                max_speed = e.speed_limit_mps;
+            }
             let u = e.from.index();
             let v = e.to.index();
             self.outgoing_edges[out_cur[u] as usize] = e.id;
@@ -159,6 +164,7 @@ impl TopologyGraph {
             in_cur[v] += 1;
         }
 
+        self.max_edge_speed_mps = max_speed;
         self.landmarks = build_landmarks(self, max_landmarks);
     }
 
@@ -186,10 +192,11 @@ impl TopologyGraph {
     #[inline]
     pub fn heuristic_time_s(&self, from: NodeId, to: NodeId, max_speed_mps: f32) -> f32 {
         let alt = self.landmarks.lower_bound_time_s(from, to);
+        let speed_bound = max_speed_mps.max(self.max_edge_speed_mps).max(0.25);
         let euclid = self.nodes[from.index()]
             .pos
             .distance(self.nodes[to.index()].pos)
-            / max_speed_mps.max(0.25);
+            / speed_bound;
         alt.max(euclid)
     }
 
@@ -223,6 +230,25 @@ impl TopologyGraph {
             }
         }
         visited
+    }
+
+    pub fn strongly_connected_with(&self, root: NodeId) -> Vec<bool> {
+        let fwd = self.reachable_from(root);
+        let mut bwd = vec![false; self.nodes.len()];
+        if root.is_valid() && root.index() < self.nodes.len() {
+            let mut stack = vec![root];
+            bwd[root.index()] = true;
+            while let Some(v) = stack.pop() {
+                for &eid in self.incoming(v) {
+                    let u = self.edges[eid.index()].from;
+                    if !bwd[u.index()] {
+                        bwd[u.index()] = true;
+                        stack.push(u);
+                    }
+                }
+            }
+        }
+        fwd.into_iter().zip(bwd).map(|(f, b)| f && b).collect()
     }
 }
 
@@ -320,8 +346,16 @@ fn build_landmarks(graph: &TopologyGraph, max_landmarks: usize) -> LandmarkTable
         selected.push(NodeId::new(next_node as u32));
         dijkstra_forward(graph, next_node, &mut scratch_f);
         dijkstra_backward(graph, next_node, &mut scratch_b);
-        dist_from.extend_from_slice(&scratch_f);
-        dist_to.extend_from_slice(&scratch_b);
+        dist_from.extend(
+            scratch_f
+                .iter()
+                .map(|&d| if d.is_finite() { d } else { -1.0 }),
+        );
+        dist_to.extend(
+            scratch_b
+                .iter()
+                .map(|&d| if d.is_finite() { d } else { -1.0 }),
+        );
 
         let mut farthest = next_node;
         let mut farthest_d = -1.0f32;

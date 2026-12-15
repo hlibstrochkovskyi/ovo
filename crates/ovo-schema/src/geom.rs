@@ -34,6 +34,9 @@ pub fn atan2_f32(y: f32, x: f32) -> f32 {
 
 #[inline]
 pub fn sqrt_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
     libm::sqrtf(x.max(0.0))
 }
 
@@ -43,14 +46,16 @@ pub fn hypot_f32(x: f32, y: f32) -> f32 {
 }
 
 #[inline]
-pub fn wrap_angle(mut a: f32) -> f32 {
-    while a > PI {
-        a -= TAU;
+pub fn wrap_angle(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    while a <= -PI {
-        a += TAU;
+    let shifted = (a as f64 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU);
+    let mut r = (shifted - std::f64::consts::PI) as f32;
+    if r <= -PI {
+        r += TAU;
     }
-    a
+    r
 }
 
 #[inline]
@@ -354,18 +359,14 @@ impl Obb2 {
     }
 
     #[inline]
-    pub fn from_local_box(
-        pose: Pose2D,
-        min_x: f32,
-        max_x: f32,
-        min_y: f32,
-        max_y: f32,
-    ) -> Self {
+    pub fn from_local_box(pose: Pose2D, min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> Self {
         let (sin, cos) = sincos_f32(pose.yaw);
         let local_center = Vec2::new(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
         let half = Vec2::new(0.5 * (max_x - min_x).abs(), 0.5 * (max_y - min_y).abs());
         Self {
-            center: pose.position().add_vec(local_center.rotate_sincos(sin, cos)),
+            center: pose
+                .position()
+                .add_vec(local_center.rotate_sincos(sin, cos)),
             half_extents: half,
             cos,
             sin,
@@ -443,8 +444,7 @@ impl Obb2 {
             return false;
         }
         let s0 = d.dot(bx0);
-        if s0.abs() > other.half_extents.x + self.half_extents.x * r00 + self.half_extents.y * r10
-        {
+        if s0.abs() > other.half_extents.x + self.half_extents.x * r00 + self.half_extents.y * r10 {
             return false;
         }
         let s1 = d.dot(bx1);
@@ -474,12 +474,21 @@ impl Polygon2 {
         if vertices.len() < 3 {
             return None;
         }
-        let area = signed_area(&vertices);
-        if area.abs() < 1e-5 {
+        if vertices
+            .iter()
+            .any(|v| !v.x.is_finite() || !v.y.is_finite())
+        {
+            return None;
+        }
+        let area = signed_area_f64(&vertices);
+        if !area.is_finite() || area.abs() < 1e-5 {
             return None;
         }
         if area < 0.0 {
             vertices.reverse();
+        }
+        if polygon_self_intersects(&vertices) {
+            return None;
         }
         let mut aabb = Aabb2::EMPTY;
         for &v in &vertices {
@@ -533,9 +542,23 @@ impl Polygon2 {
         if !self.aabb.intersects(obb.aabb()) {
             return false;
         }
+        if !self.contains_point(obb.center) {
+            return false;
+        }
         let corners = obb.corners();
         for c in corners {
             if !self.contains_point(c) {
+                return false;
+            }
+        }
+        for k in 0..4 {
+            let mid = corners[k].add_vec(corners[(k + 1) % 4]).scale(0.5);
+            if !self.contains_point(mid) {
+                return false;
+            }
+        }
+        for &v in &self.vertices {
+            if obb.signed_distance_to_point(v) < -1e-4 {
                 return false;
             }
         }
@@ -543,6 +566,10 @@ impl Polygon2 {
         for i in 0..n {
             let a = self.vertices[i];
             let b = self.vertices[(i + 1) % n];
+            let edge_mid = a.add_vec(b).scale(0.5);
+            if obb.signed_distance_to_point(edge_mid) < -1e-4 {
+                return false;
+            }
             for k in 0..4 {
                 let c0 = corners[k];
                 let c1 = corners[(k + 1) % 4];
@@ -586,14 +613,37 @@ impl Polygon2 {
 }
 
 pub fn signed_area(verts: &[Vec2]) -> f32 {
+    signed_area_f64(verts) as f32
+}
+
+pub fn signed_area_f64(verts: &[Vec2]) -> f64 {
     let n = verts.len();
-    let mut sum = 0.0;
+    let mut sum = 0.0f64;
     for i in 0..n {
         let a = verts[i];
         let b = verts[(i + 1) % n];
-        sum += a.cross(b);
+        sum += (a.x as f64) * (b.y as f64) - (a.y as f64) * (b.x as f64);
     }
     0.5 * sum
+}
+
+fn polygon_self_intersects(verts: &[Vec2]) -> bool {
+    let n = verts.len();
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let c = verts[j];
+            let d = verts[(j + 1) % n];
+            if segments_intersect(a, b, c, d) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[inline]

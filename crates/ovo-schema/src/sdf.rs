@@ -2,9 +2,9 @@ use crate::error::SchemaError;
 use crate::geom::{Aabb2, Obb2, Vec2, sqrt_f32};
 use serde::{Deserialize, Serialize};
 
-const EDT_INF: f32 = 1e15;
-const EDT_INF_THRESHOLD: f32 = 1e14;
-const MAX_SDF_CELLS: usize = 16_000_000;
+const EDT_INF: f64 = 1e18;
+const EDT_INF_THRESHOLD: f64 = 1e17;
+pub const MAX_SDF_CELLS: usize = 16_000_000;
 const MM_SCALE: f32 = 1000.0;
 const INV_MM_SCALE: f32 = 0.001;
 
@@ -30,7 +30,18 @@ impl StaticSdf2D {
             return Err(SchemaError::SdfGridTooLarge { width, height });
         }
         let n = width * height;
-        debug_assert_eq!(solid.len(), n);
+        if solid.len() != n {
+            return Err(SchemaError::InvalidDimension(
+                "occupancy_len",
+                solid.len() as f32,
+            ));
+        }
+        if !resolution_m.is_finite() || resolution_m <= 0.0 {
+            return Err(SchemaError::InvalidDimension(
+                "sdf_resolution_m",
+                resolution_m,
+            ));
+        }
 
         let mut out_sq = vec![EDT_INF; n];
         let mut in_sq = vec![EDT_INF; n];
@@ -45,15 +56,16 @@ impl StaticSdf2D {
         edt_2d_inplace(&mut out_sq, width, height);
         edt_2d_inplace(&mut in_sq, width, height);
 
-        let half_res = 0.5 * resolution_m;
+        let res64 = resolution_m as f64;
+        let corner_bias = 0.5 * std::f64::consts::SQRT_2 * res64;
         let mut dist_mm = Vec::with_capacity(n);
         for i in 0..n {
             let sd_m = if solid[i] {
-                -(sqrt_f32(in_sq[i]) * resolution_m - half_res).max(0.0)
+                -(libm::sqrt(in_sq[i]) * res64 - 0.5 * res64).max(0.0)
             } else {
-                (sqrt_f32(out_sq[i]) * resolution_m - half_res).max(0.0)
+                (libm::sqrt(out_sq[i]) * res64 - corner_bias).max(0.0)
             };
-            let mm = (sd_m * MM_SCALE).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let mm = ((sd_m as f32) * MM_SCALE).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
             dist_mm.push(mm);
         }
 
@@ -74,6 +86,9 @@ impl StaticSdf2D {
 
     #[inline]
     pub fn sample(&self, p: Vec2) -> f32 {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return -100.0;
+        }
         let gx = (p.x - self.origin.x) * self.inv_resolution - 0.5;
         let gy = (p.y - self.origin.y) * self.inv_resolution - 0.5;
 
@@ -123,46 +138,75 @@ impl StaticSdf2D {
 
     #[inline]
     pub fn raycast(&self, origin: Vec2, dir: Vec2, max_dist: f32) -> f32 {
+        let dir_n = dir.normalized();
+        if dir_n.norm_sq() < 0.5 || !max_dist.is_finite() || max_dist <= 0.0 {
+            return 0.0;
+        }
         let mut t = 0.0f32;
-        let min_step = 0.25 * self.resolution_m;
+        let min_step = 0.35 * self.resolution_m;
         let hit_eps = 0.02f32;
-        for _ in 0..96 {
+        let max_iters = ((max_dist / min_step).ceil() as usize).clamp(64, 512);
+        for _ in 0..max_iters {
             if t >= max_dist {
                 return max_dist;
             }
-            let p = Vec2::new(origin.x + dir.x * t, origin.y + dir.y * t);
+            let p = Vec2::new(origin.x + dir_n.x * t, origin.y + dir_n.y * t);
             let d = self.sample(p);
             if d <= hit_eps {
-                return (t + d).max(0.0);
+                return (t + d).clamp(0.0, max_dist);
             }
             t += d.max(min_step);
         }
-        max_dist
+        t.min(max_dist)
     }
 
     #[inline]
     pub fn min_clearance_obb(&self, obb: Obb2) -> f32 {
-        let ax = obb.axis_x().scale(obb.half_extents.x);
-        let ay = obb.axis_y().scale(obb.half_extents.y);
-        let pts = [
-            obb.center,
-            obb.center.sub_vec(ax).sub_vec(ay),
-            obb.center.add_vec(ax).sub_vec(ay),
-            obb.center.add_vec(ax).add_vec(ay),
-            obb.center.sub_vec(ax).add_vec(ay),
-            obb.center.add_vec(ax),
-            obb.center.sub_vec(ax),
-            obb.center.add_vec(ay),
-            obb.center.sub_vec(ay),
-        ];
-        let mut min_d = f32::INFINITY;
-        for p in pts {
-            let d = self.sample(p);
-            if d < min_d {
-                min_d = d;
+        let center_d = self.sample(obb.center);
+        let radius = obb.half_extents.norm();
+        let lower = center_d - radius - self.resolution_m;
+        if lower > 0.15 || center_d <= 0.0 {
+            return if center_d <= 0.0 { center_d } else { lower };
+        }
+        let bounds = obb.aabb();
+        let min = bounds.min.sub_vec(self.origin).scale(self.inv_resolution);
+        let max = bounds.max.sub_vec(self.origin).scale(self.inv_resolution);
+        if min.x < 0.0 || min.y < 0.0 || max.x >= self.width as f32 || max.y >= self.height as f32 {
+            return -self.resolution_m;
+        }
+        let margin = 0.16;
+        let pad = (margin * self.inv_resolution).ceil() as usize + 1;
+        let x0 = (min.x as usize).saturating_sub(pad);
+        let y0 = (min.y as usize).saturating_sub(pad);
+        let x1 = (max.x as usize + pad).min(self.width - 1);
+        let y1 = (max.y as usize + pad).min(self.height - 1);
+        let half = self.resolution_m * 0.5;
+        let cell_projection = half * (obb.sin.abs() + obb.cos.abs());
+        let mut clearance = margin;
+        for y in y0..=y1 {
+            let row = &self.dist_mm[y * self.width..(y + 1) * self.width];
+            for (dx, &d) in row[x0..=x1].iter().enumerate() {
+                if d > 0 {
+                    continue;
+                }
+                let center = self.origin.add_vec(
+                    Vec2::new((x0 + dx) as f32 + 0.5, y as f32 + 0.5).scale(self.resolution_m),
+                );
+                let delta = center.sub_vec(obb.center);
+                let separation =
+                    (delta.dot(obb.axis_x()).abs() - obb.half_extents.x - cell_projection)
+                        .max(delta.dot(obb.axis_y()).abs() - obb.half_extents.y - cell_projection)
+                        .max(bounds.min.x - center.x - half)
+                        .max(center.x - bounds.max.x - half)
+                        .max(bounds.min.y - center.y - half)
+                        .max(center.y - bounds.max.y - half);
+                clearance = clearance.min(separation);
+                if clearance <= 0.0 {
+                    return clearance;
+                }
             }
         }
-        min_d
+        clearance
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -170,48 +214,85 @@ impl StaticSdf2D {
     }
 }
 
-fn edt_2d_inplace(grid: &mut [f32], width: usize, height: usize) {
+fn edt_2d_inplace(grid: &mut [f64], width: usize, height: usize) {
     let max_dim = width.max(height);
-    let mut f = vec![0.0f32; max_dim];
-    let mut d = vec![0.0f32; max_dim];
+    let mut f = vec![0.0f64; max_dim];
+    let mut d = vec![0.0f64; max_dim];
     let mut v = vec![0usize; max_dim];
-    let mut z = vec![0.0f32; max_dim + 1];
+    let mut z = vec![0.0f64; max_dim + 1];
 
     for y in 0..height {
         let row_start = y * width;
         f[..width].copy_from_slice(&grid[row_start..row_start + width]);
-        edt_1d(&f[..width], &mut d[..width], &mut v[..width], &mut z[..=width]);
+        edt_1d(
+            &f[..width],
+            &mut d[..width],
+            &mut v[..width],
+            &mut z[..=width],
+        );
         grid[row_start..row_start + width].copy_from_slice(&d[..width]);
     }
 
-    for x in 0..width {
-        for y in 0..height {
-            f[y] = grid[y * width + x];
+    let mut transposed = vec![0.0f64; width * height];
+    const TILE: usize = 32;
+    let mut y0 = 0;
+    while y0 < height {
+        let y_end = (y0 + TILE).min(height);
+        let mut x0 = 0;
+        while x0 < width {
+            let x_end = (x0 + TILE).min(width);
+            for y in y0..y_end {
+                let row = y * width;
+                for x in x0..x_end {
+                    transposed[x * height + y] = grid[row + x];
+                }
+            }
+            x0 += TILE;
         }
+        y0 += TILE;
+    }
+
+    for x in 0..width {
+        let col_start = x * height;
+        f[..height].copy_from_slice(&transposed[col_start..col_start + height]);
         edt_1d(
             &f[..height],
             &mut d[..height],
             &mut v[..height],
             &mut z[..=height],
         );
-        for y in 0..height {
-            grid[y * width + x] = d[y];
+        transposed[col_start..col_start + height].copy_from_slice(&d[..height]);
+    }
+
+    let mut x0 = 0;
+    while x0 < width {
+        let x_end = (x0 + TILE).min(width);
+        let mut y0 = 0;
+        while y0 < height {
+            let y_end = (y0 + TILE).min(height);
+            for x in x0..x_end {
+                let col = x * height;
+                for y in y0..y_end {
+                    grid[y * width + x] = transposed[col + y];
+                }
+            }
+            y0 += TILE;
         }
+        x0 += TILE;
     }
 }
 
-fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+fn edt_1d(f: &[f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
     let n = f.len();
     if n == 0 {
         return;
     }
     let mut k = 0usize;
     v[0] = 0;
-    z[0] = f32::NEG_INFINITY;
-    z[1] = f32::INFINITY;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
 
-    for q in 1..n {
-        let fq = f[q];
+    for (q, &fq) in f.iter().enumerate().skip(1) {
         if fq >= EDT_INF_THRESHOLD {
             continue;
         }
@@ -220,18 +301,18 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
             let fp = f[p];
             if fp >= EDT_INF_THRESHOLD {
                 v[k] = q;
-                z[k] = f32::NEG_INFINITY;
-                z[k + 1] = f32::INFINITY;
+                z[k] = f64::NEG_INFINITY;
+                z[k + 1] = f64::INFINITY;
                 break;
             }
-            let qf = q as f32;
-            let pf = p as f32;
-            let s = ((fq + qf * qf) - (fp + pf * pf)) / (2.0 * (qf - pf));
+            let qf = q as f64;
+            let pf = p as f64;
+            let s = 0.5 * (qf + pf) + (fq - fp) / (2.0 * (qf - pf));
             if s <= z[k] {
                 if k == 0 {
                     v[0] = q;
-                    z[0] = f32::NEG_INFINITY;
-                    z[1] = f32::INFINITY;
+                    z[0] = f64::NEG_INFINITY;
+                    z[1] = f64::INFINITY;
                     break;
                 }
                 k -= 1;
@@ -239,7 +320,7 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
                 k += 1;
                 v[k] = q;
                 z[k] = s;
-                z[k + 1] = f32::INFINITY;
+                z[k + 1] = f64::INFINITY;
                 break;
             }
         }
@@ -247,7 +328,7 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
 
     let mut idx = 0usize;
     for (q, out) in d.iter_mut().enumerate().take(n) {
-        let qf = q as f32;
+        let qf = q as f64;
         while z[idx + 1] < qf {
             idx += 1;
         }
@@ -256,7 +337,7 @@ fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
         if fp >= EDT_INF_THRESHOLD {
             *out = EDT_INF;
         } else {
-            let diff = qf - p as f32;
+            let diff = qf - p as f64;
             *out = diff * diff + fp;
         }
     }

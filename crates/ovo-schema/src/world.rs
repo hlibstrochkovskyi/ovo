@@ -237,14 +237,14 @@ impl StaticSpatialGrid {
         rows: usize,
         a: Aabb2,
     ) -> (usize, usize, usize, usize) {
-        let x0 = (((a.min.x - origin.x) * inv).floor() as isize).clamp(0, cols as isize - 1)
-            as usize;
-        let y0 = (((a.min.y - origin.y) * inv).floor() as isize).clamp(0, rows as isize - 1)
-            as usize;
-        let x1 = (((a.max.x - origin.x) * inv).floor() as isize).clamp(0, cols as isize - 1)
-            as usize;
-        let y1 = (((a.max.y - origin.y) * inv).floor() as isize).clamp(0, rows as isize - 1)
-            as usize;
+        let x0 =
+            (((a.min.x - origin.x) * inv).floor() as isize).clamp(0, cols as isize - 1) as usize;
+        let y0 =
+            (((a.min.y - origin.y) * inv).floor() as isize).clamp(0, rows as isize - 1) as usize;
+        let x1 =
+            (((a.max.x - origin.x) * inv).floor() as isize).clamp(0, cols as isize - 1) as usize;
+        let y1 =
+            (((a.max.y - origin.y) * inv).floor() as isize).clamp(0, rows as isize - 1) as usize;
         (x0, y0, x1, y1)
     }
 

@@ -339,6 +339,10 @@ pub struct VehicleSpec {
     pub charge_rate_w: f32,
     pub rolling_resistance_coeff: f32,
     #[serde(default)]
+    pub measured_wa_m: Option<f32>,
+    #[serde(default)]
+    pub measured_b13_m: Option<f32>,
+    #[serde(default)]
     pub asset: Option<VehicleAssetManifest>,
 }
 
@@ -389,28 +393,41 @@ impl VehicleSpec {
             regen_efficiency: 0.45,
             charge_rate_w: 12_000.0,
             rolling_resistance_coeff: 0.018,
+            measured_wa_m: None,
+            measured_b13_m: None,
             asset: None,
         }
     }
 
     pub fn max_steer_rad(&self) -> f32 {
-        self.max_steer_deg.to_radians()
+        self.max_steer_deg.clamp(1.0, 90.0).to_radians()
     }
 
     pub fn inner_pivot_offset_m(&self) -> f32 {
-        if self.wheels == WheelConfig::ThreeWheel && self.max_steer_deg >= 89.5 {
+        if let Some(m) = self.measured_b13_m {
+            return m.max(0.0);
+        }
+        let deg = self.max_steer_deg.clamp(1.0, 90.0);
+        if self.wheels == WheelConfig::ThreeWheel && deg >= 89.5 {
             0.0
         } else {
-            let t = tan_f32(self.max_steer_rad());
-            if t.abs() < 1e-5 {
+            let t = tan_f32(deg.to_radians());
+            let base = if t.abs() < 1e-5 {
                 1e5
             } else {
                 self.wheelbase_m / t.abs()
+            };
+            match self.wheels {
+                WheelConfig::ThreeWheel => base,
+                WheelConfig::FourWheel => base + 0.5 * self.track_width_m,
             }
         }
     }
 
     pub fn outer_turning_radius_m(&self) -> f32 {
+        if let Some(m) = self.measured_wa_m {
+            return m.max(0.1);
+        }
         let b13 = self.inner_pivot_offset_m();
         let rear_x = self.wheelbase_m + self.rear_overhang_m;
         let outer_y = b13 + 0.5 * self.counterweight_width_m.max(self.chassis_width_m);
@@ -420,7 +437,7 @@ impl VehicleSpec {
     pub fn vdi2198_ast_m(&self, pallet: &PalletSpec, safety_clearance_m: f32) -> f32 {
         let wa = self.outer_turning_radius_m();
         let b13 = self.inner_pivot_offset_m();
-        let load_reach = self.front_overhang_m + pallet.length_m;
+        let load_reach = self.front_overhang_m + pallet.length_m.max(self.fork_length_m);
         let half_w = 0.5 * pallet.width_m;
         let load_sweep = if half_w > b13 {
             let dy = half_w - b13;
