@@ -401,3 +401,64 @@ fn physics_hash_detects_inventory_and_actuator_divergence() {
     engine.slots.reserved_by_task[slot.index()] = TaskId::new(42);
     assert_ne!(engine.state_hash(), heavier);
 }
+
+#[test]
+fn invalid_controls_brake_even_without_the_shield() {
+    use ovo_sim::trace::reason;
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+    for enabled in [false, true] {
+        let mut engine = SimEngine::new(world.clone(), SimConfig::default());
+        engine.config.shield.enabled = enabled;
+        let pose = engine.forklifts.pose(0);
+        let cmd = ControlCmd {
+            target_v_rear: 2.0,
+            target_steer_rad: 0.5,
+            target_mast_h: 2.0,
+            target_tilt_deg: 4.0,
+            emergency_stop: false,
+        };
+        for bad in [
+            ControlCmd {
+                target_v_rear: f32::NAN,
+                ..cmd
+            },
+            ControlCmd {
+                target_steer_rad: f32::INFINITY,
+                ..cmd
+            },
+            ControlCmd {
+                target_mast_h: f32::NAN,
+                ..cmd
+            },
+            ControlCmd {
+                target_tilt_deg: f32::NEG_INFINITY,
+                ..cmd
+            },
+        ] {
+            engine.step_physics(&[bad]);
+            assert_eq!(engine.forklifts.pose(0), pose);
+            assert_eq!(engine.forklifts.mast_h[0], 0.15);
+            assert_eq!(engine.forklifts.steer[0], 0.0);
+            assert_eq!(engine.forklifts.mast_tilt_deg[0], -2.0);
+            assert!(engine.forklifts.battery_wh[0].is_finite());
+        }
+        assert_eq!(
+            engine
+                .traces
+                .iter_chronological()
+                .filter(|e| e.reason_code == reason::INVALID_CONTROL)
+                .count(),
+            4
+        );
+        engine.step_physics(&[ControlCmd {
+            emergency_stop: true,
+            ..cmd
+        }]);
+        assert_eq!(engine.forklifts.mast_h[0], 0.15);
+        engine.forklifts.battery_wh[0] = 0.0;
+        engine.step_physics(&[cmd]);
+        assert_eq!(engine.forklifts.mast_h[0], 0.15);
+        assert_eq!(engine.forklifts.mast_tilt_deg[0], -2.0);
+        assert_eq!(engine.forklifts.steer[0], 0.0);
+    }
+}

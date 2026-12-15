@@ -27,6 +27,7 @@ pub mod reason {
     pub const SHIELD_STATIC_CLEARANCE: u16 = 100;
     pub const SHIELD_DYNAMIC_HEADWAY: u16 = 101;
     pub const SHIELD_COUNTERWEIGHT_SWING: u16 = 102;
+    pub const INVALID_CONTROL: u16 = 103;
     pub const COLLISION_STATIC: u16 = 200;
     pub const COLLISION_UPRIGHT: u16 = 201;
     pub const COLLISION_NEIGHBOR_PALLET: u16 = 202;

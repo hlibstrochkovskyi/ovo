@@ -51,6 +51,14 @@ pub fn filter_command(
     let forklifts = view.forklifts;
     let pallets = view.pallets;
     let spatial = view.spatial;
+    if !proposed.is_finite() {
+        return ShieldOutcome {
+            safe_cmd: ControlCmd::stop(state),
+            intervened: true,
+            reason_code: reason::INVALID_CONTROL,
+            min_clearance_m: 0.0,
+        };
+    }
     if !cfg.enabled || proposed.emergency_stop {
         return ShieldOutcome {
             safe_cmd: proposed,

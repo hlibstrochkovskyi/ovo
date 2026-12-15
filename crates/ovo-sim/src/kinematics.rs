@@ -13,6 +13,25 @@ pub struct ControlCmd {
     pub emergency_stop: bool,
 }
 
+impl ControlCmd {
+    pub fn is_finite(self) -> bool {
+        self.target_v_rear.is_finite()
+            && self.target_steer_rad.is_finite()
+            && self.target_mast_h.is_finite()
+            && self.target_tilt_deg.is_finite()
+    }
+
+    pub fn stop(state: KinematicState) -> Self {
+        Self {
+            target_v_rear: 0.0,
+            target_steer_rad: state.steer,
+            target_mast_h: state.mast_h,
+            target_tilt_deg: state.mast_tilt_deg,
+            emergency_stop: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KinematicState {
     pub pose: Pose2D,
@@ -111,12 +130,17 @@ pub fn step_kinematics(
     load_mass_kg: f32,
     dt: f32,
 ) -> KinematicStepOut {
+    let cmd = if cmd.emergency_stop || !cmd.is_finite() || state.battery_wh <= 0.0 {
+        ControlCmd::stop(state)
+    } else {
+        cmd
+    };
     let max_steer = spec.max_steer_rad();
     let target_steer = cmd.target_steer_rad.clamp(-max_steer, max_steer);
     let max_dsteer = spec.max_steer_rate_rad_s * dt;
     let steer = state.steer + (target_steer - state.steer).clamp(-max_dsteer, max_dsteer);
 
-    let desired_v = if cmd.emergency_stop || state.battery_wh <= 0.0 {
+    let desired_v = if cmd.emergency_stop {
         0.0
     } else {
         let cap = stability_speed_cap(
@@ -170,9 +194,14 @@ pub fn step_kinematics(
     } else {
         spec.mast_tilt_max_deg
     };
-    let target_tilt = cmd
-        .target_tilt_deg
-        .clamp(spec.mast_tilt_min_deg, max_forward_tilt);
+    let target_tilt = if cmd.emergency_stop {
+        state.mast_tilt_deg
+    } else {
+        cmd.target_tilt_deg.clamp(
+            spec.mast_tilt_min_deg,
+            max_forward_tilt.max(spec.mast_tilt_min_deg),
+        )
+    };
     let max_dtilt = spec.tilt_rate_deg_s * dt;
     let mast_tilt_deg =
         state.mast_tilt_deg + (target_tilt - state.mast_tilt_deg).clamp(-max_dtilt, max_dtilt);

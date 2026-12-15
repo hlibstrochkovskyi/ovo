@@ -155,13 +155,7 @@ impl SimEngine {
             };
 
             let raw_cmd = if faulted || charging {
-                ControlCmd {
-                    target_v_rear: 0.0,
-                    target_steer_rad: cur_state.steer,
-                    target_mast_h: cur_state.mast_h,
-                    target_tilt_deg: cur_state.mast_tilt_deg,
-                    emergency_stop: true,
-                }
+                ControlCmd::stop(cur_state)
             } else {
                 cmds[i]
             };
