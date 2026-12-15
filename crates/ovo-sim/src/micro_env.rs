@@ -2,7 +2,7 @@ use crate::collision::{CollisionKind, CollisionQuery, SimView, check_forklift_co
 use crate::engine::{EngagementOutcome, SimConfig, SimEngine, ideal_dock_pose};
 use crate::kinematics::ControlCmd;
 use crate::nn::{MICRO_OBS_DIM, build_micro_observation};
-use crate::pilot::follow_pose_rear_steer;
+use crate::pilot::{align_for_insertion, insert_forks};
 use crate::rng::DeterministicRng;
 use crate::state::{DockPhase, status_flags};
 use ovo_schema::compiler::compile_layout;
@@ -100,7 +100,12 @@ impl MicroArena {
             .spawn(0, 1, 650.0, VelocityClass::A, slot, 0);
         self.engine.slots.commit_place(slot, pallet);
         self.engine.forklifts.carried_pallet[0] = PalletId::INVALID;
-        self.engine.forklifts.dock_phase[0] = DockPhase::InsertForks;
+        self.engine.forklifts.dock_phase[0] = match self.stage {
+            CurriculumStage::StraightInsertion | CurriculumStage::AngledAlignment => {
+                DockPhase::InsertForks
+            }
+            _ => DockPhase::ApproachAlign,
+        };
         self.engine.forklifts.fault_until_tick[0] = 0;
         self.engine.forklifts.odometer_empty_m[0] = 0.0;
         self.engine.forklifts.odometer_loaded_m[0] = 0.0;
@@ -149,7 +154,10 @@ impl MicroArena {
                     .pos;
                     let side = if self.rng.next_f32() < 0.5 { -1.0 } else { 1.0 };
                     let x_off = side * self.rng.range_f32(2.2, 4.2);
-                    let y_off = self.rng.range_f32(-0.35, 0.35);
+                    let randomized = self.stage == CurriculumStage::TightAisleRandom;
+                    let lateral = if randomized { 0.35 } else { 0.12 };
+                    let yaw_noise = if randomized { 0.15 } else { 0.045 };
+                    let y_off = self.rng.range_f32(-lateral, lateral);
                     let yaw = if side < 0.0 {
                         0.0
                     } else {
@@ -158,7 +166,7 @@ impl MicroArena {
                     Pose2D::new(
                         (approach.x + x_off).clamp(2.5, 21.5),
                         approach.y + y_off,
-                        wrap_angle(yaw + self.rng.range_f32(-0.045, 0.045)),
+                        wrap_angle(yaw + self.rng.range_f32(-yaw_noise, yaw_noise)),
                     )
                 }
             };
@@ -236,6 +244,12 @@ impl MicroArena {
         let pose = self.engine.forklifts.pose(0);
         let dist = pose.position().distance(self.goal_pose.position());
         let yaw_err = angle_diff(self.goal_pose.yaw, pose.yaw).abs();
+        if self.engine.forklifts.dock_phase[0] == DockPhase::ApproachAlign
+            && pose.position().distance(self.approach_point()) < 0.35
+            && yaw_err < 0.055
+        {
+            self.engine.forklifts.dock_phase[0] = DockPhase::InsertForks;
+        }
         let collided =
             (self.engine.forklifts.status_flags[0] & status_flags::COLLIDED_THIS_TICK) != 0;
 
@@ -277,33 +291,30 @@ impl MicroArena {
         (obs, reward, terminated, truncated)
     }
 
+    fn approach_point(&self) -> Vec2 {
+        self.goal_pose.to_world(Vec2::new(
+            -(self.engine.world.pallets[0].length_m + 0.45),
+            0.0,
+        ))
+    }
+
     pub fn expert_action(&self) -> [f32; 2] {
         let spec = &self.engine.world.vehicles[0];
-        let pose = self.engine.forklifts.pose(0);
-        if matches!(
-            self.stage,
-            CurriculumStage::StraightInsertion | CurriculumStage::AngledAlignment
-        ) {
-            let error = self.goal_pose.to_local(pose.position());
-            let yaw = angle_diff(self.goal_pose.yaw, pose.yaw);
-            let steer = (spec.wheelbase_m * (2.0 * error.y - 2.8 * yaw)).atan();
-            let speed = (-error.x * 1.5).clamp(-0.4, 0.8);
-            return [
-                speed / spec.max_speed_empty_mps,
-                (steer / spec.max_steer_rad()).clamp(-1.0, 1.0),
-            ];
-        }
-        let pre = self.goal_pose.to_world(Vec2::new(-1.2, 0.0));
-        let d_goal = pose.position().distance(self.goal_pose.position());
-        let target = if d_goal > 1.4 {
-            pre
+        let f = &self.engine.forklifts;
+        let (speed, steer) = if f.dock_phase[0] == DockPhase::ApproachAlign {
+            align_for_insertion(
+                spec,
+                f.pose(0),
+                self.goal_pose,
+                self.approach_point(),
+                f.steer[0],
+            )
         } else {
-            self.goal_pose.position()
+            insert_forks(spec, f.pose(0), self.goal_pose, f.steer[0])
         };
-        let (v, s) = follow_pose_rear_steer(spec, pose, target, 1.5, true);
         [
-            (v / spec.max_speed_empty_mps).clamp(-1.0, 1.0),
-            (s / spec.max_steer_rad()).clamp(-1.0, 1.0),
+            (speed / spec.max_speed_empty_mps).clamp(-1.0, 1.0),
+            (steer / spec.max_steer_rad()).clamp(-1.0, 1.0),
         ]
     }
 }
@@ -390,23 +401,52 @@ impl VecMicroEnv {
         Ok(())
     }
 
-    pub fn record_bc_dataset(&mut self, steps_per_env: usize) -> Vec<BcTransition> {
-        let mut out = Vec::with_capacity(self.arenas.len() * steps_per_env);
+    pub fn record_bc_dataset(
+        &mut self,
+        steps_per_env: usize,
+    ) -> Result<Vec<BcTransition>, &'static str> {
+        let total = steps_per_env
+            .checked_mul(self.arenas.len())
+            .ok_or("dataset size overflow")?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|_| "dataset allocation failed")?;
+        if total == 0 {
+            return Ok(out);
+        }
+        let mut episode = Vec::new();
         for arena in &mut self.arenas {
+            let end = out.len() + steps_per_env;
             let mut obs = arena.reset();
-            for _ in 0..steps_per_env {
-                let act = arena.expert_action();
-                let (next_obs, rew, term, trunc) = arena.step_action(act);
-                out.push(BcTransition {
-                    obs,
-                    action: act,
-                    reward: rew,
-                    done: term || trunc,
-                });
-                obs = next_obs;
+            let mut failures = 0;
+            while out.len() < end {
+                episode.clear();
+                loop {
+                    let action = arena.expert_action();
+                    let (next_obs, reward, term, trunc) = arena.step_action(action);
+                    episode.push(BcTransition {
+                        obs,
+                        action,
+                        reward,
+                        done: term || trunc,
+                    });
+                    obs = next_obs;
+                    if term || trunc {
+                        break;
+                    }
+                }
+                if arena.last_success {
+                    out.extend_from_slice(&episode[..episode.len().min(end - out.len())]);
+                    failures = 0;
+                } else {
+                    failures += 1;
+                    if failures >= 32 {
+                        return Err("expert failed 32 consecutive episodes");
+                    }
+                }
             }
         }
-        out
+        Ok(out)
     }
 
     pub fn num_envs(&self) -> usize {

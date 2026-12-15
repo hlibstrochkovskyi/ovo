@@ -461,37 +461,7 @@ impl MotionPilot for DeterministicPilot {
                 let dock = ideal_dock_pose(world, spec, target_slot, p_len);
                 let pre = dock.to_world(Vec2::new(-(p_len + 0.45), 0.0));
                 let slot_z = world.slots.pos_z[target_slot.index()];
-                let yaw_err = angle_diff(dock.yaw, pose.yaw);
-                let dist = pose.position().distance(pre);
-                let (v, s) = if (dist < 0.18
-                    || (dist < 0.65
-                        && forklifts.steer[agent_idx].abs() > 0.8 * spec.max_steer_rad()))
-                    && yaw_err.abs() > 0.03
-                {
-                    let turn = spec.max_steer_rad();
-                    let radius = spec.inner_pivot_offset_m();
-                    let (sn, cs) = sincos_f32(yaw_err);
-                    let arc = Vec2::new(sn, 1.0 - cs).scale(radius * yaw_err.signum());
-                    let to_pre = pose.to_local(pre);
-                    let current = forklifts.steer[agent_idx];
-                    let direction = if current.abs() > 0.8 * turn {
-                        -(current * yaw_err).signum()
-                    } else if to_pre.dot(arc) < -0.01 {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                    let steer = -direction * yaw_err.signum() * turn;
-                    let aligned = (current - steer).abs() < 0.12;
-                    let speed = if aligned {
-                        direction * (yaw_err.abs() * 2.8).min(1.0)
-                    } else {
-                        0.0
-                    };
-                    (speed, steer)
-                } else {
-                    follow_pose_rear_steer(spec, pose, pre, 1.0, true)
-                };
+                let (v, s) = align_for_insertion(spec, pose, dock, pre, forklifts.steer[agent_idx]);
                 ControlCmd {
                     target_v_rear: v,
                     target_steer_rad: s,
@@ -506,17 +476,7 @@ impl MotionPilot for DeterministicPilot {
                     .length_m;
                 let dock = ideal_dock_pose(world, spec, target_slot, p_len);
                 let slot_z = world.slots.pos_z[target_slot.index()];
-                let err = dock.to_local(pose.position());
-                let yaw_err = angle_diff(dock.yaw, pose.yaw);
-                let remaining = (-err.x).max(0.35);
-                let curvature = (6.0 * err.y / remaining - 4.0 * yaw_err) / remaining;
-                let steer = atan_f32(curvature * spec.wheelbase_m)
-                    .clamp(-spec.max_steer_rad(), spec.max_steer_rad());
-                let v = if (steer - forklifts.steer[agent_idx]).abs() > 0.25 {
-                    0.0
-                } else {
-                    (-err.x * 1.4).clamp(-0.5, 0.65)
-                };
+                let (v, steer) = insert_forks(spec, pose, dock, forklifts.steer[agent_idx]);
                 ControlCmd {
                     target_v_rear: v,
                     target_steer_rad: steer,
@@ -573,4 +533,63 @@ impl MotionPilot for DeterministicPilot {
             },
         }
     }
+}
+
+pub(crate) fn align_for_insertion(
+    spec: &VehicleSpec,
+    pose: Pose2D,
+    dock: Pose2D,
+    pre: Vec2,
+    current_steer: f32,
+) -> (f32, f32) {
+    let yaw_err = angle_diff(dock.yaw, pose.yaw);
+    let dist = pose.position().distance(pre);
+    if (dist < 0.18 || (dist < 0.65 && current_steer.abs() > 0.8 * spec.max_steer_rad()))
+        && yaw_err.abs() > 0.03
+    {
+        let turn = spec.max_steer_rad();
+        let radius = spec.inner_pivot_offset_m();
+        let (sn, cs) = sincos_f32(yaw_err);
+        let arc = Vec2::new(sn, 1.0 - cs).scale(radius * yaw_err.signum());
+        let to_pre = pose.to_local(pre);
+
+        let direction = if current_steer.abs() > 0.8 * turn {
+            -(current_steer * yaw_err).signum()
+        } else if to_pre.dot(arc) < -0.01 {
+            -1.0
+        } else {
+            1.0
+        };
+        let steer = -direction * yaw_err.signum() * turn;
+        let aligned = (current_steer - steer).abs() < 0.12;
+        let speed = if aligned {
+            direction * (yaw_err.abs() * 2.8).min(1.0)
+        } else {
+            0.0
+        };
+        (speed, steer)
+    } else {
+        follow_pose_rear_steer(spec, pose, pre, 1.0, true)
+    }
+}
+
+pub(crate) fn insert_forks(
+    spec: &VehicleSpec,
+    pose: Pose2D,
+    dock: Pose2D,
+    current_steer: f32,
+) -> (f32, f32) {
+    let err = dock.to_local(pose.position());
+    let yaw_err = angle_diff(dock.yaw, pose.yaw);
+    let remaining = (-err.x).max(0.35);
+    let curvature = (6.0 * err.y / remaining - 4.0 * yaw_err) / remaining;
+    let steer =
+        atan_f32(curvature * spec.wheelbase_m).clamp(-spec.max_steer_rad(), spec.max_steer_rad());
+    let v = if (steer - current_steer).abs() > 0.25 {
+        0.0
+    } else {
+        (-err.x * 1.4).clamp(-0.5, 0.65)
+    };
+
+    (v, steer)
 }

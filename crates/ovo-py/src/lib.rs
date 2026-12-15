@@ -147,7 +147,9 @@ impl PyVecMicroEnv {
         {
             return Err(PyValueError::new_err("dataset size overflow"));
         }
-        let data = py.allow_threads(|| self.inner.record_bc_dataset(steps_per_env));
+        let data = py
+            .allow_threads(|| self.inner.record_bc_dataset(steps_per_env))
+            .map_err(PyValueError::new_err)?;
         let total = data.len();
         let mut obs = Vec::with_capacity(total * MICRO_OBS_DIM);
         let mut acts = Vec::with_capacity(total * 2);

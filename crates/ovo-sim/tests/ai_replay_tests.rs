@@ -105,7 +105,7 @@ fn vec_micro_env_throughput_and_bc_dataset_recording() {
 
     let mut small_env =
         VecMicroEnv::new(4, 11, CurriculumStage::AngledAlignment, 4.2, true).unwrap();
-    let bc = small_env.record_bc_dataset(50);
+    let bc = small_env.record_bc_dataset(50).unwrap();
     assert_eq!(bc.len(), 200);
     assert!(
         bc.iter()
@@ -255,5 +255,28 @@ fn straight_expert_engages_a_real_pallet_and_bad_batches_do_not_advance() {
         );
         assert_eq!(a.final_observation.unwrap()[6], 1.0);
         assert_eq!(a.observe()[6], 0.0);
+    }
+}
+
+#[test]
+fn demonstrations_exclude_collisions_and_timeouts_at_every_stage() {
+    for stage in [
+        CurriculumStage::StraightInsertion,
+        CurriculumStage::AngledAlignment,
+        CurriculumStage::RightAngleStacking,
+        CurriculumStage::TightAisleRandom,
+    ] {
+        let mut env = VecMicroEnv::new(4, 7, stage, 4.2, false).unwrap();
+        let data = env.record_bc_dataset(240).unwrap();
+        assert_eq!(data.len(), 4 * 240);
+        for episode_batch in data.as_chunks::<240>().0 {
+            assert!(episode_batch.iter().any(|t| t.done));
+            assert!(
+                episode_batch
+                    .iter()
+                    .filter(|t| t.done)
+                    .all(|t| t.reward > 20.0)
+            );
+        }
     }
 }
