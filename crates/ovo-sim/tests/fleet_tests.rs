@@ -151,11 +151,11 @@ fn full_simulation_explicit_commands_and_hot_swap() {
     sim.swap_dispatcher(Box::new(HeuristicDispatcher));
     sim.swap_slotter(Box::new(AbcCongestionSlotter));
     sim.swap_pilot(Box::new(DeterministicPilot));
-    for _ in 0..50 {
+    for _ in 0..250 {
         sim.step();
     }
 
-    assert_eq!(sim.engine.tick, 100);
+    assert_eq!(sim.engine.tick, 300);
     let odo: f32 = sim.engine.forklifts.odometer_empty_m.iter().sum();
     eprintln!(
         "full_sim: odo={:.2}m collisions={} shields={} tasks_active={}",
