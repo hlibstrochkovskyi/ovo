@@ -171,6 +171,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
         );
     }
 
+    let half_width = connector_half_width(spec);
     let mut docks = Vec::with_capacity(spec.docks.len());
     for (i, d) in spec.docks.iter().enumerate() {
         let dock_id = DockId::new(i as u32);
@@ -190,6 +191,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             &pillar_obbs,
             &pillar_circles,
             &bays,
+            half_width,
         );
 
         let slot_start = slots.len() as u32;
@@ -269,6 +271,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             &pillar_obbs,
             &pillar_circles,
             &bays,
+            half_width,
         );
 
         let slot_start = slots.len() as u32;
@@ -345,6 +348,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             &pillar_obbs,
             &pillar_circles,
             &bays,
+            half_width,
         );
         chargers.push(CompiledCharger {
             id: ChargerId::new(i as u32),
@@ -373,6 +377,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             &pillar_obbs,
             &pillar_circles,
             &bays,
+            half_width,
         );
         parking_bays.push(CompiledParkingBay {
             id: ParkingBayId::new(i as u32),
@@ -1373,6 +1378,20 @@ fn find_or_push_junction(
     )
 }
 
+fn connector_half_width(spec: &LayoutSpec) -> f32 {
+    let vehicle = spec
+        .vehicle_catalog
+        .iter()
+        .map(|v| v.chassis_width_m.max(v.counterweight_width_m))
+        .fold(0.0, f32::max);
+    let load = spec
+        .pallet_catalog
+        .iter()
+        .map(|p| p.width_m)
+        .fold(0.0, f32::max);
+    0.5 * (vehicle.max(load) + spec.traffic_policy.ast_safety_clearance_m)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn connect_cross_aisle_network(
     topology: &mut TopologyGraph,
@@ -1417,6 +1436,7 @@ fn connect_cross_aisle_network(
         unite(&mut parent, e.from.index(), e.to.index());
     }
 
+    let half_width = connector_half_width(spec);
     let max_link_dist = 24.0f32;
     let speed = spec.traffic_policy.highway_speed_limit_mps;
 
@@ -1484,6 +1504,7 @@ fn connect_cross_aisle_network(
                 pillar_obbs,
                 pillar_circles,
                 bays,
+                half_width,
             ) {
                 continue;
             }
@@ -1519,6 +1540,7 @@ fn connect_cross_aisle_network(
                     pillar_obbs,
                     pillar_circles,
                     bays,
+                    half_width,
                 ) {
                     continue;
                 }
@@ -1548,6 +1570,7 @@ fn add_node_and_connect(
     pillar_obbs: &[Obb2],
     pillar_circles: &[(Vec2, f32)],
     bays: &[CompiledBay],
+    half_width: f32,
 ) -> NodeId {
     let mut target = NodeId::INVALID;
     let mut best_d2 = f32::INFINITY;
@@ -1568,6 +1591,7 @@ fn add_node_and_connect(
                 pillar_obbs,
                 pillar_circles,
                 bays,
+                half_width,
             )
         {
             best_d2 = d2;
@@ -1614,6 +1638,7 @@ fn add_node_and_connect(
     nid
 }
 
+#[allow(clippy::too_many_arguments)]
 fn segment_is_clear(
     a: Vec2,
     b: Vec2,
@@ -1622,11 +1647,12 @@ fn segment_is_clear(
     pillar_obbs: &[Obb2],
     pillar_circles: &[(Vec2, f32)],
     bays: &[CompiledBay],
+    half_width: f32,
 ) -> bool {
     let delta = b.sub_vec(a);
     let corridor = Obb2::new(
         a.add_vec(b).scale(0.5),
-        Vec2::new(0.5 * delta.norm() + 0.25, 0.25),
+        Vec2::new(0.5 * delta.norm() + 0.25, half_width),
         atan2_f32(delta.y, delta.x),
     );
     building.contains_obb(corridor)
