@@ -118,82 +118,17 @@ pub fn check_forklift_collision(view: SimView<'_>, query: CollisionQuery) -> Col
         }
     }
 
-    let stages = compute_mast_stages(spec, mast_h);
-    let front_z0 = mast_h;
-    let front_z1 = match carried_spec {
-        Some(p) => mast_h + p.height_m,
-        None => mast_h + spec.fork_thickness_m,
-    };
-
-    let mut bay_hit = CollisionKind::None;
-    let mut hit_slot = SlotId::INVALID;
-    let mut search_aabb = chassis.aabb();
-    search_aabb.include_aabb(front.aabb());
-
-    world.bay_grid.query_aabb(search_aabb, |bay_idx| {
-        if bay_hit != CollisionKind::None {
-            return;
-        }
-        let bay = &world.bays[bay_idx as usize];
-        let chassis_in_bay = chassis.intersects_obb(bay.obb);
-        let front_in_bay = front.intersects_obb(bay.obb);
-        if !chassis_in_bay && !front_in_bay {
-            return;
-        }
-        if chassis_in_bay {
-            bay_hit = CollisionKind::RackBeam;
-            return;
-        }
-        let s_start = bay.slot_start as usize;
-        let s_end = s_start + bay.slot_count as usize;
-        for si in s_start..s_end {
-            let sz = world.slots.pos_z[si];
-            if sz > 0.05 {
-                let beam_lo = sz - bay.beam_height_m;
-                let beam_hi = sz;
-                if front_z0 < beam_hi - 0.01 && front_z1 > beam_lo + 0.01 {
-                    let s_obb = slot_pallet_obb(world, si, None);
-                    if front.intersects_obb(s_obb) {
-                        bay_hit = CollisionKind::RackBeam;
-                        hit_slot = SlotId::new(si as u32);
-                        return;
-                    }
-                }
-            }
-            if matches!(
-                slots.occupancy[si],
-                SlotOccupancy::Occupied | SlotOccupancy::ReservedOutbound
-            ) {
-                let occ_pid = slots.pallet_id[si];
-                let Some(occ_rec) = pallets.get(occ_pid) else {
-                    continue;
-                };
-                let occ_spec = &world.pallets[occ_rec.archetype_idx as usize];
-                let p_lo = sz;
-                let p_hi = sz + occ_spec.height_m;
-                let is_target_pocket = carried_spec.is_none()
-                    && target_slot.is_valid()
-                    && target_slot.index() == si
-                    && front_z0 >= p_lo - 0.02
-                    && front_z1 <= p_lo + occ_spec.pocket_height_m + 0.02;
-                if is_target_pocket {
-                    continue;
-                }
-                if front_z0 < p_hi - 0.01 && front_z1 > p_lo + 0.01 {
-                    let p_obb = slot_pallet_obb(world, si, Some(occ_spec));
-                    if front.intersects_obb(p_obb) {
-                        bay_hit = CollisionKind::NeighborPallet;
-                        hit_slot = SlotId::new(si as u32);
-                        return;
-                    }
-                }
-            }
-            if stages.mast_top_z > sz && sz > 0.05 && chassis_in_bay {
-                bay_hit = CollisionKind::RackBeam;
-                return;
-            }
-        }
-    });
+    let (bay_hit, hit_slot) = rack_contact(
+        world,
+        slots,
+        pallets,
+        spec,
+        chassis,
+        front,
+        mast_h,
+        carried_spec,
+        target_slot,
+    );
 
     if bay_hit != CollisionKind::None {
         return CollisionCheckResult {
@@ -366,4 +301,96 @@ pub fn cast_virtual_lidar<const RAYS: usize>(
     }
 
     ranges
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rack_contact(
+    world: &CompiledWorld,
+    slots: &SlotStateSoA,
+    pallets: &PalletStore,
+    spec: &VehicleSpec,
+    chassis: Obb2,
+    front: Obb2,
+    mast_h: f32,
+    carried_spec: Option<&PalletSpec>,
+    target_slot: SlotId,
+) -> (CollisionKind, SlotId) {
+    let stages = compute_mast_stages(spec, mast_h);
+    let front_z0 = mast_h;
+    let front_z1 = match carried_spec {
+        Some(p) => mast_h + p.height_m,
+        None => mast_h + spec.fork_thickness_m,
+    };
+
+    let mut bay_hit = CollisionKind::None;
+    let mut hit_slot = SlotId::INVALID;
+    let mut search_aabb = chassis.aabb();
+    search_aabb.include_aabb(front.aabb());
+
+    world.bay_grid.query_aabb(search_aabb, |bay_idx| {
+        if bay_hit != CollisionKind::None {
+            return;
+        }
+        let bay = &world.bays[bay_idx as usize];
+        let chassis_in_bay = chassis.intersects_obb(bay.obb);
+        let front_in_bay = front.intersects_obb(bay.obb);
+        if !chassis_in_bay && !front_in_bay {
+            return;
+        }
+        if chassis_in_bay {
+            bay_hit = CollisionKind::RackBeam;
+            return;
+        }
+        let s_start = bay.slot_start as usize;
+        let s_end = s_start + bay.slot_count as usize;
+        for si in s_start..s_end {
+            let sz = world.slots.pos_z[si];
+            if sz > 0.05 {
+                let beam_lo = sz - bay.beam_height_m;
+                let beam_hi = sz;
+                if front_z0 < beam_hi - 0.01 && front_z1 > beam_lo + 0.01 {
+                    let s_obb = slot_pallet_obb(world, si, None);
+                    if front.intersects_obb(s_obb) {
+                        bay_hit = CollisionKind::RackBeam;
+                        hit_slot = SlotId::new(si as u32);
+                        return;
+                    }
+                }
+            }
+            if matches!(
+                slots.occupancy[si],
+                SlotOccupancy::Occupied | SlotOccupancy::ReservedOutbound
+            ) {
+                let occ_pid = slots.pallet_id[si];
+                let Some(occ_rec) = pallets.get(occ_pid) else {
+                    continue;
+                };
+                let occ_spec = &world.pallets[occ_rec.archetype_idx as usize];
+                let p_lo = sz;
+                let p_hi = sz + occ_spec.height_m;
+                let is_target_pocket = carried_spec.is_none()
+                    && target_slot.is_valid()
+                    && target_slot.index() == si
+                    && front_z0 >= p_lo - 0.02
+                    && front_z1 <= p_lo + occ_spec.pocket_height_m + 0.02;
+                if is_target_pocket {
+                    continue;
+                }
+                if front_z0 < p_hi - 0.01 && front_z1 > p_lo + 0.01 {
+                    let p_obb = slot_pallet_obb(world, si, Some(occ_spec));
+                    if front.intersects_obb(p_obb) {
+                        bay_hit = CollisionKind::NeighborPallet;
+                        hit_slot = SlotId::new(si as u32);
+                        return;
+                    }
+                }
+            }
+            if stages.mast_top_z > sz && sz > 0.05 && chassis_in_bay {
+                bay_hit = CollisionKind::RackBeam;
+                return;
+            }
+        }
+    });
+
+    (bay_hit, hit_slot)
 }

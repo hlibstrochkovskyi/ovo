@@ -1,4 +1,4 @@
-use crate::collision::{SimView, forklift_front_obb};
+use crate::collision::{CollisionKind, SimView, forklift_front_obb, rack_contact};
 use crate::kinematics::{ControlCmd, KinematicState, step_kinematics, stopping_distance_m};
 use crate::state::DockPhase;
 use crate::trace::reason;
@@ -107,6 +107,21 @@ pub fn filter_command(
         nearby.push((oc, of));
     });
 
+    let target_slot = forklifts.target_slot[agent_idx];
+    let rack = |chassis: Obb2, front: Obb2, mast_h: f32| {
+        rack_contact(
+            world,
+            view.slots,
+            pallets,
+            spec,
+            inflate_obb(chassis, static_margin),
+            front,
+            mast_h,
+            carried_spec,
+            target_slot,
+        )
+        .0 != CollisionKind::None
+    };
     let (ok, first_reason, first_clr) = evaluate_rollout(
         cfg,
         world,
@@ -118,6 +133,7 @@ pub fn filter_command(
         dt,
         static_margin,
         &nearby,
+        &rack,
     );
     if ok {
         return ShieldOutcome {
@@ -163,6 +179,7 @@ pub fn filter_command(
             dt,
             static_margin,
             &nearby,
+            &rack,
         );
         if safe {
             return ShieldOutcome {
@@ -194,6 +211,7 @@ fn evaluate_rollout(
     dt: f32,
     static_margin: f32,
     nearby: &[(Obb2, Obb2)],
+    rack: &dyn Fn(Obb2, Obb2, f32) -> bool,
 ) -> (bool, u16, f32) {
     let v_max = init_state.v_rear.abs() + spec.max_accel_mps2 * dt;
     let t_stop = (v_max / spec.max_decel_mps2.max(0.5)) + cfg.lookahead_extra_s;
@@ -237,6 +255,9 @@ fn evaluate_rollout(
         }
         if f_clr < static_margin {
             return (false, reason::SHIELD_STATIC_CLEARANCE, min_clr);
+        }
+        if rack(chassis, front, cur.mast_h) {
+            return (false, reason::SHIELD_RACK_CONTACT, min_clr);
         }
 
         for &(oc, of) in nearby {
