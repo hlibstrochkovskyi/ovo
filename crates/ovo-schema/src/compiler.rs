@@ -1872,9 +1872,6 @@ fn rasterize_static_sdf(
     for &obb in pillar_obbs {
         mark_obb(&mut solid, obb);
     }
-    for &up in uprights {
-        mark_obb(&mut solid, up);
-    }
     for &(c, r) in pillar_circles {
         let x0 = (((c.x - r - bounds.min.x) * inv).floor() as isize).clamp(0, width as isize - 1)
             as usize;
@@ -1897,7 +1894,20 @@ fn rasterize_static_sdf(
         }
     }
 
-    StaticSdf2D::build_from_occupancy(bounds, resolution_m, &solid, width, height)
+    let mut upright_only = vec![0u64; solid.len().div_ceil(64)];
+    let structure = solid.clone();
+    for &up in uprights {
+        mark_obb(&mut solid, up);
+    }
+    for (i, &occupied) in solid.iter().enumerate() {
+        if occupied && !structure[i] {
+            upright_only[i / 64] |= 1 << (i % 64);
+        }
+    }
+    drop(structure);
+    let mut sdf = StaticSdf2D::build_from_occupancy(bounds, resolution_m, &solid, width, height)?;
+    sdf.upright_only = upright_only;
+    Ok(sdf)
 }
 
 #[allow(clippy::too_many_arguments)]

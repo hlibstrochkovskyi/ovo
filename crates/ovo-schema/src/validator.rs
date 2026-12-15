@@ -208,17 +208,17 @@ fn validate_bay_swept_reachability(
                 let pose = Pose2D::new(front_pos.x, front_pos.y, yaw);
 
                 let chassis = vehicle.chassis_obb(pose);
-                let c_clr = world.static_sdf.min_clearance_obb(chassis);
+                let c_clr = world.static_clearance_obb(chassis);
                 if c_clr < min_clr {
                     min_clr = c_clr;
                 }
                 let forks = vehicle.forks_obb(pose);
-                let f_clr = world.static_sdf.min_clearance_obb(forks);
+                let f_clr = world.static_clearance_obb(forks);
                 if f_clr < min_clr {
                     min_clr = f_clr;
                 }
                 let load = vehicle.pallet_obb(pose, pallet);
-                let l_clr = world.static_sdf.min_clearance_obb(load);
+                let l_clr = world.static_clearance_obb(load);
                 if l_clr < min_clr {
                     min_clr = l_clr;
                 }

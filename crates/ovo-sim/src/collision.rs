@@ -81,8 +81,8 @@ pub fn check_forklift_collision(view: SimView<'_>, query: CollisionQuery) -> Col
     let chassis = spec.chassis_obb(pose);
     let front = forklift_front_obb(spec, pose, carried_spec);
 
-    let chassis_sdf = world.static_sdf.min_clearance_obb(chassis);
-    let front_sdf = world.static_sdf.min_clearance_obb(front);
+    let chassis_sdf = world.static_clearance_obb(chassis);
+    let front_sdf = world.static_clearance_obb(front);
     let min_sdf = chassis_sdf.min(front_sdf);
 
     if min_sdf <= 0.12 {

@@ -306,3 +306,28 @@ pub struct CompiledWorld {
     pub render_chunks: Vec<RenderChunkMeta>,
     pub validation: ValidationReport,
 }
+
+impl CompiledWorld {
+    pub fn static_clearance_obb(&self, body: Obb2) -> f32 {
+        let mut clearance = self.static_sdf.clearance(body, true);
+        if clearance <= 0.0 || clearance > 0.16 {
+            return clearance;
+        }
+        self.upright_grid
+            .query_aabb(body.aabb().expand(clearance), |i| {
+                let post = self.uprights[i as usize];
+                let delta = post.center - body.center;
+                let radius = |obb: Obb2, axis: Vec2| {
+                    obb.half_extents.x * axis.dot(obb.axis_x()).abs()
+                        + obb.half_extents.y * axis.dot(obb.axis_y()).abs()
+                };
+                let mut separation = f32::NEG_INFINITY;
+                for axis in [body.axis_x(), body.axis_y(), post.axis_x(), post.axis_y()] {
+                    separation = separation
+                        .max(delta.dot(axis).abs() - radius(body, axis) - radius(post, axis));
+                }
+                clearance = clearance.min(separation);
+            });
+        clearance
+    }
+}

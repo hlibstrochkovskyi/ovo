@@ -323,3 +323,22 @@ fn rejects_unusable_dock_capacity() {
     spec.docks[0].slot_count = 0;
     assert!(compile_layout(&spec).is_err());
 }
+
+#[test]
+fn coarse_raster_preserves_small_gaps_and_detects_contact_with_uprights() {
+    let mut spec = driving_school_spec(4.2);
+    spec.sdf_resolution_m = 0.2;
+    let world = compile_layout(&spec).unwrap();
+    let post = world.uprights[0];
+    let body = Obb2::from_sincos(
+        post.center + post.axis_x().scale(post.half_extents.x + 0.14),
+        Vec2::new(0.1, 0.1),
+        post.sin,
+        post.cos,
+    );
+    let clearance = world.static_clearance_obb(body);
+    assert!((clearance - 0.04).abs() < 0.0001, "{clearance}");
+    assert!(world.static_clearance_obb(post) <= 0.0);
+    let wall = Obb2::from_sincos(Vec2::new(0.05, 2.0), body.half_extents, 0.0, 1.0);
+    assert!(world.static_clearance_obb(wall) <= 0.0);
+}

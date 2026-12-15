@@ -16,6 +16,8 @@ pub struct StaticSdf2D {
     pub width: usize,
     pub height: usize,
     pub dist_mm: Vec<i16>,
+    #[serde(default)]
+    pub(crate) upright_only: Vec<u64>,
 }
 
 impl StaticSdf2D {
@@ -76,6 +78,7 @@ impl StaticSdf2D {
             width,
             height,
             dist_mm,
+            upright_only: Vec::new(),
         })
     }
 
@@ -162,10 +165,14 @@ impl StaticSdf2D {
 
     #[inline]
     pub fn min_clearance_obb(&self, obb: Obb2) -> f32 {
+        self.clearance(obb, false)
+    }
+
+    pub(crate) fn clearance(&self, obb: Obb2, skip_uprights: bool) -> f32 {
         let center_d = self.sample(obb.center);
         let radius = obb.half_extents.norm();
         let lower = center_d - radius - self.resolution_m;
-        if lower > 0.15 || center_d <= 0.0 {
+        if lower > 0.15 || (center_d <= 0.0 && !skip_uprights) {
             return if center_d <= 0.0 { center_d } else { lower };
         }
         let bounds = obb.aabb();
@@ -187,6 +194,15 @@ impl StaticSdf2D {
             let row = &self.dist_mm[y * self.width..(y + 1) * self.width];
             for (dx, &d) in row[x0..=x1].iter().enumerate() {
                 if d > 0 {
+                    continue;
+                }
+                let index = y * self.width + x0 + dx;
+                if skip_uprights
+                    && self
+                        .upright_only
+                        .get(index / 64)
+                        .is_some_and(|bits| bits & (1 << (index % 64)) != 0)
+                {
                     continue;
                 }
                 let center = self.origin.add_vec(
@@ -211,6 +227,7 @@ impl StaticSdf2D {
 
     pub fn memory_bytes(&self) -> usize {
         self.dist_mm.len() * std::mem::size_of::<i16>()
+            + self.upright_only.len() * std::mem::size_of::<u64>()
     }
 }
 
