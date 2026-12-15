@@ -1,0 +1,9 @@
+/target
+/Cargo.lock
+/.venv
+/python/.venv
+__pycache__/
+*.pyc
+*.so
+*.pyd
+.DS_Store
