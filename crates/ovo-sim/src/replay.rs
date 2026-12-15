@@ -79,6 +79,10 @@ impl ReplayRecorder {
         if !tick.is_multiple_of(self.keyframe_interval_ticks) {
             return;
         }
+        if self.keyframes.last().is_some_and(|k| k.tick >= tick) {
+            self.keyframes
+                .truncate(self.keyframes.partition_point(|k| k.tick < tick));
+        }
         PackedForkliftFrame::pack_all(forklifts, &mut self.scratch_frames);
         let raw: &[u8] = cast_slice(&self.scratch_frames);
         let compressed = lz4_flex::compress_prepend_size(raw);
@@ -104,20 +108,32 @@ impl ReplayRecorder {
         });
     }
 
-    pub fn decode_keyframe_at_or_before(&self, target_tick: u64) -> Option<(u64, Vec<PackedForkliftFrame>)> {
-        let idx = match self.keyframes.binary_search_by_key(&target_tick, |k| k.tick) {
+    pub fn decode_keyframe_at_or_before(
+        &self,
+        target_tick: u64,
+    ) -> Option<(u64, Vec<PackedForkliftFrame>)> {
+        let idx = match self
+            .keyframes
+            .binary_search_by_key(&target_tick, |k| k.tick)
+        {
             Ok(i) => i,
             Err(0) => return None,
             Err(i) => i - 1,
         };
         let kf = &self.keyframes[idx];
-        let raw = lz4_flex::decompress_size_prepended(&kf.compressed_frames).ok()?;
-        let expected = kf.forklift_count as usize * std::mem::size_of::<PackedForkliftFrame>();
-        if raw.len() != expected {
+        let count = kf.forklift_count as usize;
+        if count > u16::MAX as usize {
             return None;
         }
-        let frames: &[PackedForkliftFrame] = cast_slice(&raw);
-        Some((kf.tick, frames.to_vec()))
+        let expected = count * std::mem::size_of::<PackedForkliftFrame>();
+        let (header, bytes) = kf.compressed_frames.split_at_checked(4)?;
+        if u32::from_le_bytes(header.try_into().ok()?) as usize != expected {
+            return None;
+        }
+        let mut frames = vec![PackedForkliftFrame::default(); count];
+        let written =
+            lz4_flex::block::decompress_into(bytes, bytemuck::cast_slice_mut(&mut frames)).ok()?;
+        (written == expected).then_some((kf.tick, frames))
     }
 
     pub fn memory_bytes(&self) -> usize {

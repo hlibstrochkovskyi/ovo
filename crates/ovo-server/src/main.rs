@@ -21,14 +21,10 @@ async fn main() {
     let bg_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(50));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            if *bg_state.running.read().unwrap() {
-                let mut sim = bg_state.sim.write().unwrap();
-                let mut replay = bg_state.replay.write().unwrap();
-                sim.step();
-                replay.record_tick(sim.engine.tick, &sim.engine.forklifts);
-            }
+            bg_state.advance_if_running().await;
         }
     });
 

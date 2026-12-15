@@ -12,33 +12,173 @@ use ovo_schema::validator::ValidationReport;
 use ovo_sim::collision::{SimView, cast_virtual_lidar};
 use ovo_sim::engine::SimConfig;
 use ovo_sim::kpi::KpiSnapshot;
-use ovo_sim::nn::{MlpModel, NeuralDispatcher, NeuralPilot, NeuralSlotter};
+use ovo_sim::nn::{
+    DISPATCH_FEAT_DIM, MICRO_OBS_DIM, MlpModel, NeuralDispatcher, NeuralPilot, NeuralSlotter,
+    SLOT_FEAT_DIM,
+};
 use ovo_sim::pilot::DeterministicPilot;
 use ovo_sim::replay::{PackedForkliftFrame, ReplayRecorder};
 use ovo_sim::simulation::WarehouseSimulation;
 use ovo_sim::trace::DecisionTrace;
 use ovo_sim::wms::{AbcCongestionSlotter, CommandAck, HeuristicDispatcher};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::RwLock;
 
 pub struct AppState {
-    pub sim: RwLock<WarehouseSimulation>,
-    pub replay: RwLock<ReplayRecorder>,
-    pub running: RwLock<bool>,
+    session: Arc<RwLock<Session>>,
+}
+
+struct Session {
+    sim: WarehouseSimulation,
+    config: SimConfig,
+    replay: ReplayRecorder,
+    running: bool,
+    inputs: Vec<(u64, Input)>,
+    latest_tick: u64,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Input {
+    #[serde(skip)]
+    Command(WmsCommand),
+    SetShield {
+        enabled: bool,
+    },
+    SwapPilotDeterministic,
+    SwapPilotNeural {
+        model: MlpModel,
+    },
+    SwapSlotterHeuristic,
+    SwapSlotterNeural {
+        model: MlpModel,
+    },
+    SwapDispatcherHeuristic,
+    SwapDispatcherNeural {
+        model: MlpModel,
+    },
+}
+
+impl Input {
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::SwapPilotNeural { model } => model.check_shape(MICRO_OBS_DIM, 2, 256),
+            Self::SwapSlotterNeural { model } => model.check_shape(SLOT_FEAT_DIM, 1, 128),
+            Self::SwapDispatcherNeural { model } => model.check_shape(DISPATCH_FEAT_DIM, 1, 128),
+            _ => Ok(()),
+        }
+    }
+
+    fn apply(&self, sim: &mut WarehouseSimulation) -> Option<CommandAck> {
+        match self {
+            Self::Command(cmd) => return Some(sim.submit_command(cmd)),
+            Self::SetShield { enabled } => sim.set_shield_enabled(*enabled),
+            Self::SwapPilotDeterministic => sim.swap_pilot(Box::new(DeterministicPilot)),
+            Self::SwapPilotNeural { model } => {
+                sim.swap_pilot(Box::new(NeuralPilot::new(model.clone())))
+            }
+            Self::SwapSlotterHeuristic => sim.swap_slotter(Box::new(AbcCongestionSlotter)),
+            Self::SwapSlotterNeural { model } => sim.swap_slotter(Box::new(NeuralSlotter {
+                scorer: model.clone(),
+            })),
+            Self::SwapDispatcherHeuristic => sim.swap_dispatcher(Box::new(HeuristicDispatcher)),
+            Self::SwapDispatcherNeural { model } => {
+                sim.swap_dispatcher(Box::new(NeuralDispatcher {
+                    scorer: model.clone(),
+                }))
+            }
+        }
+        None
+    }
+}
+
+impl Session {
+    fn submit(&mut self, input: Input) -> Option<CommandAck> {
+        let tick = self.sim.engine.tick;
+        let ack = input.apply(&mut self.sim);
+        if matches!(
+            ack,
+            Some(
+                CommandAck::RejectedInvalidAddress
+                    | CommandAck::RejectedOutOfSpec
+                    | CommandAck::RejectedUnavailable
+            )
+        ) {
+            return ack;
+        }
+        if tick < self.latest_tick {
+            self.inputs
+                .truncate(self.inputs.partition_point(|(t, _)| *t <= tick));
+            self.replay.keyframes.retain(|kf| kf.tick <= tick);
+            self.replay.slot_journal.retain(|e| e.tick <= tick);
+            self.latest_tick = tick;
+        }
+        self.inputs.push((tick, input));
+        ack
+    }
+
+    fn step(&mut self) {
+        self.sim.step();
+        let tick = self.sim.engine.tick;
+        if tick <= self.latest_tick {
+            let start = self.inputs.partition_point(|(t, _)| *t < tick);
+            for (_, input) in self.inputs[start..].iter().take_while(|(t, _)| *t == tick) {
+                input.apply(&mut self.sim);
+            }
+        } else {
+            self.replay.record_tick(tick, &self.sim.engine.forklifts);
+            self.latest_tick = tick;
+        }
+    }
+
+    fn seek(&mut self, tick: u64) -> Result<(), &'static str> {
+        if tick > self.latest_tick {
+            return Err("tick outside recorded history");
+        }
+        self.running = false;
+        if tick < self.sim.engine.tick {
+            self.sim = WarehouseSimulation::new(self.sim.engine.world.clone(), self.config);
+            for (_, input) in self.inputs.iter().take_while(|(t, _)| *t == 0) {
+                input.apply(&mut self.sim);
+            }
+        }
+        while self.sim.engine.tick < tick {
+            self.step();
+        }
+        Ok(())
+    }
 }
 
 impl AppState {
-    pub fn new(spec: &LayoutSpec, config: SimConfig) -> Result<Arc<Self>, ovo_schema::error::SchemaError> {
+    pub fn new(
+        spec: &LayoutSpec,
+        config: SimConfig,
+    ) -> Result<Arc<Self>, ovo_schema::error::SchemaError> {
         let world = Arc::new(compile_layout(spec)?);
         let sim = WarehouseSimulation::new(world, config);
         let mut replay = ReplayRecorder::new(200);
         replay.record_tick(0, &sim.engine.forklifts);
         Ok(Arc::new(Self {
-            sim: RwLock::new(sim),
-            replay: RwLock::new(replay),
-            running: RwLock::new(false),
+            session: Arc::new(RwLock::new(Session {
+                sim,
+                config,
+                replay,
+                running: false,
+                inputs: Vec::new(),
+                latest_tick: 0,
+            })),
         }))
+    }
+
+    pub async fn advance_if_running(&self) {
+        let mut session = self.session.clone().write_owned().await;
+        if session.running {
+            tokio::task::spawn_blocking(move || session.step())
+                .await
+                .expect("simulation step failed");
+        }
     }
 }
 
@@ -63,7 +203,8 @@ struct HealthResponse {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
-    let sim = state.sim.read().unwrap();
+    let session = state.session.read().await;
+    let sim = &session.sim;
     Json(HealthResponse {
         status: "ok",
         tick: sim.engine.tick,
@@ -85,7 +226,10 @@ struct ValidateResponse {
 async fn validate_layout(
     Json(spec): Json<LayoutSpec>,
 ) -> Result<Json<ValidateResponse>, (StatusCode, String)> {
-    let world = compile_layout(&spec).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let world = tokio::task::spawn_blocking(move || compile_layout(&spec))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(ValidateResponse {
         slot_count: world.slots.len(),
         bay_count: world.bays.len(),
@@ -97,8 +241,9 @@ async fn validate_layout(
 }
 
 async fn get_kpi(State(state): State<Arc<AppState>>) -> Json<KpiSnapshot> {
-    let sim = state.sim.read().unwrap();
-    Json(KpiSnapshot::collect(&sim))
+    let session = state.session.read().await;
+    let sim = &session.sim;
+    Json(KpiSnapshot::collect(sim))
 }
 
 #[derive(Serialize)]
@@ -111,8 +256,12 @@ async fn submit_wms_command(
     State(state): State<Arc<AppState>>,
     Json(cmd): Json<WmsCommand>,
 ) -> Json<AckResponse> {
-    let mut sim = state.sim.write().unwrap();
-    let ack = sim.submit_command(&cmd);
+    let ack = state
+        .session
+        .write()
+        .await
+        .submit(Input::Command(cmd))
+        .expect("command returns an acknowledgement");
     let (label, task_id) = match ack {
         CommandAck::Accepted(tid) => ("accepted", Some(tid.0)),
         CommandAck::QueuedPendingVacancy => ("queued_pending_vacancy", None),
@@ -127,19 +276,19 @@ async fn submit_wms_command(
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(untagged)]
 enum ControlRequest {
+    Playback(Playback),
+    Input(Input),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Playback {
     Pause,
     Resume,
     Step { ticks: u32 },
-    SetShield { enabled: bool },
     Seek { tick: u64 },
-    SwapPilotDeterministic,
-    SwapPilotNeural { model: MlpModel },
-    SwapSlotterHeuristic,
-    SwapSlotterNeural { model: MlpModel },
-    SwapDispatcherHeuristic,
-    SwapDispatcherNeural { model: MlpModel },
 }
 
 #[derive(Serialize)]
@@ -152,101 +301,45 @@ struct ControlResponse {
 async fn sim_control(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ControlRequest>,
-) -> Json<ControlResponse> {
-    match req {
-        ControlRequest::Pause => {
-            *state.running.write().unwrap() = false;
-        }
-        ControlRequest::Resume => {
-            *state.running.write().unwrap() = true;
-        }
-        ControlRequest::Step { ticks } => {
-            let mut sim = state.sim.write().unwrap();
-            let mut replay = state.replay.write().unwrap();
-            for _ in 0..ticks.min(2000) {
-                sim.step();
-                replay.record_tick(sim.engine.tick, &sim.engine.forklifts);
-            }
-        }
-        ControlRequest::SetShield { enabled } => {
-            state.sim.write().unwrap().set_shield_enabled(enabled);
-        }
-        ControlRequest::Seek { tick } => {
-            let replay = state.replay.read().unwrap();
-            if let Some((kf_tick, frames)) = replay.decode_keyframe_at_or_before(tick) {
-                let mut sim = state.sim.write().unwrap();
-                sim.engine.tick = kf_tick;
-                for (i, fr) in frames.iter().enumerate() {
-                    if i >= sim.engine.forklifts.len() {
-                        break;
-                    }
-                    sim.engine.forklifts.x[i] = fr.x;
-                    sim.engine.forklifts.y[i] = fr.y;
-                    sim.engine.forklifts.yaw[i] = fr.yaw;
-                    sim.engine.forklifts.v_front[i] = fr.v_front;
-                    sim.engine.forklifts.steer[i] = fr.steer;
-                    sim.engine.forklifts.mast_h[i] = fr.mast_h;
-                    sim.engine.forklifts.mast_tilt_deg[i] = fr.mast_tilt_deg;
-                    sim.engine.forklifts.battery_wh[i] = fr.battery_wh;
-                    sim.engine.forklifts.status_flags[i] = fr.status_flags;
-                }
-                let engine = &mut sim.engine;
-                engine
-                    .spatial
-                    .rebuild(&engine.forklifts.x, &engine.forklifts.y);
-            }
-        }
-        ControlRequest::SwapPilotDeterministic => {
-            state
-                .sim
-                .write()
-                .unwrap()
-                .swap_pilot(Box::new(DeterministicPilot));
-        }
-        ControlRequest::SwapPilotNeural { model } => {
-            state
-                .sim
-                .write()
-                .unwrap()
-                .swap_pilot(Box::new(NeuralPilot::new(model)));
-        }
-        ControlRequest::SwapSlotterHeuristic => {
-            state
-                .sim
-                .write()
-                .unwrap()
-                .swap_slotter(Box::new(AbcCongestionSlotter));
-        }
-        ControlRequest::SwapSlotterNeural { model } => {
-            state
-                .sim
-                .write()
-                .unwrap()
-                .swap_slotter(Box::new(NeuralSlotter { scorer: model }));
-        }
-        ControlRequest::SwapDispatcherHeuristic => {
-            state
-                .sim
-                .write()
-                .unwrap()
-                .swap_dispatcher(Box::new(HeuristicDispatcher));
-        }
-        ControlRequest::SwapDispatcherNeural { model } => {
-            state
-                .sim
-                .write()
-                .unwrap()
-                .swap_dispatcher(Box::new(NeuralDispatcher { scorer: model }));
-        }
+) -> Result<Json<ControlResponse>, (StatusCode, &'static str)> {
+    if let ControlRequest::Input(input) = &req {
+        input
+            .validate()
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     }
-
-    let tick = state.sim.read().unwrap().engine.tick;
-    let replay_bytes = state.replay.read().unwrap().memory_bytes();
-    Json(ControlResponse {
-        ok: true,
-        tick,
-        replay_bytes,
+    let mut session = state.session.clone().write_owned().await;
+    tokio::task::spawn_blocking(move || {
+        match req {
+            ControlRequest::Playback(Playback::Pause) => session.running = false,
+            ControlRequest::Playback(Playback::Resume) => session.running = true,
+            ControlRequest::Playback(Playback::Step { ticks }) => {
+                if ticks > 2000 {
+                    return Err((StatusCode::BAD_REQUEST, "step exceeds 2000 ticks"));
+                }
+                for _ in 0..ticks {
+                    session.step();
+                }
+            }
+            ControlRequest::Playback(Playback::Seek { tick }) => session
+                .seek(tick)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+            ControlRequest::Input(input) => {
+                session.submit(input);
+            }
+        }
+        Ok(Json(ControlResponse {
+            ok: true,
+            tick: session.sim.engine.tick,
+            replay_bytes: session.replay.memory_bytes(),
+        }))
     })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "simulation worker failed",
+        )
+    })?
 }
 
 #[derive(Serialize)]
@@ -269,7 +362,8 @@ async fn agent_telemetry(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u32>,
 ) -> Result<Json<AgentTelemetryResponse>, StatusCode> {
-    let sim = state.sim.read().unwrap();
+    let session = state.session.read().await;
+    let sim = &session.sim;
     let idx = id as usize;
     if idx >= sim.engine.forklifts.len() {
         return Err(StatusCode::NOT_FOUND);
@@ -291,10 +385,7 @@ async fn agent_telemetry(
                 .collect()
         })
         .unwrap_or_default();
-    let recent_traces = sim
-        .engine
-        .traces
-        .traces_for_agent(ForkliftId::new(id), 32);
+    let recent_traces = sim.engine.traces.traces_for_agent(ForkliftId::new(id), 32);
 
     Ok(Json(AgentTelemetryResponse {
         forklift_id: id,
@@ -333,12 +424,17 @@ async fn stream_frames(mut socket: WebSocket, state: Arc<AppState>) {
     loop {
         interval.tick().await;
         let tick = {
-            let sim = state.sim.read().unwrap();
+            let session = state.session.read().await;
+            let sim = &session.sim;
             PackedForkliftFrame::pack_all(&sim.engine.forklifts, &mut frames);
             sim.engine.tick
         };
         encode_binary_frame(tick, &frames, &mut buf);
-        if socket.send(Message::Binary(buf.clone().into())).await.is_err() {
+        if socket
+            .send(Message::Binary(buf.clone().into()))
+            .await
+            .is_err()
+        {
             break;
         }
     }
