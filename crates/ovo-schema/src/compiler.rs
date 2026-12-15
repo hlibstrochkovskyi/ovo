@@ -1242,7 +1242,16 @@ fn split_parking_access(
     pos: Vec2,
     alloc_cg: &mut impl FnMut() -> ConflictGroupId,
 ) {
-    let Some((edge, point, dist)) = graph
+    split_highway_at(graph, pos, None, alloc_cg);
+}
+
+fn split_highway_at(
+    graph: &mut TopologyGraph,
+    pos: Vec2,
+    reach_m: Option<f32>,
+    alloc_cg: &mut impl FnMut() -> ConflictGroupId,
+) -> Option<NodeId> {
+    let (edge, point, dist) = graph
         .edges
         .iter()
         .filter(|e| e.kind == EdgeKind::Highway)
@@ -1253,14 +1262,17 @@ fn split_parking_access(
             let point = from.add_vec(delta.scale(t));
             (e, point, pos.distance(point))
         })
-        .min_by(|a, b| a.2.total_cmp(&b.2))
-    else {
-        return;
-    };
+        .min_by(|a, b| a.2.total_cmp(&b.2))?;
     let a = graph.nodes[edge.from.index()].pos;
     let b = graph.nodes[edge.to.index()].pos;
-    if dist > edge.width_m || point.distance(a).min(point.distance(b)) < 0.4 {
-        return;
+    if dist > reach_m.unwrap_or(edge.width_m) {
+        return None;
+    }
+    if point.distance(a) < 0.4 {
+        return Some(edge.from);
+    }
+    if point.distance(b) < 0.4 {
+        return Some(edge.to);
     }
     let nid = push_graph_node(
         graph,
@@ -1296,6 +1308,7 @@ fn split_parking_access(
             ..old
         });
     }
+    Some(nid)
 }
 
 fn compile_highway(
@@ -1440,13 +1453,13 @@ fn connect_cross_aisle_network(
     let max_link_dist = 24.0f32;
     let speed = spec.traffic_policy.highway_speed_limit_mps;
 
-    let mut link_pair = |topology: &mut TopologyGraph,
-                         existing_undirected: &mut FxHashSet<(u32, u32)>,
-                         parent: &mut [usize],
-                         u: NodeId,
-                         v: NodeId,
-                         d: f32| {
-        let cg = alloc_cg();
+    let link_pair = |topology: &mut TopologyGraph,
+                     existing_undirected: &mut FxHashSet<(u32, u32)>,
+                     parent: &mut [usize],
+                     u: NodeId,
+                     v: NodeId,
+                     d: f32,
+                     cg: ConflictGroupId| {
         push_graph_edge(
             topology,
             u,
@@ -1475,7 +1488,103 @@ fn connect_cross_aisle_network(
         unite(parent, u.index(), v.index());
     };
 
+    let has_exit = |topology: &TopologyGraph, u: NodeId| {
+        topology
+            .edges
+            .iter()
+            .any(|e| e.from == u && e.kind != EdgeKind::RackAisle)
+    };
     for &u in &junctions {
+        if topology.nodes[u.index()].kind != NodeKind::AisleGate {
+            continue;
+        }
+        let pu = topology.nodes[u.index()].pos;
+        let Some(probe) = topology
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Highway)
+            .map(|e| {
+                let from = topology.nodes[e.from.index()].pos;
+                let delta = topology.nodes[e.to.index()].pos.sub_vec(from);
+                let t = (pu.sub_vec(from).dot(delta) / delta.norm_sq()).clamp(0.0, 1.0);
+                from.add_vec(delta.scale(t))
+            })
+            .min_by(|a, b| a.distance_sq(pu).total_cmp(&b.distance_sq(pu)))
+        else {
+            continue;
+        };
+        let d = pu.distance(probe);
+        let blocked = d > 12.0
+            || junctions.iter().any(|&w| {
+                w != u
+                    && crate::geom::point_segment_distance_sq(
+                        topology.nodes[w.index()].pos,
+                        pu,
+                        probe,
+                    ) < 1.0
+            })
+            || !segment_is_clear(
+                pu,
+                probe,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                bays,
+                half_width,
+            );
+        if blocked {
+            continue;
+        }
+        if let Some(v) = split_highway_at(topology, pu, Some(12.0), alloc_cg) {
+            while parent.len() < topology.nodes.len() {
+                parent.push(parent.len());
+            }
+            let neighbours: Vec<usize> = topology
+                .edges
+                .iter()
+                .filter(|e| e.from == v)
+                .map(|e| e.to.index())
+                .collect();
+            for w in neighbours {
+                unite(&mut parent, v.index(), w);
+            }
+            let key = (u.0.min(v.0), u.0.max(v.0));
+            if u != v && !existing_undirected.contains(&key) {
+                let len = pu.distance(topology.nodes[v.index()].pos);
+                let cg = alloc_cg();
+                link_pair(
+                    topology,
+                    &mut existing_undirected,
+                    &mut parent,
+                    u,
+                    v,
+                    len,
+                    cg,
+                );
+            }
+        }
+    }
+
+    let dead_end = |topology: &TopologyGraph, u: NodeId| {
+        topology.nodes[u.index()].kind == NodeKind::HighwayJunction
+            && topology
+                .edges
+                .iter()
+                .filter(|e| e.from == u && e.kind == EdgeKind::Highway)
+                .count()
+                <= 1
+            && !topology
+                .edges
+                .iter()
+                .any(|e| e.from == u && e.kind == EdgeKind::CrossAisle)
+    };
+    for &u in &junctions {
+        let gate_without_exit =
+            topology.nodes[u.index()].kind == NodeKind::AisleGate && !has_exit(topology, u);
+        if !gate_without_exit && !dead_end(topology, u) {
+            continue;
+        }
         let pu = topology.nodes[u.index()].pos;
         let mut best: Option<(f32, NodeId)> = None;
         for &v in &junctions {
@@ -1522,7 +1631,8 @@ fn connect_cross_aisle_network(
             }
         }
         if let Some((d, v)) = best {
-            link_pair(topology, &mut existing_undirected, &mut parent, u, v, d);
+            let cg = alloc_cg();
+            link_pair(topology, &mut existing_undirected, &mut parent, u, v, d, cg);
         }
     }
 
@@ -1559,7 +1669,10 @@ fn connect_cross_aisle_network(
             }
         }
         match best_bridge {
-            Some((d, u, v)) => link_pair(topology, &mut existing_undirected, &mut parent, u, v, d),
+            Some((d, u, v)) => {
+                let cg = alloc_cg();
+                link_pair(topology, &mut existing_undirected, &mut parent, u, v, d, cg)
+            }
             None => break,
         }
     }
