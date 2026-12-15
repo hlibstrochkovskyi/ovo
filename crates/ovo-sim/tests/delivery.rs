@@ -136,7 +136,7 @@ fn retrieval_retries_a_failed_handoff_and_ships_exactly_once() {
 }
 #[test]
 fn shared_junction_deliveries_reach_storage() {
-    for (fleet, orders) in [(4, 3), (16, 2)] {
+    for (fleet, orders, budget) in [(4, 3, 4800), (16, 2, 4800), (8, 6, 9600)] {
         let cfg = MegaWarehouseConfig {
             width_m: 80.0,
             depth_m: 55.0,
@@ -165,7 +165,7 @@ fn shared_junction_deliveries_reach_storage() {
             assert!(matches!(sim.submit_command(&c), CommandAck::Accepted(_)));
         }
 
-        for _ in 0..4800 {
+        for _ in 0..budget {
             sim.step();
             if sim.wms.completed_putaways == u64::from(orders) {
                 break;
