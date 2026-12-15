@@ -1,0 +1,455 @@
+use crate::collision::{SimView, cast_virtual_lidar};
+use crate::engine::ideal_dock_pose;
+use crate::kinematics::ControlCmd;
+use crate::state::DockPhase;
+use crate::trace::CandidateScore;
+use crate::traffic::RoutePlan;
+use crate::traits::{
+    DispatchAction, DispatchCandidateFeatures, DispatchDecision, Dispatcher, MotionPilot,
+    SlotCandidateFeatures, SlotDecision, Slotter,
+};
+use crate::wms::{Task, TaskStatus, WmsState};
+use ovo_schema::geom::{Vec2, angle_diff, sincos_f32, sqrt_f32};
+use ovo_schema::ids::ForkliftId;
+use ovo_schema::spec::VelocityClass;
+use ovo_schema::world::CompiledWorld;
+use serde::{Deserialize, Serialize};
+
+pub const MICRO_OBS_DIM: usize = 52;
+pub const SLOT_FEAT_DIM: usize = 6;
+pub const DISPATCH_FEAT_DIM: usize = 7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activation {
+    Linear,
+    Relu,
+    Tanh,
+    Silu,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DenseLayer {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub weights: Vec<f32>,
+    pub bias: Vec<f32>,
+    pub layer_norm_gamma: Option<Vec<f32>>,
+    pub layer_norm_beta: Option<Vec<f32>>,
+    pub activation: Activation,
+}
+
+impl DenseLayer {
+    pub fn zeros(in_dim: usize, out_dim: usize, activation: Activation) -> Self {
+        Self {
+            in_dim,
+            out_dim,
+            weights: vec![0.0; in_dim * out_dim],
+            bias: vec![0.0; out_dim],
+            layer_norm_gamma: None,
+            layer_norm_beta: None,
+            activation,
+        }
+    }
+
+    pub fn forward_into(&self, input: &[f32], output: &mut [f32]) {
+        debug_assert_eq!(input.len(), self.in_dim);
+        debug_assert_eq!(output.len(), self.out_dim);
+        let in_dim = self.in_dim;
+
+        for (o, out_val) in output.iter_mut().enumerate() {
+            let row = &self.weights[o * in_dim..(o + 1) * in_dim];
+            let mut sum = self.bias[o];
+            let mut k = 0usize;
+            while k + 4 <= in_dim {
+                sum += row[k] * input[k]
+                    + row[k + 1] * input[k + 1]
+                    + row[k + 2] * input[k + 2]
+                    + row[k + 3] * input[k + 3];
+                k += 4;
+            }
+            while k < in_dim {
+                sum += row[k] * input[k];
+                k += 1;
+            }
+            *out_val = sum;
+        }
+
+        if let (Some(gamma), Some(beta)) = (&self.layer_norm_gamma, &self.layer_norm_beta) {
+            let n = self.out_dim as f32;
+            let mean = output.iter().sum::<f32>() / n;
+            let var = output
+                .iter()
+                .map(|&v| {
+                    let d = v - mean;
+                    d * d
+                })
+                .sum::<f32>()
+                / n;
+            let inv_std = 1.0 / sqrt_f32(var + 1e-5);
+            for i in 0..self.out_dim {
+                output[i] = ((output[i] - mean) * inv_std) * gamma[i] + beta[i];
+            }
+        }
+
+        match self.activation {
+            Activation::Linear => {}
+            Activation::Relu => {
+                for v in output.iter_mut() {
+                    if *v < 0.0 {
+                        *v = 0.0;
+                    }
+                }
+            }
+            Activation::Tanh => {
+                for v in output.iter_mut() {
+                    *v = libm::tanhf(*v);
+                }
+            }
+            Activation::Silu => {
+                for v in output.iter_mut() {
+                    let x = *v;
+                    *v = x / (1.0 + libm::expf(-x));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MlpModel {
+    pub name: String,
+    pub version: u32,
+    pub layers: Vec<DenseLayer>,
+    pub max_hidden: usize,
+}
+
+impl MlpModel {
+    pub fn new(name: impl Into<String>, version: u32, layers: Vec<DenseLayer>) -> Self {
+        let max_hidden = layers
+            .iter()
+            .map(|l| l.in_dim.max(l.out_dim))
+            .max()
+            .unwrap_or(1);
+        Self {
+            name: name.into(),
+            version,
+            layers,
+            max_hidden,
+        }
+    }
+
+    pub fn forward_stack<const MAX_W: usize>(&self, input: &[f32], out: &mut [f32]) {
+        let mut buf_a = [0.0f32; MAX_W];
+        let mut buf_b = [0.0f32; MAX_W];
+        let n_in = input.len().min(MAX_W);
+        buf_a[..n_in].copy_from_slice(&input[..n_in]);
+        let mut cur_len = n_in;
+        let mut a_is_src = true;
+
+        for layer in &self.layers {
+            let next_len = layer.out_dim;
+            if a_is_src {
+                layer.forward_into(&buf_a[..cur_len], &mut buf_b[..next_len]);
+            } else {
+                layer.forward_into(&buf_b[..cur_len], &mut buf_a[..next_len]);
+            }
+            cur_len = next_len;
+            a_is_src = !a_is_src;
+        }
+
+        let src = if a_is_src { &buf_a[..cur_len] } else { &buf_b[..cur_len] };
+        let copy_n = out.len().min(src.len());
+        out[..copy_n].copy_from_slice(&src[..copy_n]);
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+}
+
+pub fn build_micro_observation(
+    view: SimView<'_>,
+    agent_idx: usize,
+    goal_pose: ovo_schema::geom::Pose2D,
+    goal_z: f32,
+    out: &mut [f32; MICRO_OBS_DIM],
+) {
+    let world = view.world;
+    let f = view.forklifts;
+    let spec = &world.vehicles[f.archetype_idx[agent_idx] as usize];
+    let pose = f.pose(agent_idx);
+    let local_goal = pose.to_local(goal_pose.position());
+    let d_yaw = angle_diff(goal_pose.yaw, pose.yaw);
+    let (sy, cy) = sincos_f32(d_yaw);
+
+    out[0] = f.v_rear[agent_idx] / spec.max_speed_empty_mps.max(0.5);
+    out[1] = f.v_front[agent_idx] / spec.max_speed_empty_mps.max(0.5);
+    out[2] = f.omega[agent_idx] / 2.5;
+    out[3] = f.steer[agent_idx] / spec.max_steer_rad().max(0.1);
+    out[4] = f.mast_h[agent_idx] / spec.max_lift_height_m.max(0.5);
+    out[5] = f.mast_tilt_deg[agent_idx] / 10.0;
+    out[6] = if f.carried_pallet[agent_idx].is_valid() {
+        1.0
+    } else {
+        0.0
+    };
+    out[7] = (f.dock_phase[agent_idx] as u8) as f32 / 8.0;
+
+    out[8] = (local_goal.x / 10.0).clamp(-3.0, 3.0);
+    out[9] = (local_goal.y / 10.0).clamp(-3.0, 3.0);
+    out[10] = sy;
+    out[11] = cy;
+    out[12] = (goal_z - f.mast_h[agent_idx]) / spec.max_lift_height_m.max(0.5);
+    out[13] = (local_goal.norm() / 10.0).clamp(0.0, 3.0);
+
+    let chassis = spec.chassis_obb(pose);
+    let corners = chassis.corners();
+    for (k, c) in corners.iter().enumerate() {
+        out[14 + k] = (world.static_sdf.sample(*c) / 3.0).clamp(-1.0, 1.0);
+    }
+
+    let fork_tip_l = pose.to_world(Vec2::new(
+        spec.front_overhang_m + spec.fork_length_m,
+        0.5 * spec.fork_spacing_m,
+    ));
+    let fork_tip_r = pose.to_world(Vec2::new(
+        spec.front_overhang_m + spec.fork_length_m,
+        -0.5 * spec.fork_spacing_m,
+    ));
+    out[18] = (world.static_sdf.sample(fork_tip_l) / 3.0).clamp(-1.0, 1.0);
+    out[19] = (world.static_sdf.sample(fork_tip_r) / 3.0).clamp(-1.0, 1.0);
+
+    let lidar = cast_virtual_lidar::<32>(view, agent_idx, 12.0);
+    for (k, &r) in lidar.iter().enumerate() {
+        out[20 + k] = (r / 12.0).clamp(0.0, 1.0);
+    }
+}
+
+pub struct NeuralPilot {
+    pub model: MlpModel,
+}
+
+impl NeuralPilot {
+    pub fn new(model: MlpModel) -> Self {
+        Self { model }
+    }
+}
+
+impl MotionPilot for NeuralPilot {
+    fn name(&self) -> &'static str {
+        "neural_mlp_pilot"
+    }
+
+    fn compute_command(
+        &self,
+        view: SimView<'_>,
+        agent_idx: usize,
+        route: Option<&RoutePlan>,
+        active_task: Option<&Task>,
+        _dt: f32,
+    ) -> ControlCmd {
+        let world = view.world;
+        let f = view.forklifts;
+        let spec = &world.vehicles[f.archetype_idx[agent_idx] as usize];
+        let pose = f.pose(agent_idx);
+
+        let (goal_pose, goal_z) = if let Some(task) = active_task {
+            let target_slot = match task.status {
+                TaskStatus::Assigned | TaskStatus::PickingUp => task.source_slot,
+                _ => task.target_slot,
+            };
+            if f.dock_phase[agent_idx] != DockPhase::Transit && target_slot.is_valid() {
+                let p_len = world.pallets[0].length_m;
+                (
+                    ideal_dock_pose(world, spec, target_slot, p_len),
+                    world.slots.pos_z[target_slot.index()],
+                )
+            } else if let Some(r) = route
+                && let Some(nid) = r.next_base_node().or_else(|| r.base_end_node())
+            {
+                let n = &world.topology.nodes[nid.index()];
+                (ovo_schema::geom::Pose2D::new(n.pos.x, n.pos.y, n.yaw_hint), 0.15)
+            } else {
+                (pose, 0.15)
+            }
+        } else {
+            return ControlCmd {
+                target_v_rear: 0.0,
+                target_steer_rad: 0.0,
+                target_mast_h: 0.15,
+                target_tilt_deg: -2.0,
+                emergency_stop: false,
+            };
+        };
+
+        let mut obs = [0.0f32; MICRO_OBS_DIM];
+        build_micro_observation(view, agent_idx, goal_pose, goal_z, &mut obs);
+        let mut act = [0.0f32; 2];
+        self.model.forward_stack::<256>(&obs, &mut act);
+
+        let v_cmd = act[0].clamp(-1.0, 1.0) * spec.max_speed_empty_mps;
+        let steer_cmd = act[1].clamp(-1.0, 1.0) * spec.max_steer_rad();
+        ControlCmd {
+            target_v_rear: v_cmd,
+            target_steer_rad: steer_cmd,
+            target_mast_h: goal_z,
+            target_tilt_deg: if f.dock_phase[agent_idx] == DockPhase::Transit {
+                -2.5
+            } else {
+                0.0
+            },
+            emergency_stop: false,
+        }
+    }
+}
+
+pub struct NeuralSlotter {
+    pub scorer: MlpModel,
+}
+
+impl Slotter for NeuralSlotter {
+    fn name(&self) -> &'static str {
+        "neural_topk_slotter"
+    }
+
+    fn select_slot(
+        &self,
+        _world: &CompiledWorld,
+        _sku_id: u32,
+        _velocity: VelocityClass,
+        _mass_kg: f32,
+        candidates: &[SlotCandidateFeatures],
+    ) -> Option<SlotDecision> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut scored: smallvec::SmallVec<[(f32, usize); 64]> = smallvec::SmallVec::new();
+        for (i, c) in candidates.iter().enumerate() {
+            let feat = [
+                c.dist_from_source_m / 100.0,
+                c.dist_to_outbound_m / 100.0,
+                c.level_height_m / 8.0,
+                c.aisle_congestion,
+                c.velocity_match,
+                c.weight_margin_ratio,
+            ];
+            let mut out = [0.0f32; 1];
+            self.scorer.forward_stack::<128>(&feat, &mut out);
+            scored.push((out[0], i));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let mut top = [CandidateScore::default(); 3];
+        let count = scored.len().min(3);
+        for k in 0..count {
+            let (s, idx) = scored[k];
+            let c = &candidates[idx];
+            top[k] = CandidateScore {
+                label_id: c.slot_id.0,
+                score: s,
+                factor_a: c.dist_to_outbound_m,
+                factor_b: c.level_height_m,
+            };
+        }
+        Some(SlotDecision {
+            chosen_slot: candidates[scored[0].1].slot_id,
+            top_candidates: top,
+            candidate_count: count as u8,
+        })
+    }
+}
+
+pub struct NeuralDispatcher {
+    pub scorer: MlpModel,
+}
+
+impl Dispatcher for NeuralDispatcher {
+    fn name(&self) -> &'static str {
+        "neural_topk_dispatcher"
+    }
+
+    fn select_action(
+        &self,
+        _world: &CompiledWorld,
+        wms: &WmsState,
+        _forklift_id: ForkliftId,
+        soc: f32,
+        candidates: &[DispatchCandidateFeatures],
+    ) -> DispatchDecision {
+        if candidates.is_empty() {
+            return DispatchDecision {
+                action: DispatchAction::EvacuateToParking,
+                top_candidates: [CandidateScore::default(); 3],
+                candidate_count: 0,
+            };
+        }
+        if soc <= wms.mandatory_charge_soc
+            && let Some(ch) = candidates.iter().find(|c| c.is_charger)
+        {
+            return DispatchDecision {
+                action: DispatchAction::AssignCharger(ch.charger_id),
+                top_candidates: [
+                    CandidateScore {
+                        label_id: ch.charger_id.0,
+                        score: 100.0,
+                        factor_a: soc,
+                        factor_b: ch.dist_to_start_m,
+                    },
+                    CandidateScore::default(),
+                    CandidateScore::default(),
+                ],
+                candidate_count: 1,
+            };
+        }
+
+        let mut scored: smallvec::SmallVec<[(f32, usize); 64]> = smallvec::SmallVec::new();
+        for (i, c) in candidates.iter().enumerate() {
+            let feat = [
+                if c.is_charger { 1.0 } else { 0.0 },
+                c.dist_to_start_m / 100.0,
+                c.task_length_m / 100.0,
+                c.urgency / 10.0,
+                c.priority / 10.0,
+                c.agent_soc,
+                c.aisle_congestion,
+            ];
+            let mut out = [0.0f32; 1];
+            self.scorer.forward_stack::<128>(&feat, &mut out);
+            scored.push((out[0], i));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let mut top = [CandidateScore::default(); 3];
+        let count = scored.len().min(3);
+        for k in 0..count {
+            let (s, idx) = scored[k];
+            let c = &candidates[idx];
+            top[k] = CandidateScore {
+                label_id: if c.is_charger {
+                    c.charger_id.0
+                } else {
+                    c.task_id.0
+                },
+                score: s,
+                factor_a: c.dist_to_start_m,
+                factor_b: c.urgency,
+            };
+        }
+        let best = &candidates[scored[0].1];
+        let action = if best.is_charger {
+            DispatchAction::AssignCharger(best.charger_id)
+        } else {
+            DispatchAction::AssignTask(best.task_id)
+        };
+        DispatchDecision {
+            action,
+            top_candidates: top,
+            candidate_count: count as u8,
+        }
+    }
+}

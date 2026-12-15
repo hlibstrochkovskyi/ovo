@@ -1,7 +1,11 @@
 pub mod collision;
 pub mod engine;
 pub mod kinematics;
+pub mod kpi;
+pub mod micro_env;
+pub mod nn;
 pub mod pilot;
+pub mod replay;
 pub mod rng;
 pub mod shield;
 pub mod simulation;
