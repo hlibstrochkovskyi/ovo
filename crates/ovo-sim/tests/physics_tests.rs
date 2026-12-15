@@ -1,0 +1,311 @@
+use ovo_schema::compiler::compile_layout;
+use ovo_schema::generator::{MegaWarehouseConfig, driving_school_spec, mega_warehouse_spec};
+use ovo_schema::spec::{PalletSpec, VelocityClass, VehicleSpec, WheelConfig};
+use ovo_sim::collision::{
+    CollisionKind, CollisionQuery, SimView, cast_virtual_lidar, check_forklift_collision,
+};
+use ovo_sim::engine::{EngagementOutcome, SimConfig, SimEngine, ideal_dock_pose};
+use ovo_sim::kinematics::{ControlCmd, KinematicState, compute_mast_stages, step_kinematics};
+use ovo_sim::shield::SafetyShieldConfig;
+use ovo_sim::trace::TraceSeverity;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[test]
+fn rear_wheel_steering_sign_and_zero_turn_singularity_free() {
+    let mut spec = VehicleSpec::default_counterbalance_electric();
+    spec.wheels = WheelConfig::ThreeWheel;
+    spec.max_steer_deg = 90.0;
+    spec.max_steer_rate_rad_s = 100.0;
+    spec.max_accel_mps2 = 100.0;
+
+    let init = KinematicState {
+        pose: ovo_schema::geom::Pose2D::new(0.0, 0.0, 0.0),
+        battery_wh: spec.battery_capacity_wh,
+        ..Default::default()
+    };
+
+    let out_turn = step_kinematics(
+        &spec,
+        init,
+        ControlCmd {
+            target_v_rear: 2.0,
+            target_steer_rad: 0.5,
+            target_mast_h: 0.15,
+            target_tilt_deg: 0.0,
+            emergency_stop: false,
+        },
+        0.0,
+        0.05,
+    );
+    assert!(out_turn.next.v_front > 0.0);
+    assert!(out_turn.next.omega < 0.0);
+    assert!(out_turn.next.pose.yaw < 0.0);
+
+    let out_90 = step_kinematics(
+        &spec,
+        init,
+        ControlCmd {
+            target_v_rear: 1.5,
+            target_steer_rad: std::f32::consts::FRAC_PI_2,
+            target_mast_h: 0.15,
+            target_tilt_deg: 0.0,
+            emergency_stop: false,
+        },
+        0.0,
+        0.05,
+    );
+    assert!(out_90.next.pose.x.is_finite() && out_90.next.pose.y.is_finite());
+    assert!(out_90.next.v_front.abs() < 1e-4);
+    assert!(out_90.next.omega < -0.5);
+}
+
+#[test]
+fn elevated_mast_limits_speed_and_hydraulic_lift_draws_energy() {
+    let spec = VehicleSpec::default_counterbalance_electric();
+    let low_state = KinematicState {
+        mast_h: 0.15,
+        battery_wh: spec.battery_capacity_wh,
+        ..Default::default()
+    };
+    let high_state = KinematicState {
+        mast_h: 4.5,
+        battery_wh: spec.battery_capacity_wh,
+        ..Default::default()
+    };
+
+    let mut s_low = low_state;
+    let mut s_high = high_state;
+    let cmd = ControlCmd {
+        target_v_rear: 4.0,
+        target_steer_rad: 0.0,
+        target_mast_h: 4.5,
+        target_tilt_deg: 0.0,
+        emergency_stop: false,
+    };
+    for _ in 0..40 {
+        s_low = step_kinematics(&spec, s_low, ControlCmd { target_mast_h: 0.15, ..cmd }, 1000.0, 0.05).next;
+        s_high = step_kinematics(&spec, s_high, cmd, 1000.0, 0.05).next;
+    }
+    assert!(s_low.v_front > 2.5);
+    assert!(s_high.v_front <= spec.max_elevated_speed_mps + 0.02);
+
+    let lift_loaded = step_kinematics(
+        &spec,
+        low_state,
+        ControlCmd {
+            target_v_rear: 0.0,
+            target_steer_rad: 0.0,
+            target_mast_h: 5.0,
+            target_tilt_deg: 0.0,
+            emergency_stop: false,
+        },
+        1200.0,
+        0.05,
+    );
+    let idle_empty = step_kinematics(
+        &spec,
+        low_state,
+        ControlCmd {
+            target_v_rear: 0.0,
+            target_steer_rad: 0.0,
+            target_mast_h: 0.15,
+            target_tilt_deg: 0.0,
+            emergency_stop: false,
+        },
+        0.0,
+        0.05,
+    );
+    assert!(lift_loaded.energy_delta_wh > idle_empty.energy_delta_wh * 10.0);
+
+    let stages_low = compute_mast_stages(&spec, 1.0);
+    let stages_high = compute_mast_stages(&spec, 5.0);
+    assert_eq!(stages_low.stage2_z, 0.0);
+    assert!(stages_high.mast_top_z > spec.collapsed_mast_height_m + 3.0);
+}
+
+#[test]
+fn safety_shield_prevents_wall_collision_when_enabled() {
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+
+    let cfg_on = SimConfig {
+        shield: SafetyShieldConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut eng_on = SimEngine::new(world.clone(), cfg_on);
+    let drive_cmd = [ControlCmd {
+        target_v_rear: 4.0,
+        target_steer_rad: 0.0,
+        target_mast_h: 0.15,
+        target_tilt_deg: 0.0,
+        emergency_stop: false,
+    }];
+    for _ in 0..200 {
+        eng_on.step_physics(&drive_cmd);
+    }
+    assert_eq!(eng_on.total_collisions, 0);
+    assert!(eng_on.total_shield_interventions > 0);
+    assert!(eng_on.traces.count_by_severity(TraceSeverity::ShieldIntervention) > 0);
+
+    let mut cfg_off = SimConfig::default();
+    cfg_off.shield.enabled = false;
+    let mut eng_off = SimEngine::new(world, cfg_off);
+    for _ in 0..200 {
+        eng_off.step_physics(&drive_cmd);
+    }
+    assert!(eng_off.total_collisions > 0);
+}
+
+#[test]
+fn pallet_engagement_and_two_layer_bay_collision() {
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+    let mut eng = SimEngine::new(world.clone(), SimConfig::default());
+
+    let target_slot = world
+        .slots
+        .rack_slot_ids
+        .iter()
+        .copied()
+        .find(|&sid| world.slots.level_index[sid.index()] == 0 && world.slots.slot_in_bay[sid.index()] == 1)
+        .unwrap();
+    let neighbor_slot = world
+        .slots
+        .rack_slot_ids
+        .iter()
+        .copied()
+        .find(|&sid| {
+            world.slots.bay_id[sid.index()] == world.slots.bay_id[target_slot.index()]
+                && world.slots.level_index[sid.index()] == 0
+                && world.slots.slot_in_bay[sid.index()] == 0
+        })
+        .unwrap();
+
+    let p_target = eng.pallets.spawn(0, 101, 650.0, VelocityClass::A, target_slot, 0);
+    eng.slots.commit_place(target_slot, p_target);
+    let p_neighbor = eng.pallets.spawn(0, 102, 700.0, VelocityClass::B, neighbor_slot, 0);
+    eng.slots.commit_place(neighbor_slot, p_neighbor);
+
+    let v_spec = &world.vehicles[0];
+    let p_spec = PalletSpec::eur_pallet();
+    let dock_pose = ideal_dock_pose(&world, v_spec, target_slot, p_spec.length_m);
+
+    eng.forklifts.x[0] = dock_pose.x;
+    eng.forklifts.y[0] = dock_pose.y;
+    eng.forklifts.yaw[0] = dock_pose.yaw;
+    eng.forklifts.mast_h[0] = 0.02;
+    eng.forklifts.mast_tilt_deg[0] = 0.0;
+    eng.forklifts.target_slot[0] = target_slot;
+
+    let view = SimView {
+        world: &world,
+        forklifts: &eng.forklifts,
+        slots: &eng.slots,
+        pallets: &eng.pallets,
+        spatial: &eng.spatial,
+    };
+
+    let clean_check = check_forklift_collision(
+        view,
+        CollisionQuery {
+            agent_idx: 0,
+            pose: dock_pose,
+            mast_h: 0.02,
+            carried_pallet_id: ovo_schema::ids::PalletId::INVALID,
+            target_slot,
+        },
+    );
+    assert_eq!(clean_check.kind, CollisionKind::None);
+
+    let shifted_pose = ovo_schema::geom::Pose2D::new(dock_pose.x - 0.55, dock_pose.y, dock_pose.yaw);
+    let neighbor_hit = check_forklift_collision(
+        view,
+        CollisionQuery {
+            agent_idx: 0,
+            pose: shifted_pose,
+            mast_h: 0.40,
+            carried_pallet_id: ovo_schema::ids::PalletId::INVALID,
+            target_slot,
+        },
+    );
+    assert_eq!(neighbor_hit.kind, CollisionKind::NeighborPallet);
+
+    eng.forklifts.x[0] = dock_pose.x + 0.30;
+    assert_eq!(eng.try_pick_pallet(0, target_slot), EngagementOutcome::Misaligned);
+
+    eng.forklifts.x[0] = dock_pose.x;
+    assert_eq!(eng.try_pick_pallet(0, target_slot), EngagementOutcome::Success);
+    assert_eq!(eng.forklifts.carried_pallet[0], p_target);
+
+    let view2 = SimView {
+        world: &world,
+        forklifts: &eng.forklifts,
+        slots: &eng.slots,
+        pallets: &eng.pallets,
+        spatial: &eng.spatial,
+    };
+    let ranges = cast_virtual_lidar::<32>(view2, 0, 15.0);
+    assert!(ranges.iter().all(|&r| (0.0..=15.0).contains(&r)));
+    assert!(ranges.iter().any(|&r| r < 6.0));
+}
+
+#[test]
+fn mega_fleet_parallel_and_sequential_are_bit_identical() {
+    let cfg = MegaWarehouseConfig {
+        width_m: 140.0,
+        depth_m: 90.0,
+        aisle_width_m: 4.1,
+        levels: 4,
+        forklift_count: 200,
+        inbound_docks: 8,
+        outbound_docks: 8,
+        charger_count: 24,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+
+    let mut eng_seq = SimEngine::new(
+        world.clone(),
+        SimConfig {
+            parallel: false,
+            ..SimConfig::default()
+        },
+    );
+    let mut eng_par = SimEngine::new(
+        world.clone(),
+        SimConfig {
+            parallel: true,
+            ..SimConfig::default()
+        },
+    );
+
+    let n = eng_seq.forklifts.len();
+    let cmds: Vec<ControlCmd> = (0..n)
+        .map(|i| ControlCmd {
+            target_v_rear: 2.0 + (i % 5) as f32 * 0.2,
+            target_steer_rad: ((i as f32 * 0.37).sin()) * 0.6,
+            target_mast_h: 0.15 + (i % 3) as f32 * 0.1,
+            target_tilt_deg: -2.0,
+            emergency_stop: false,
+        })
+        .collect();
+
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        eng_par.step_physics(&cmds);
+    }
+    let par_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    for _ in 0..100 {
+        eng_seq.step_physics(&cmds);
+    }
+
+    assert_eq!(eng_seq.state_hash(), eng_par.state_hash());
+    eprintln!(
+        "200 forklifts x 100 ticks parallel: {:.2} ms ({:.3} ms/tick)",
+        par_ms,
+        par_ms / 100.0
+    );
+}
