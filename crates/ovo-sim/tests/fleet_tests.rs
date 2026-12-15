@@ -212,3 +212,61 @@ fn mode_b_surrogate_runs_8_hour_mega_shift_fast() {
     );
     assert!(metrics.completed_orders + metrics.completed_putaways > 2000);
 }
+
+#[test]
+fn rejected_putaways_are_atomic_and_queued_orders_retry_after_vacancy() {
+    use ovo_schema::ids::PalletId;
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+    let mut sim = WarehouseSimulation::new(world.clone(), SimConfig::default());
+    let target = world.slots.rack_slot_ids[0];
+    let put = |slot: ovo_schema::ids::SlotId, mass, spec: &str| WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 87,
+        pallet_spec_id: spec.to_string(),
+        mass_kg: mass,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "DS-IN".into(),
+        target_address: Some(world.slots.addresses[slot.index()].clone()),
+    };
+    let default = world.pallets[0].id.as_str();
+    assert_eq!(
+        sim.submit_command(&put(world.slots.inbound_slot_ids[0], 100.0, default)),
+        CommandAck::RejectedInvalidAddress
+    );
+    for command in [
+        put(target, -1.0, default),
+        put(target, f32::NAN, default),
+        put(target, 500.0, "unknown"),
+    ] {
+        assert_eq!(sim.submit_command(&command), CommandAck::RejectedOutOfSpec);
+    }
+    assert!(sim.engine.pallets.records.is_empty());
+    assert!(sim.wms.tasks.is_empty());
+    assert!(
+        sim.engine
+            .slots
+            .pallet_id
+            .iter()
+            .all(|&p| p == PalletId::INVALID)
+    );
+    let existing = sim
+        .engine
+        .pallets
+        .spawn(0, 42, 300.0, VelocityClass::B, target, 0);
+    sim.engine.slots.commit_place(target, existing);
+    sim.wms.slot_index.mark_occupied(target, 42);
+    assert_eq!(
+        sim.submit_command(&put(target, 200.0, default)),
+        CommandAck::QueuedPendingVacancy
+    );
+    sim.step();
+    assert_eq!(sim.wms.waiting_for_vacancy.len(), 1);
+    assert_eq!(sim.engine.pallets.records.len(), 1);
+    sim.engine.slots.commit_pick(target);
+    sim.wms.slot_index.mark_free(target, Some(42));
+    sim.step();
+    assert!(sim.wms.waiting_for_vacancy.is_empty());
+    assert_eq!(sim.wms.tasks.len(), 1);
+    assert_eq!(sim.engine.pallets.records.len(), 2);
+    assert_eq!(sim.wms.tasks[0].target_slot, target);
+}

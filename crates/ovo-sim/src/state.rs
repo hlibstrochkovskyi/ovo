@@ -120,11 +120,31 @@ impl SlotStateSoA {
 
     #[inline]
     pub fn is_accessible(&self, world: &CompiledWorld, slot: SlotId) -> bool {
-        let blocker = world.slots.blocked_by_slot[slot.index()];
-        if !blocker.is_valid() {
-            return true;
+        let mut blocker = world.slots.blocked_by_slot[slot.index()];
+        while blocker.is_valid() {
+            if self.occupancy[blocker.index()] != SlotOccupancy::Empty {
+                return false;
+            }
+            blocker = world.slots.blocked_by_slot[blocker.index()];
         }
-        self.occupancy[blocker.index()] == SlotOccupancy::Empty
+        true
+    }
+
+    pub fn can_store(&self, world: &CompiledWorld, slot: SlotId) -> bool {
+        if !self.is_accessible(world, slot) {
+            return false;
+        }
+        let mut behind = world.slots.unblocks_slot[slot.index()];
+        while behind.is_valid() {
+            if matches!(
+                self.occupancy[behind.index()],
+                SlotOccupancy::ReservedInbound | SlotOccupancy::ReservedOutbound
+            ) {
+                return false;
+            }
+            behind = world.slots.unblocks_slot[behind.index()];
+        }
+        true
     }
 
     #[inline]

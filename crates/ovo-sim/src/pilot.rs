@@ -86,8 +86,14 @@ pub fn follow_corridor(
         }
     }
 
-    let lookahead = (1.2 + 0.45 * if loaded { spec.max_speed_loaded_mps } else { spec.max_speed_empty_mps })
-        .clamp(1.2, 3.2);
+    let lookahead = (1.2
+        + 0.45
+            * if loaded {
+                spec.max_speed_loaded_mps
+            } else {
+                spec.max_speed_empty_mps
+            })
+    .clamp(1.2, 3.2);
     let mut target = world.topology.nodes[route.nodes[route.cursor + 1].index()].pos;
     for idx in (route.cursor + 1)..=max_idx {
         let p = world.topology.nodes[route.nodes[idx].index()].pos;
@@ -172,7 +178,13 @@ pub fn local_hybrid_astar(
     max_expansions: usize,
 ) -> Option<Vec<LocalWaypoint>> {
     let max_steer = spec.max_steer_rad().min(1.38);
-    let prim_steers = [-max_steer, -0.5 * max_steer, 0.0, 0.5 * max_steer, max_steer];
+    let prim_steers = [
+        -max_steer,
+        -0.5 * max_steer,
+        0.0,
+        0.5 * max_steer,
+        max_steer,
+    ];
     let prim_speeds = [1.0f32, -0.85f32];
     let step_dt = 0.45f32;
     let xy_res = 0.25f32;
@@ -230,7 +242,8 @@ pub fn local_hybrid_astar(
 
         if expansions.is_multiple_of(8)
             && d_goal < 4.5
-            && let Some(mut shot) = try_analytical_rear_steer_shot(world, spec, carried, rec.pose, goal)
+            && let Some(mut shot) =
+                try_analytical_rear_steer_shot(world, spec, carried, rec.pose, goal)
         {
             let mut path = reconstruct_ha_path(&records, idx);
             path.append(&mut shot);
@@ -260,8 +273,7 @@ pub fn local_hybrid_astar(
                 if !pose_clear_sdf(world, spec, carried, np, 0.04) {
                     continue;
                 }
-                let step_cost = v_r.abs() * step_dt
-                    * if reverse { 1.25 } else { 1.0 }
+                let step_cost = v_r.abs() * step_dt * if reverse { 1.25 } else { 1.0 }
                     + if reverse != rec.reverse && idx != 0 {
                         0.6
                     } else {
@@ -405,7 +417,9 @@ impl MotionPilot for DeterministicPilot {
                     let goal_pos = if task.kind == TaskKind::Charge && task.charger_id.is_valid() {
                         world.chargers[task.charger_id.index()].pose.position()
                     } else if task.parking_bay_id.is_valid() {
-                        world.parking_bays[task.parking_bay_id.index()].pose.position()
+                        world.parking_bays[task.parking_bay_id.index()]
+                            .pose
+                            .position()
                     } else {
                         pose.position()
                     };
@@ -441,7 +455,9 @@ impl MotionPilot for DeterministicPilot {
                 }
             }
             DockPhase::ApproachAlign => {
-                let p_len = world.pallets[0].length_m;
+                let p_len = world.pallets
+                    [view.pallets.records[task.pallet_id.index()].archetype_idx as usize]
+                    .length_m;
                 let dock = ideal_dock_pose(world, spec, target_slot, p_len);
                 let pre = dock.to_world(Vec2::new(-(p_len + 0.45), 0.0));
                 let slot_z = world.slots.pos_z[target_slot.index()];
@@ -455,7 +471,9 @@ impl MotionPilot for DeterministicPilot {
                 }
             }
             DockPhase::InsertForks | DockPhase::DropPosition => {
-                let p_len = world.pallets[0].length_m;
+                let p_len = world.pallets
+                    [view.pallets.records[task.pallet_id.index()].archetype_idx as usize]
+                    .length_m;
                 let dock = ideal_dock_pose(world, spec, target_slot, p_len);
                 let slot_z = world.slots.pos_z[target_slot.index()];
                 let err = dock.to_local(pose.position());

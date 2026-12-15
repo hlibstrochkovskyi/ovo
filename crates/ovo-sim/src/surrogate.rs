@@ -94,13 +94,25 @@ pub struct SurrogateEngine {
 }
 
 impl SurrogateEngine {
-    pub fn new(world: Arc<CompiledWorld>, seed: u64, initial_fill_ratio: f32, sku_count: u32) -> Self {
+    pub fn new(
+        world: Arc<CompiledWorld>,
+        seed: u64,
+        initial_fill_ratio: f32,
+        sku_count: u32,
+    ) -> Self {
         let mut slots = SlotStateSoA::new(world.slots.len());
         let mut pallets = PalletStore::default();
         let mut wms = WmsState::from_world(&world);
         let traffic = TrafficCoordinator::from_world(&world);
         let mut rng = DeterministicRng::from_key(seed, 77, 0);
-        wms.seed_initial_inventory(&world, &mut slots, &mut pallets, initial_fill_ratio, sku_count, &mut rng);
+        wms.seed_initial_inventory(
+            &world,
+            &mut slots,
+            &mut pallets,
+            initial_fill_ratio,
+            sku_count,
+            &mut rng,
+        );
 
         let n = world.fleet_spawns.len();
         let mut agent_nodes = Vec::with_capacity(n);
@@ -381,7 +393,11 @@ impl SurrogateEngine {
                             self.empty_distance_m += dist_m as f64;
                             self.consume_energy(fi, dist_m, z, 0.0, travel_s);
                             self.agent_nodes[fi] = src_node;
-                            self.push_event(self.now_s + travel_s as f64, ev.forklift, EventKind::ArrivedPickup);
+                            self.push_event(
+                                self.now_s + travel_s as f64,
+                                ev.forklift,
+                                EventKind::ArrivedPickup,
+                            );
                         } else {
                             self.push_event(self.now_s + 2.0, ev.forklift, EventKind::AgentIdle);
                         }
@@ -390,13 +406,8 @@ impl SurrogateEngine {
                         if self.wms.assign_charger(ev.forklift, cid, tick).is_some() {
                             let ch_node = self.world.chargers[cid.index()].approach_node;
                             let ch_power = self.world.chargers[cid.index()].power_w;
-                            let (travel_s, dist_m) = self.estimate_leg(
-                                ev.forklift,
-                                cur_node,
-                                ch_node,
-                                v_empty,
-                                2.0,
-                            );
+                            let (travel_s, dist_m) =
+                                self.estimate_leg(ev.forklift, cur_node, ch_node, v_empty, 2.0);
                             self.empty_distance_m += dist_m as f64;
                             self.consume_energy(fi, dist_m, 0.0, 0.0, travel_s);
                             let needed_wh = (self.wms.charge_release_soc - self.agent_soc[fi])
@@ -421,13 +432,8 @@ impl SurrogateEngine {
                         {
                             let pbid = self.wms.tasks[tid.index()].parking_bay_id;
                             let pnode = self.world.parking_bays[pbid.index()].approach_node;
-                            let (travel_s, dist_m) = self.estimate_leg(
-                                ev.forklift,
-                                cur_node,
-                                pnode,
-                                v_empty,
-                                0.0,
-                            );
+                            let (travel_s, dist_m) =
+                                self.estimate_leg(ev.forklift, cur_node, pnode, v_empty, 0.0);
                             self.empty_distance_m += dist_m as f64;
                             self.consume_energy(fi, dist_m, 0.0, 0.0, travel_s);
                             self.agent_nodes[fi] = pnode;
@@ -454,6 +460,9 @@ impl SurrogateEngine {
                 let src = self.wms.tasks[tid.index()].source_slot;
                 let dst = self.wms.tasks[tid.index()].target_slot;
                 let pid = self.slots.commit_pick(src);
+                self.wms
+                    .slot_index
+                    .mark_free(src, Some(self.wms.tasks[tid.index()].sku_id));
                 if let Some(r) = self.pallets.get_mut(pid) {
                     r.location = PalletLocation::Carried;
                     r.holder_slot = SlotId::INVALID;
@@ -568,11 +577,20 @@ impl SurrogateEngine {
         }
     }
 
-    fn consume_energy(&mut self, fi: usize, dist_m: f32, lift_z_m: f32, load_mass_kg: f32, dur_s: f32) {
+    fn consume_energy(
+        &mut self,
+        fi: usize,
+        dist_m: f32,
+        lift_z_m: f32,
+        load_mass_kg: f32,
+        dur_s: f32,
+    ) {
         let spec = &self.world.vehicles[self.agent_archetype[fi] as usize];
         let m_total = spec.tare_mass_kg + load_mass_kg;
-        let e_roll_j = m_total * 9.81 * spec.rolling_resistance_coeff * dist_m / spec.drive_efficiency;
-        let e_lift_j = (spec.carriage_mass_kg + load_mass_kg) * 9.81 * lift_z_m / spec.hydraulic_efficiency;
+        let e_roll_j =
+            m_total * 9.81 * spec.rolling_resistance_coeff * dist_m / spec.drive_efficiency;
+        let e_lift_j =
+            (spec.carriage_mass_kg + load_mass_kg) * 9.81 * lift_z_m / spec.hydraulic_efficiency;
         let e_idle_j = spec.idle_power_w * dur_s;
         let wh = (e_roll_j + e_lift_j + e_idle_j) / 3600.0;
         self.total_energy_wh += wh as f64;

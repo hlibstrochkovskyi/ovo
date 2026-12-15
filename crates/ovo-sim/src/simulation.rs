@@ -99,6 +99,13 @@ impl WarehouseSimulation {
             }
         }
 
+        let waiting = self.wms.waiting_for_vacancy.len();
+        for _ in 0..waiting {
+            let command = self.wms.waiting_for_vacancy.pop_front().unwrap();
+            if self.submit_command(&command) == CommandAck::RejectedUnavailable {
+                self.wms.waiting_for_vacancy.push_back(command);
+            }
+        }
         self.step_dispatch_and_routing(now_s);
         self.step_docking_transitions(now_s);
         self.compute_pilot_commands();
@@ -279,7 +286,10 @@ impl WarehouseSimulation {
                 TaskStatus::Assigned | TaskStatus::PickingUp => task.source_slot,
                 _ => task.target_slot,
             };
-            let p_len = self.engine.world.pallets[0].length_m;
+            let Some(record) = self.engine.pallets.get(task.pallet_id) else {
+                continue;
+            };
+            let p_len = self.engine.world.pallets[record.archetype_idx as usize].length_m;
             let dock = ideal_dock_pose(&self.engine.world, spec, target_slot, p_len);
             let pre = dock.to_world(Vec2::new(-(p_len + 0.45), 0.0));
             let slot_z = self.engine.world.slots.pos_z[target_slot.index()];
@@ -317,6 +327,9 @@ impl WarehouseSimulation {
                 }
                 DockPhase::InsertForks => {
                     if self.engine.try_pick_pallet(i, target_slot) == EngagementOutcome::Success {
+                        self.wms
+                            .slot_index
+                            .mark_free(target_slot, Some(task.sku_id));
                         self.engine.forklifts.dock_phase[i] = DockPhase::LiftAndTilt;
                     }
                 }

@@ -1,8 +1,8 @@
 use crate::state::{PalletLocation, PalletStore, SlotOccupancy, SlotStateSoA};
 use crate::trace::CandidateScore;
 use crate::traits::{
-    DispatchAction, DispatchCandidateFeatures, DispatchDecision, Dispatcher,
-    SlotCandidateFeatures, SlotDecision, Slotter,
+    DispatchAction, DispatchCandidateFeatures, DispatchDecision, Dispatcher, SlotCandidateFeatures,
+    SlotDecision, Slotter,
 };
 use ovo_schema::geom::Vec2;
 use ovo_schema::ids::{ChargerId, DockId, ForkliftId, PalletId, ParkingBayId, SlotId, TaskId};
@@ -214,7 +214,17 @@ impl SlotFreeIndex {
                 continue;
             }
             let len = list.len();
-            let stride = (len / per_band.max(1)).max(1);
+            let mut stride = (len / per_band).max(1);
+            while stride > 1 {
+                let (mut a, mut b) = (len, stride);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                if a == 1 {
+                    break;
+                }
+                stride -= 1;
+            }
             let mut idx = self.band_cursors[b] % len;
             let mut taken = 0usize;
             let mut inspected = 0usize;
@@ -248,7 +258,7 @@ impl SlotFreeIndex {
                         velocity_match: v_match,
                         weight_margin_ratio: ((world.slots.max_weight_kg[si] - mass_kg)
                             / world.slots.max_weight_kg[si].max(1.0))
-                            .clamp(0.0, 1.0),
+                        .clamp(0.0, 1.0),
                     });
                     taken += 1;
                 }
@@ -263,6 +273,7 @@ impl SlotFreeIndex {
 #[derive(Clone, Debug)]
 pub struct WmsState {
     pub tasks: Vec<Task>,
+    pub waiting_for_vacancy: std::collections::VecDeque<WmsCommand>,
     pub pending_task_ids: Vec<TaskId>,
     pub active_task_by_forklift: Vec<TaskId>,
     pub charger_reserved_by: Vec<ForkliftId>,
@@ -300,6 +311,7 @@ impl WmsState {
 
         Self {
             tasks: Vec::new(),
+            waiting_for_vacancy: Default::default(),
             pending_task_ids: Vec::new(),
             active_task_by_forklift: vec![TaskId::INVALID; world.fleet_spawns.len()],
             charger_reserved_by: vec![ForkliftId::INVALID; world.chargers.len()],
@@ -330,6 +342,38 @@ impl WmsState {
         tick: u64,
         candidate_scratch: &mut Vec<SlotCandidateFeatures>,
     ) -> CommandAck {
+        let cursors = self.slot_index.band_cursors;
+        let ack = self.try_submit(
+            world,
+            slots,
+            pallets,
+            slotter,
+            aisle_congestion,
+            cmd,
+            tick,
+            candidate_scratch,
+        );
+        if !matches!(ack, CommandAck::Accepted(_)) {
+            self.slot_index.band_cursors = cursors;
+        }
+        if ack == CommandAck::QueuedPendingVacancy {
+            self.waiting_for_vacancy.push_back(cmd.clone());
+        }
+        ack
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_submit(
+        &mut self,
+        world: &CompiledWorld,
+        slots: &mut SlotStateSoA,
+        pallets: &mut PalletStore,
+        slotter: &dyn Slotter,
+        aisle_congestion: &[f32],
+        cmd: &WmsCommand,
+        tick: u64,
+        candidate_scratch: &mut Vec<SlotCandidateFeatures>,
+    ) -> CommandAck {
         match cmd {
             WmsCommand::Putaway {
                 sku_id,
@@ -344,16 +388,19 @@ impl WmsState {
                     return CommandAck::RejectedInvalidAddress;
                 };
                 let dock = &world.docks[dock_id.index()];
+                if !matches!(dock.kind, DockKind::Inbound | DockKind::AutoConveyorIn) {
+                    return CommandAck::RejectedInvalidAddress;
+                }
                 let src_slot = self.find_free_dock_slot(dock.slot_start, dock.slot_count, slots);
                 let Some(src_slot) = src_slot else {
                     return CommandAck::RejectedUnavailable;
                 };
-                let arch_idx = world
-                    .pallets
-                    .iter()
-                    .position(|p| &p.id == pallet_spec_id)
-                    .unwrap_or(0) as u16;
-                if *mass_kg > world.pallets[arch_idx as usize].max_mass_kg {
+                let Some(arch_idx) = world.pallets.iter().position(|p| &p.id == pallet_spec_id)
+                else {
+                    return CommandAck::RejectedOutOfSpec;
+                };
+                let pallet = &world.pallets[arch_idx];
+                if !mass_kg.is_finite() || *mass_kg <= 0.0 || *mass_kg > pallet.max_mass_kg {
                     return CommandAck::RejectedOutOfSpec;
                 }
 
@@ -361,8 +408,8 @@ impl WmsState {
                     let Some(sid) = world.slots.lookup_address(addr) else {
                         return CommandAck::RejectedInvalidAddress;
                     };
-                    if world.slots.max_weight_kg[sid.index()] < *mass_kg {
-                        return CommandAck::RejectedOutOfSpec;
+                    if let Err(ack) = validate_storage(world, slots, sid, pallet, *mass_kg) {
+                        return ack;
                     }
                     if slots.occupancy[sid.index()] != SlotOccupancy::Empty {
                         return CommandAck::QueuedPendingVacancy;
@@ -390,16 +437,32 @@ impl WmsState {
                     ) else {
                         return CommandAck::RejectedUnavailable;
                     };
+                    if !candidate_scratch
+                        .iter()
+                        .any(|c| c.slot_id == dec.chosen_slot)
+                    {
+                        return CommandAck::RejectedUnavailable;
+                    }
                     dec.chosen_slot
                 };
 
                 let task_id = TaskId::new(self.tasks.len() as u32);
-                let pid = pallets.spawn(arch_idx, *sku_id, *mass_kg, *velocity_class, src_slot, tick);
-                slots.commit_place(src_slot, pid);
-                slots.reserve_outbound(src_slot, task_id);
+                if let Err(ack) = validate_storage(world, slots, target_slot, pallet, *mass_kg) {
+                    return ack;
+                }
                 if !slots.reserve_inbound(target_slot, task_id) {
                     return CommandAck::RejectedUnavailable;
                 }
+                let pid = pallets.spawn(
+                    arch_idx as u16,
+                    *sku_id,
+                    *mass_kg,
+                    *velocity_class,
+                    src_slot,
+                    tick,
+                );
+                slots.commit_place(src_slot, pid);
+                slots.reserve_outbound(src_slot, task_id);
                 self.slot_index.mark_reserved(target_slot);
                 if let Some(r) = pallets.get_mut(pid) {
                     r.reserved_by_task = task_id;
@@ -437,7 +500,11 @@ impl WmsState {
                     return CommandAck::RejectedInvalidAddress;
                 };
                 let dock = &world.docks[dock_id.index()];
-                let Some(dst_slot) = self.find_free_dock_slot(dock.slot_start, dock.slot_count, slots)
+                if !matches!(dock.kind, DockKind::Outbound | DockKind::AutoConveyorOut) {
+                    return CommandAck::RejectedInvalidAddress;
+                }
+                let Some(dst_slot) =
+                    self.find_free_dock_slot(dock.slot_start, dock.slot_count, slots)
                 else {
                     return CommandAck::RejectedUnavailable;
                 };
@@ -464,7 +531,9 @@ impl WmsState {
                 };
 
                 let pid = slots.pallet_id[src_slot.index()];
-                if !pid.is_valid() {
+                if !slots.is_accessible(world, src_slot)
+                    || pallets.get(pid).is_none_or(|p| p.sku_id != *sku_id)
+                {
                     return CommandAck::RejectedUnavailable;
                 }
                 let task_id = TaskId::new(self.tasks.len() as u32);
@@ -515,10 +584,20 @@ impl WmsState {
                     return CommandAck::RejectedUnavailable;
                 }
                 let src_slot = rec.holder_slot;
+                if !slots.is_accessible(world, src_slot) {
+                    return CommandAck::RejectedUnavailable;
+                }
+                let pallet = &world.pallets[rec.archetype_idx as usize];
                 let dst_slot = if let Some(addr) = target_address {
                     let Some(sid) = world.slots.lookup_address(addr) else {
                         return CommandAck::RejectedInvalidAddress;
                     };
+                    if sid == src_slot {
+                        return CommandAck::RejectedInvalidAddress;
+                    }
+                    if let Err(ack) = validate_storage(world, slots, sid, pallet, rec.mass_kg) {
+                        return ack;
+                    }
                     if slots.occupancy[sid.index()] != SlotOccupancy::Empty {
                         return CommandAck::QueuedPendingVacancy;
                     }
@@ -544,8 +623,17 @@ impl WmsState {
                     ) else {
                         return CommandAck::RejectedUnavailable;
                     };
+                    if !candidate_scratch
+                        .iter()
+                        .any(|c| c.slot_id == dec.chosen_slot)
+                    {
+                        return CommandAck::RejectedUnavailable;
+                    }
                     dec.chosen_slot
                 };
+                if let Err(ack) = validate_storage(world, slots, dst_slot, pallet, rec.mass_kg) {
+                    return ack;
+                }
                 let task_id = TaskId::new(self.tasks.len() as u32);
                 if !slots.reserve_outbound(src_slot, task_id) {
                     return CommandAck::RejectedUnavailable;
@@ -556,6 +644,7 @@ impl WmsState {
                     return CommandAck::RejectedUnavailable;
                 }
                 self.slot_index.mark_reserved(dst_slot);
+                pallets.records[pallet_id.index()].reserved_by_task = task_id;
                 self.tasks.push(Task {
                     id: task_id,
                     kind: TaskKind::Relocate,
@@ -643,7 +732,7 @@ impl WmsState {
             }
         }
 
-        if soc <= self.mandatory_charge_soc && !out.is_empty() {
+        if soc <= self.mandatory_charge_soc {
             return;
         }
 
@@ -693,7 +782,16 @@ impl WmsState {
     }
 
     pub fn assign_task(&mut self, forklift: ForkliftId, task_id: TaskId, tick: u64) -> bool {
-        let t = &mut self.tasks[task_id.index()];
+        if self
+            .active_task_by_forklift
+            .get(forklift.index())
+            .is_none_or(|t| t.is_valid())
+        {
+            return false;
+        }
+        let Some(t) = self.tasks.get_mut(task_id.index()) else {
+            return false;
+        };
         if t.status != TaskStatus::Pending {
             return false;
         }
@@ -708,8 +806,18 @@ impl WmsState {
         true
     }
 
-    pub fn assign_charger(&mut self, forklift: ForkliftId, charger: ChargerId, tick: u64) -> Option<TaskId> {
-        if self.charger_reserved_by[charger.index()].is_valid() {
+    pub fn assign_charger(
+        &mut self,
+        forklift: ForkliftId,
+        charger: ChargerId,
+        tick: u64,
+    ) -> Option<TaskId> {
+        if self
+            .active_task_by_forklift
+            .get(forklift.index())?
+            .is_valid()
+            || self.charger_reserved_by.get(charger.index())?.is_valid()
+        {
             return None;
         }
         self.charger_reserved_by[charger.index()] = forklift;
@@ -744,6 +852,13 @@ impl WmsState {
         agent_pos: Vec2,
         tick: u64,
     ) -> Option<TaskId> {
+        if self
+            .active_task_by_forklift
+            .get(forklift.index())?
+            .is_valid()
+        {
+            return None;
+        }
         let mut best: Option<(f32, ParkingBayId)> = None;
         for pb in &world.parking_bays {
             if !self.parking_reserved_by[pb.id.index()].is_valid() {
@@ -754,6 +869,7 @@ impl WmsState {
             }
         }
         let (_, pbid) = best?;
+        self.release_parking(forklift);
         self.parking_reserved_by[pbid.index()] = forklift;
         let task_id = TaskId::new(self.tasks.len() as u32);
         self.tasks.push(Task {
@@ -801,6 +917,9 @@ impl WmsState {
         let t = &mut self.tasks[tid.index()];
         t.status = TaskStatus::Completed;
         t.completed_tick = tick;
+        if let Some(p) = pallets.get_mut(t.pallet_id) {
+            p.reserved_by_task = TaskId::INVALID;
+        }
 
         match t.kind {
             TaskKind::Putaway => {
@@ -814,9 +933,6 @@ impl WmsState {
                 self.total_order_cycle_ticks += tick.saturating_sub(t.created_tick);
                 if tick > t.deadline_tick {
                     self.late_orders += 1;
-                }
-                if t.source_slot.is_valid() {
-                    self.slot_index.mark_free(t.source_slot, Some(t.sku_id));
                 }
                 if t.target_slot.is_valid()
                     && matches!(
@@ -833,9 +949,6 @@ impl WmsState {
             }
             TaskKind::Relocate => {
                 self.completed_relocations += 1;
-                if t.source_slot.is_valid() {
-                    self.slot_index.mark_free(t.source_slot, Some(t.sku_id));
-                }
                 if t.target_slot.is_valid() {
                     self.slot_index.mark_occupied(t.target_slot, t.sku_id);
                 }
@@ -861,7 +974,8 @@ impl WmsState {
         rng: &mut crate::rng::DeterministicRng,
     ) -> usize {
         let mut placed = 0usize;
-        let target = ((world.slots.rack_slot_ids.len() as f32) * fill_ratio.clamp(0.0, 0.95)) as usize;
+        let target =
+            ((world.slots.rack_slot_ids.len() as f32) * fill_ratio.clamp(0.0, 0.95)) as usize;
         let skus = sku_count.max(1);
         for &sid in &world.slots.rack_slot_ids {
             if placed >= target {
@@ -991,7 +1105,8 @@ impl Dispatcher for HeuristicDispatcher {
                     15.0 * (1.0 - soc) - 0.5 * c.dist_to_start_m
                 }
             } else {
-                20.0 * c.priority + 35.0 * c.urgency - 1.0 * c.dist_to_start_m
+                20.0 * c.priority + 35.0 * c.urgency
+                    - 1.0 * c.dist_to_start_m
                     - 0.25 * c.task_length_m
                     - 12.0 * c.aisle_congestion
             };
@@ -1029,4 +1144,34 @@ impl Dispatcher for HeuristicDispatcher {
             candidate_count: count as u8,
         }
     }
+}
+
+fn validate_storage(
+    world: &CompiledWorld,
+    slots: &SlotStateSoA,
+    slot: SlotId,
+    pallet: &ovo_schema::spec::PalletSpec,
+    mass: f32,
+) -> Result<(), CommandAck> {
+    let i = slot.index();
+    if !matches!(
+        world.slots.access_kind[i],
+        SlotAccessKind::DirectRack | SlotAccessKind::LaneLifo | SlotAccessKind::LaneFifo
+    ) {
+        return Err(CommandAck::RejectedInvalidAddress);
+    }
+    if world.slots.max_weight_kg[i] < mass
+        || world.slots.clearance_h[i] < pallet.height_m
+        || world.slots.width_m[i] < pallet.width_m
+        || !world.fleet_spawns.iter().any(|sp| {
+            let v = &world.vehicles[sp.vehicle_archetype_idx as usize];
+            v.max_payload_kg >= mass && v.max_lift_height_m >= world.slots.pos_z[i]
+        })
+    {
+        return Err(CommandAck::RejectedOutOfSpec);
+    }
+    if !slots.can_store(world, slot) {
+        return Err(CommandAck::RejectedUnavailable);
+    }
+    Ok(())
 }
