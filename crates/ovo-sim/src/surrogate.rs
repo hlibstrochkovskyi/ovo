@@ -265,8 +265,8 @@ impl SurrogateEngine {
                         )
                     {
                         self.rejected_arrivals += 1;
-                    } else if let Some(fid) = self.idle_pool.pop() {
-                        self.push_event(self.now_s, fid, EventKind::AgentIdle);
+                    } else {
+                        self.wake_for_pending_work();
                     }
                 } else {
                     let event = self.heap.pop().unwrap();
@@ -303,6 +303,21 @@ impl SurrogateEngine {
             avg_lift_height_m: avg_lift,
             total_charge_sessions: self.total_charge_sessions,
             total_events_processed: self.events_processed,
+        }
+    }
+
+    fn wake_for_pending_work(&mut self) {
+        let eligible = self.idle_pool.iter().rposition(|agent| {
+            let i = agent.index();
+            let vehicle = &self.world.vehicles[self.agent_archetype[i] as usize];
+            self.agent_soc[i] > self.wms.mandatory_charge_soc
+                && self.wms.pending_task_ids.iter().any(|id| {
+                    self.wms.tasks[id.index()].can_assign_to(&self.world, vehicle, &self.pallets)
+                })
+        });
+        if let Some(index) = eligible {
+            let agent = self.idle_pool.swap_remove(index);
+            self.push_event(self.now_s, agent, EventKind::AgentIdle);
         }
     }
 
@@ -447,6 +462,14 @@ impl SurrogateEngine {
             EventKind::FinishedCharge => {
                 self.agent_soc[fi] = self.wms.charge_release_soc;
                 self.finish_task(agent);
+                if let Some(index) = self
+                    .idle_pool
+                    .iter()
+                    .position(|a| self.agent_soc[a.index()] <= self.wms.mandatory_charge_soc)
+                {
+                    let waiting = self.idle_pool.swap_remove(index);
+                    self.push_event(self.now_s, waiting, EventKind::AgentIdle);
+                }
             }
         }
     }

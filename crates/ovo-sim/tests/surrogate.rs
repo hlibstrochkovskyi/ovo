@@ -140,3 +140,30 @@ fn failed_transfers_preserve_inventory_and_never_count_as_deliveries() {
     assert_eq!(done.loaded_distance_m, failed_drop.loaded_distance_m);
     assert_eq!(sim.slots.pallet_id[dst], task.pallet_id);
 }
+
+#[test]
+fn arrival_wakes_a_capable_forklift_in_a_mixed_fleet() {
+    use ovo_schema::geom::Pose2D;
+    let mut spec = driving_school_spec(4.2);
+    let mut light = spec.vehicle_catalog[0].clone();
+    light.id = "light".into();
+    light.max_payload_kg = 200.0;
+    spec.vehicle_catalog.push(light);
+    let mut heavy_spawn = spec.fleet[0].clone();
+    heavy_spawn.explicit_spawns = vec![Pose2D::new(12.0, 8.0, 0.0)];
+    spec.fleet[0].vehicle_id = "light".into();
+    spec.fleet.push(heavy_spawn);
+    let world = Arc::new(compile_layout(&spec).unwrap());
+    let mut sim = SurrogateEngine::new(world, 42, 0.0, 5);
+    run(&mut sim, 60.0, 0.0);
+    let finished = run(&mut sim, 120.0, 1.0);
+    assert_eq!(finished.demand_arrivals, 1);
+    assert_eq!(finished.completed_putaways, 1);
+    let delivery = sim
+        .wms
+        .tasks
+        .iter()
+        .find(|t| t.pallet_id.is_valid())
+        .unwrap();
+    assert_eq!(delivery.assigned_forklift.index(), 1);
+}

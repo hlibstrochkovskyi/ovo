@@ -53,6 +53,27 @@ pub struct Task {
     pub completed_tick: u64,
 }
 
+impl Task {
+    pub(crate) fn can_assign_to(
+        &self,
+        world: &CompiledWorld,
+        vehicle: &VehicleSpec,
+        pallets: &PalletStore,
+    ) -> bool {
+        self.status == TaskStatus::Pending
+            && self.source_slot.is_valid()
+            && self.target_slot.is_valid()
+            && world.slots.pos_z[self.source_slot.index()] <= vehicle.max_lift_height_m
+            && world.slots.pos_z[self.target_slot.index()] <= vehicle.max_lift_height_m
+            && pallets.get(self.pallet_id).is_some_and(|p| {
+                p.mass_kg <= vehicle.max_payload_kg
+                    && p.reserved_by_task == self.id
+                    && p.location == PalletLocation::InSlot
+                    && p.holder_slot == self.source_slot
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandAck {
     Accepted(TaskId),
@@ -742,27 +763,7 @@ impl WmsState {
                 break;
             }
             let t = &self.tasks[tid.index()];
-            if t.status != TaskStatus::Pending {
-                continue;
-            }
-            let src_z = if t.source_slot.is_valid() {
-                world.slots.pos_z[t.source_slot.index()]
-            } else {
-                0.0
-            };
-            let dst_z = if t.target_slot.is_valid() {
-                world.slots.pos_z[t.target_slot.index()]
-            } else {
-                0.0
-            };
-            if src_z.max(dst_z) > vehicle.max_lift_height_m
-                || !pallets.get(t.pallet_id).is_some_and(|p| {
-                    p.mass_kg <= vehicle.max_payload_kg
-                        && p.reserved_by_task == tid
-                        && p.location == PalletLocation::InSlot
-                        && p.holder_slot == t.source_slot
-                })
-            {
+            if !t.can_assign_to(world, vehicle, pallets) {
                 continue;
             }
             let src_pos = world.slots.position(t.source_slot);
