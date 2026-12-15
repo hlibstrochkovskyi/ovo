@@ -28,6 +28,7 @@ pub struct WarehouseSimulation {
     pub slotter: Box<dyn Slotter>,
     pub pilot: Box<dyn MotionPilot>,
     cmd_scratch: Vec<ControlCmd>,
+    hold_until_s: Vec<f32>,
     slot_scratch: Vec<SlotCandidateFeatures>,
     dispatch_scratch: Vec<DispatchCandidateFeatures>,
 }
@@ -38,16 +39,7 @@ impl WarehouseSimulation {
         let wms = WmsState::from_world(&world);
         let traffic = TrafficCoordinator::from_world(&world);
         let n = engine.forklifts.len();
-        let mut traffic = traffic;
-        for i in 0..n {
-            let pos = engine.forklifts.pose(i).position();
-            if let Some(node) = world.topology.nearest_node(pos)
-                && world.topology.nodes[node.index()].pos.distance(pos) < traffic.footprint_radius_m
-            {
-                traffic.hold_footprint(&world.topology, ForkliftId::new(i as u32), node);
-            }
-        }
-        Self {
+        let mut sim = Self {
             engine,
             wms,
             traffic,
@@ -55,9 +47,32 @@ impl WarehouseSimulation {
             slotter: Box::new(AbcCongestionSlotter),
             pilot: Box::new(DeterministicPilot),
             cmd_scratch: vec![ControlCmd::default(); n],
+            hold_until_s: vec![0.0; n],
             slot_scratch: Vec::with_capacity(64),
             dispatch_scratch: Vec::with_capacity(64),
+        };
+        for i in 0..n {
+            sim.refresh_occupancy(i);
         }
+        sim
+    }
+
+    fn refresh_occupancy(&mut self, i: usize) {
+        let world = &self.engine.world;
+        let forklifts = &self.engine.forklifts;
+        let spec = &world.vehicles[forklifts.archetype_idx[i] as usize];
+        let pose = forklifts.pose(i);
+        let carried = self
+            .engine
+            .pallets
+            .get(forklifts.carried_pallet[i])
+            .map(|r| &world.pallets[r.archetype_idx as usize]);
+        let body = [
+            spec.chassis_obb(pose),
+            crate::collision::forklift_front_obb(spec, pose, carried),
+        ];
+        self.traffic
+            .update_occupancy(&world.topology, ForkliftId::new(i as u32), &body);
     }
 
     pub fn swap_dispatcher(&mut self, dispatcher: Box<dyn Dispatcher>) {
@@ -130,11 +145,7 @@ impl WarehouseSimulation {
 
         for i in 0..n {
             let fid = ForkliftId::new(i as u32);
-            self.traffic.release_cleared(
-                &self.engine.world.topology,
-                fid,
-                self.engine.forklifts.pose(i).position(),
-            );
+            self.refresh_occupancy(i);
             if (self.engine.forklifts.status_flags[i] & status_flags::CHARGING) != 0 {
                 let soc = self.engine.forklifts.soc(&self.engine.world, i);
                 if soc >= self.wms.charge_release_soc {
@@ -239,6 +250,7 @@ impl WarehouseSimulation {
             } else if self.engine.forklifts.dock_phase[i] == DockPhase::Transit
                 && self.traffic.routes[i].is_none()
                 && tick.is_multiple_of(20)
+                && now_s >= self.hold_until_s[i]
             {
                 if let Some((goal, speed, dwell)) = self.task_goal(i) {
                     self.plan_route_for(i, goal, now_s, speed, dwell);
@@ -248,15 +260,13 @@ impl WarehouseSimulation {
             {
                 if plan.is_finished()
                     && tick.is_multiple_of(20)
+                    && now_s >= self.hold_until_s[i]
                     && self
                         .task_goal(i)
                         .is_some_and(|(goal, _, _)| plan.nodes.last() != Some(&goal))
                 {
-                    let standing = *plan.nodes.last().unwrap();
                     self.traffic.clear_agent_reservations(fid);
                     self.traffic.routes[i] = None;
-                    self.traffic
-                        .hold_footprint(&self.engine.world.topology, fid, standing);
                     continue;
                 }
                 if plan.base_len < plan.nodes.len() && plan.base_len <= plan.cursor + 2 {
@@ -608,19 +618,15 @@ impl WarehouseSimulation {
             spec.max_speed_empty_mps
         };
         self.plan_route_for(i, spot, now_s, speed, 0.0);
+        if let Some(plan) = &self.traffic.routes[i] {
+            self.hold_until_s[i] = now_s + plan.total_est_time_s + 6.0;
+        }
     }
 
     fn release_route_keep_footprint(&mut self, agent_idx: usize) {
-        let fid = ForkliftId::new(agent_idx as u32);
-        self.traffic.clear_agent_reservations(fid);
+        self.traffic
+            .clear_agent_reservations(ForkliftId::new(agent_idx as u32));
         self.traffic.routes[agent_idx] = None;
-        let pos = self.engine.forklifts.pose(agent_idx).position();
-        let graph = &self.engine.world.topology;
-        if let Some(node) = graph.nearest_node(pos)
-            && graph.nodes[node.index()].pos.distance(pos) < self.traffic.footprint_radius_m
-        {
-            self.traffic.hold_footprint(graph, fid, node);
-        }
     }
 
     fn is_in_active_corridor(&self, agent_idx: usize) -> bool {

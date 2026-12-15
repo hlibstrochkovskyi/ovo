@@ -155,9 +155,11 @@ pub struct TrafficCoordinator {
     pub footprint_radius_m: f32,
     agent_reserved_groups: Vec<SmallVec<[ConflictGroupId; 16]>>,
     agent_locked_groups: Vec<SmallVec<[ConflictGroupId; 8]>>,
-    agent_trailing: Vec<SmallVec<[(ConflictGroupId, Vec2); 4]>>,
-    agent_pos: Vec<Vec2>,
+    agent_occupied: Vec<SmallVec<[ConflictGroupId; 8]>>,
     agent_yields: Vec<u8>,
+    resources: Vec<Resource>,
+    resource_grid: HashMap<(i32, i32), Vec<u32>>,
+    grid_cell_m: f32,
     agent_reserved_aisles: Vec<SmallVec<[AisleId; 4]>>,
     scratch: SippScratch,
 }
@@ -224,6 +226,9 @@ impl TrafficCoordinator {
             half_width_m: half_width,
             margin_m: 0.1,
         };
+        let resources = build_resources(&world.topology, &footprint);
+        let grid_cell_m = (2.0 * footprint.radius_m).max(1.0);
+        let resource_grid = build_grid(&resources, grid_cell_m);
         Self {
             group_reservations: vec![SmallVec::new(); cg_count],
             group_active_lock: vec![ForkliftId::INVALID; cg_count],
@@ -235,17 +240,20 @@ impl TrafficCoordinator {
             waiting_for_group: vec![ConflictGroupId::INVALID; n_agents],
             base_horizon_nodes: 4,
             deadlocks_broken: 0,
-            group_conflicts: build_group_conflicts(&world.topology, cg_count, &footprint),
+            group_conflicts: build_group_conflicts(
+                &resources,
+                &resource_grid,
+                grid_cell_m,
+                cg_count,
+            ),
             footprint_radius_m,
             agent_reserved_groups: vec![SmallVec::new(); n_agents],
             agent_locked_groups: vec![SmallVec::new(); n_agents],
-            agent_trailing: vec![SmallVec::new(); n_agents],
+            agent_occupied: vec![SmallVec::new(); n_agents],
             agent_yields: vec![0; n_agents],
-            agent_pos: world
-                .fleet_spawns
-                .iter()
-                .map(|s| s.spawn_pose.position())
-                .collect(),
+            resources,
+            resource_grid,
+            grid_cell_m,
             agent_reserved_aisles: vec![SmallVec::new(); n_agents],
             scratch: SippScratch::new(world.topology.nodes.len()),
         }
@@ -275,19 +283,23 @@ impl TrafficCoordinator {
                     self.group_reservations[cg.index()].retain(|iv| iv.holder != agent);
                 }
             }
+            let occupied = &self.agent_occupied[ai];
+            let mut kept = SmallVec::new();
             for cg in self.agent_locked_groups[ai].drain(..) {
-                if cg.index() < self.group_active_lock.len()
+                if occupied.contains(&cg) {
+                    kept.push(cg);
+                } else if cg.index() < self.group_active_lock.len()
                     && self.group_active_lock[cg.index()] == agent
                 {
                     self.group_active_lock[cg.index()] = ForkliftId::INVALID;
                 }
             }
+            self.agent_locked_groups[ai] = kept;
             for aid in self.agent_reserved_aisles[ai].drain(..) {
                 if aid.index() < self.aisle_reservations.len() {
                     self.aisle_reservations[aid.index()].retain(|r| r.holder != agent);
                 }
             }
-            self.agent_trailing[ai].clear();
         }
         self.stop_waiting(agent);
     }
@@ -350,51 +362,77 @@ impl TrafficCoordinator {
         }
     }
 
-    pub fn release_cleared(&mut self, graph: &TopologyGraph, agent: ForkliftId, pos: Vec2) {
+    pub fn update_occupancy(&mut self, graph: &TopologyGraph, agent: ForkliftId, body: &[Obb2]) {
         let ai = agent.index();
-        if ai >= self.agent_trailing.len() {
+        if ai >= self.agent_occupied.len() || body.is_empty() {
             return;
         }
-        self.agent_pos[ai] = pos;
-        let clear = self.footprint_radius_m + 0.3;
-        let mut k = 0;
-        while k < self.agent_trailing[ai].len() {
-            let (cg, anchor) = self.agent_trailing[ai][k];
-            if pos.distance(anchor) <= clear {
-                k += 1;
+        let mut lo = body[0].aabb().min;
+        let mut hi = body[0].aabb().max;
+        for b in &body[1..] {
+            lo = lo.min(b.aabb().min);
+            hi = hi.max(b.aabb().max);
+        }
+        let cell = self.grid_cell_m;
+        let (x0, y0) = grid_key(lo, cell);
+        let (x1, y1) = grid_key(hi, cell);
+        let mut now: SmallVec<[ConflictGroupId; 8]> = SmallVec::new();
+        let mut edges: SmallVec<[ConflictGroupId; 8]> = SmallVec::new();
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                let Some(bucket) = self.resource_grid.get(&(x, y)) else {
+                    continue;
+                };
+                for &ri in bucket {
+                    let r = &self.resources[ri as usize];
+                    let target = if r.ends[0] == r.ends[1] {
+                        &mut now
+                    } else {
+                        &mut edges
+                    };
+                    if !target.contains(&r.group)
+                        && body.iter().any(|b| r.shape.overlaps(Shape::Box(*b)))
+                    {
+                        target.push(r.group);
+                    }
+                }
+            }
+        }
+        if now.is_empty() {
+            now = edges;
+        }
+        for &g in &now {
+            let holder = self.group_active_lock[g.index()];
+            if !holder.is_valid() || holder == agent {
+                self.take_lock(agent, g);
+            }
+        }
+        let before = std::mem::replace(&mut self.agent_occupied[ai], now);
+        for g in before {
+            if self.agent_occupied[ai].contains(&g) {
                 continue;
             }
-            self.agent_trailing[ai].swap_remove(k);
-            let still_trailing = self.agent_trailing[ai].iter().any(|(g, _)| *g == cg);
             let in_window = self.routes[ai]
                 .as_ref()
-                .is_some_and(|plan| window_groups(graph, plan, usize::MAX).any(|g| g == cg));
-            if !still_trailing && !in_window {
-                self.drop_lock(agent, cg);
+                .is_some_and(|plan| window_groups(graph, plan, usize::MAX).any(|w| w == g));
+            if !in_window {
+                self.drop_lock(agent, g);
             }
         }
     }
 
-    fn occupied_span(&self, graph: &TopologyGraph, agent: usize, plan: &RoutePlan) -> usize {
-        let next = plan
-            .nodes
-            .get(plan.cursor + 1)
-            .map(|n| graph.nodes[n.index()].pos);
-        if next.is_some_and(|p| self.agent_pos[agent].distance(p) < self.footprint_radius_m + 0.5) {
-            2
-        } else {
-            1
-        }
+    pub fn occupied_groups(&self, agent: ForkliftId) -> &[ConflictGroupId] {
+        self.agent_occupied
+            .get(agent.index())
+            .map_or(&[], |o| o.as_slice())
     }
 
     fn is_ahead_lock(&self, graph: &TopologyGraph, agent: usize, cg: ConflictGroupId) -> bool {
         let Some(plan) = self.routes.get(agent).and_then(|r| r.as_ref()) else {
             return false;
         };
-        let span = self.occupied_span(graph, agent, plan);
-        let footprint = window_groups(graph, plan, span).any(|g| g == cg)
-            || self.agent_trailing[agent].iter().any(|(g, _)| *g == cg);
-        !footprint && window_groups(graph, plan, usize::MAX).any(|g| g == cg)
+        !self.agent_occupied[agent].contains(&cg)
+            && window_groups(graph, plan, usize::MAX).any(|g| g == cg)
     }
 
     fn release_ahead(&mut self, graph: &TopologyGraph, agent: ForkliftId) {
@@ -402,13 +440,14 @@ impl TrafficCoordinator {
         let Some(mut plan) = self.routes[ai].take() else {
             return;
         };
-        let span = self.occupied_span(graph, ai, &plan);
-        let keep = (plan.cursor + span).min(plan.base_len);
+        let occupied = &self.agent_occupied[ai];
+        let next_occupied = plan
+            .nodes
+            .get(plan.cursor + 1)
+            .is_some_and(|n| occupied.contains(&graph.nodes[n.index()].conflict_group));
+        let keep = (plan.cursor + 1 + usize::from(next_occupied)).min(plan.base_len);
         let ahead: SmallVec<[ConflictGroupId; 16]> = window_groups(graph, &plan, usize::MAX)
-            .filter(|&g| {
-                !window_groups(graph, &plan, span).any(|f| f == g)
-                    && !self.agent_trailing[ai].iter().any(|(t, _)| *t == g)
-            })
+            .filter(|g| !occupied.contains(g))
             .collect();
         for g in ahead {
             self.drop_lock(agent, g);
@@ -424,24 +463,41 @@ impl TrafficCoordinator {
         agent: ForkliftId,
         from: NodeId,
     ) -> Option<NodeId> {
-        let mut on_paths = vec![false; graph.nodes.len()];
+        let mut busy = vec![false; self.group_active_lock.len()];
+        let mut mark = |g: ConflictGroupId| {
+            if g.is_valid() && g.index() < busy.len() {
+                busy[g.index()] = true;
+            }
+        };
         for (j, route) in self.routes.iter().enumerate() {
             if j == agent.index() {
                 continue;
             }
             if let Some(r) = route {
                 for n in &r.nodes[r.cursor.min(r.nodes.len())..] {
-                    on_paths[n.index()] = true;
+                    mark(graph.nodes[n.index()].conflict_group);
+                }
+                for e in &r.edges[r.cursor.min(r.edges.len())..] {
+                    mark(graph.edges[e.index()].conflict_group);
                 }
             }
         }
+        let clear_of_paths = |g: ConflictGroupId| {
+            g.is_valid()
+                && g.index() < busy.len()
+                && !busy[g.index()]
+                && self.group_conflicts[g.index()]
+                    .iter()
+                    .all(|c| !busy[c.index()])
+        };
         let mut depth = vec![u8::MAX; graph.nodes.len()];
         let mut queue = std::collections::VecDeque::from([from]);
         depth[from.index()] = 0;
         while let Some(u) = queue.pop_front() {
             let node = &graph.nodes[u.index()];
             if u != from
-                && !on_paths[u.index()]
+                && node.pos.distance(graph.nodes[from.index()].pos) > 2.0 * self.footprint_radius_m
+                && clear_of_paths(node.conflict_group)
                 && !node.aisle_id.is_valid()
                 && node.kind != NodeKind::ChargerApproach
                 && node.kind != NodeKind::DockApproach
@@ -496,7 +552,6 @@ impl TrafficCoordinator {
             vehicle_speed_mps,
             target_dock_dwell_s,
         )?;
-        self.hold_footprint(&world.topology, agent, plan.nodes[0]);
         self.extend_base_locks(&world.topology, agent, &mut plan);
         Some(plan)
     }
@@ -850,16 +905,18 @@ impl TrafficCoordinator {
         };
         if plan.next_base_node().is_some() {
             let c = plan.cursor;
-            let left = &graph.nodes[plan.nodes[c].index()];
-            let trailing = &mut self.agent_trailing[agent.index()];
-            trailing.push((left.conflict_group, left.pos));
-            if c > 0 {
-                trailing.push((
-                    graph.edges[plan.edges[c - 1].index()].conflict_group,
-                    left.pos,
-                ));
-            }
+            let behind = [
+                graph.nodes[plan.nodes[c].index()].conflict_group,
+                graph.edges[plan.edges[c].index()].conflict_group,
+            ];
             plan.cursor += 1;
+            for g in behind {
+                if !self.agent_occupied[agent.index()].contains(&g)
+                    && !window_groups(graph, &plan, usize::MAX).any(|w| w == g)
+                {
+                    self.drop_lock(agent, g);
+                }
+            }
             self.agent_yields[agent.index()] = 0;
             self.extend_base_locks(graph, agent, &mut plan);
         }
@@ -965,16 +1022,10 @@ impl TrafficCoordinator {
             self.deadlocks_broken += 1;
         }
         for &v in &victims {
-            let standing = self.routes[v.index()]
-                .as_ref()
-                .and_then(|r| r.current_node());
             self.clear_agent_reservations(v);
             self.routes[v.index()] = None;
             if let Some(y) = self.agent_yields.get_mut(v.index()) {
                 *y = 0;
-            }
-            if let Some(node) = standing {
-                self.hold_footprint(&world.topology, v, node);
             }
             self.deadlocks_broken += 1;
         }
@@ -1009,7 +1060,7 @@ fn window_groups<'a>(
         .iter()
         .map(|n| graph.nodes[n.index()].conflict_group);
     let edge_end = end.saturating_sub(1).min(plan.edges.len());
-    let edges = plan.edges[plan.cursor.saturating_sub(1).min(edge_end)..edge_end]
+    let edges = plan.edges[plan.cursor.min(edge_end)..edge_end]
         .iter()
         .map(|e| graph.edges[e.index()].conflict_group);
     nodes.chain(edges)
@@ -1025,7 +1076,7 @@ pub struct Footprint {
     pub margin_m: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Shape {
     Disc(Vec2, f32),
     Box(Obb2),
@@ -1057,7 +1108,11 @@ fn node_turns(graph: &TopologyGraph, node: NodeId) -> bool {
     let pos = graph.nodes[node.index()].pos;
     let incoming = graph.incoming(node);
     let outgoing = graph.outgoing(node);
-    if incoming.is_empty() || outgoing.is_empty() {
+    let through = incoming.iter().any(|&i| {
+        let from = graph.edges[i.index()].from;
+        outgoing.iter().any(|&o| graph.edges[o.index()].to != from)
+    });
+    if !through {
         return true;
     }
     incoming.iter().any(|&i| {
@@ -1084,6 +1139,8 @@ fn node_shape(graph: &TopologyGraph, node: NodeId, fp: &Footprint) -> Shape {
             -fp.half_width_m - fp.margin_m,
             fp.half_width_m + fp.margin_m,
         ))
+    } else if matches!(n.kind, NodeKind::DockApproach | NodeKind::StagingApproach) {
+        Shape::Disc(n.pos, fp.radius_m + fp.front_m + 0.5)
     } else if node_turns(graph, node) {
         Shape::Disc(n.pos, fp.radius_m)
     } else {
@@ -1091,24 +1148,24 @@ fn node_shape(graph: &TopologyGraph, node: NodeId, fp: &Footprint) -> Shape {
     }
 }
 
-pub fn build_group_conflicts(
-    graph: &TopologyGraph,
-    group_count: usize,
-    fp: &Footprint,
-) -> Vec<SmallVec<[ConflictGroupId; 6]>> {
-    struct Resource {
-        group: ConflictGroupId,
-        shape: Shape,
-        ends: [NodeId; 2],
-        node: bool,
-    }
+#[derive(Clone, Copy, Debug)]
+struct Resource {
+    group: ConflictGroupId,
+    shape: Shape,
+    ends: [NodeId; 2],
+}
+
+fn grid_key(p: Vec2, cell: f32) -> (i32, i32) {
+    ((p.x / cell).floor() as i32, (p.y / cell).floor() as i32)
+}
+
+fn build_resources(graph: &TopologyGraph, fp: &Footprint) -> Vec<Resource> {
     let mut items = Vec::with_capacity(graph.nodes.len() + graph.edges.len());
     for n in graph.nodes.iter().filter(|n| n.conflict_group.is_valid()) {
         items.push(Resource {
             group: n.conflict_group,
             shape: node_shape(graph, n.id, fp),
             ends: [n.id, n.id],
-            node: true,
         });
     }
     for e in graph.edges.iter().filter(|e| e.conflict_group.is_valid()) {
@@ -1131,38 +1188,38 @@ pub fn build_group_conflicts(
                 d.y.atan2(d.x),
             )),
             ends: [e.from, e.to],
-            node: false,
         });
     }
-    let cell = (2.0 * fp.radius_m).max(1.0);
-    let key = |p: Vec2| ((p.x / cell).floor() as i32, (p.y / cell).floor() as i32);
+    items
+}
+
+fn build_grid(items: &[Resource], cell: f32) -> HashMap<(i32, i32), Vec<u32>> {
     let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
     for (i, r) in items.iter().enumerate() {
         let (lo, hi) = r.shape.bounds();
-        let (x0, y0) = key(lo);
-        let (x1, y1) = key(hi);
+        let (x0, y0) = grid_key(lo, cell);
+        let (x1, y1) = grid_key(hi, cell);
         for x in x0..=x1 {
             for y in y0..=y1 {
                 grid.entry((x, y)).or_default().push(i as u32);
             }
         }
     }
-    let adjacent = |u: NodeId, v: NodeId| {
-        graph
-            .outgoing(u)
-            .iter()
-            .any(|e| graph.edges[e.index()].to == v)
-            || graph
-                .outgoing(v)
-                .iter()
-                .any(|e| graph.edges[e.index()].to == u)
-    };
+    grid
+}
+
+fn build_group_conflicts(
+    items: &[Resource],
+    grid: &HashMap<(i32, i32), Vec<u32>>,
+    cell: f32,
+    group_count: usize,
+) -> Vec<SmallVec<[ConflictGroupId; 6]>> {
     let mut conflicts = vec![SmallVec::<[ConflictGroupId; 6]>::new(); group_count];
     let mut seen = vec![u32::MAX; items.len()];
     for (i, r) in items.iter().enumerate() {
         let (lo, hi) = r.shape.bounds();
-        let (x0, y0) = key(lo);
-        let (x1, y1) = key(hi);
+        let (x0, y0) = grid_key(lo, cell);
+        let (x1, y1) = grid_key(hi, cell);
         for x in x0..=x1 {
             for y in y0..=y1 {
                 let Some(bucket) = grid.get(&(x, y)) else {
@@ -1176,8 +1233,7 @@ pub fn build_group_conflicts(
                     seen[j] = i as u32;
                     let o = &items[j];
                     let incident = r.ends.iter().any(|u| o.ends.contains(u));
-                    let neighbours = r.node && o.node && adjacent(r.ends[0], o.ends[0]);
-                    if o.group == r.group || incident || neighbours || !r.shape.overlaps(o.shape) {
+                    if o.group == r.group || incident || !r.shape.overlaps(o.shape) {
                         continue;
                     }
                     let (g, h) = (r.group.index(), o.group.index());
