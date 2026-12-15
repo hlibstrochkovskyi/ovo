@@ -1,0 +1,188 @@
+use ovo_schema::compiler::compile_layout;
+use ovo_schema::generator::{MegaWarehouseConfig, driving_school_spec, mega_warehouse_spec};
+use ovo_schema::geom::Pose2D;
+use ovo_schema::ids::ForkliftId;
+use ovo_schema::spec::{VelocityClass, WmsCommand};
+use ovo_sim::engine::SimConfig;
+use ovo_sim::pilot::{DeterministicPilot, local_hybrid_astar};
+use ovo_sim::simulation::WarehouseSimulation;
+use ovo_sim::surrogate::SurrogateEngine;
+use ovo_sim::traffic::TrafficCoordinator;
+use ovo_sim::wms::{AbcCongestionSlotter, CommandAck, HeuristicDispatcher};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[test]
+fn sipp_aisle_split_point_allows_opposite_end_entry() {
+    let cfg = MegaWarehouseConfig {
+        width_m: 90.0,
+        depth_m: 60.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: 10,
+        inbound_docks: 2,
+        outbound_docks: 2,
+        charger_count: 4,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    let mut coord = TrafficCoordinator::from_world(&world);
+
+    let aisle = world
+        .topology
+        .aisles
+        .iter()
+        .find(|a| a.is_open_both_ends && a.bay_nodes.len() >= 6)
+        .unwrap();
+    let bay_low = aisle.bay_nodes[1];
+    let bay_high = aisle.bay_nodes[aisle.bay_nodes.len() - 2];
+
+    let p1 = coord
+        .plan_sipp_route(&world, ForkliftId::new(0), aisle.gate_south, bay_low, 0.0, 3.0, 15.0)
+        .unwrap();
+    let p2 = coord
+        .plan_sipp_route(&world, ForkliftId::new(1), aisle.gate_north, bay_high, 0.0, 3.0, 15.0)
+        .unwrap();
+
+    assert!(
+        p2.arrival_times_s.last().copied().unwrap() < 15.0,
+        "opposite-end entry should not wait 15s for bay_low dwell: {:?}",
+        p2.arrival_times_s
+    );
+    assert!(!p1.nodes.is_empty());
+}
+
+#[test]
+fn deadlock_cycle_detector_breaks_circular_wait() {
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+    let mut coord = TrafficCoordinator::from_world(&world);
+    coord.waiting_on = vec![ForkliftId::new(1), ForkliftId::new(2), ForkliftId::new(0)];
+    coord.routes = vec![None, None, None];
+
+    let victims = coord.detect_and_break_deadlocks(&world);
+    assert_eq!(victims.len(), 1);
+    assert_eq!(coord.deadlocks_broken, 1);
+}
+
+#[test]
+fn local_hybrid_astar_plans_rear_steer_90_deg_approach() {
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+    let spec = &world.vehicles[0];
+    let start = Pose2D::new(7.5, 8.0, 0.0);
+    let goal = Pose2D::new(11.75, 7.6, -std::f32::consts::FRAC_PI_2);
+
+    let path = local_hybrid_astar(&world, spec, None, start, goal, 3000);
+    assert!(path.is_some(), "expected feasible rear-steer path");
+    let pts = path.unwrap();
+    assert!(pts.len() >= 2);
+}
+
+#[test]
+fn full_simulation_explicit_commands_and_hot_swap() {
+    let cfg = MegaWarehouseConfig {
+        width_m: 80.0,
+        depth_m: 55.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: 16,
+        inbound_docks: 3,
+        outbound_docks: 3,
+        charger_count: 6,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    let mut sim = WarehouseSimulation::new(world.clone(), SimConfig::default());
+
+    let explicit_addr = world.slots.addresses[world.slots.rack_slot_ids[0].index()].clone();
+    let ack1 = sim.submit_command(&WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 1422394145,
+        pallet_spec_id: world.pallets[0].id.clone(),
+        mass_kg: 720.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-00".to_string(),
+        target_address: Some(explicit_addr.clone()),
+    });
+    assert!(matches!(ack1, CommandAck::Accepted(_)));
+
+    let ack_dup = sim.submit_command(&WmsCommand::Putaway {
+        command_id: 2,
+        sku_id: 999,
+        pallet_spec_id: world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::B,
+        source_dock_id: "IN-01".to_string(),
+        target_address: Some(explicit_addr),
+    });
+    assert_eq!(ack_dup, CommandAck::QueuedPendingVacancy);
+
+    let ack_auto = sim.submit_command(&WmsCommand::Putaway {
+        command_id: 3,
+        sku_id: 555,
+        pallet_spec_id: world.pallets[0].id.clone(),
+        mass_kg: 600.0,
+        velocity_class: VelocityClass::B,
+        source_dock_id: "IN-02".to_string(),
+        target_address: None,
+    });
+    assert!(matches!(ack_auto, CommandAck::Accepted(_)));
+
+    for _ in 0..50 {
+        sim.step();
+    }
+    sim.swap_dispatcher(Box::new(HeuristicDispatcher));
+    sim.swap_slotter(Box::new(AbcCongestionSlotter));
+    sim.swap_pilot(Box::new(DeterministicPilot));
+    for _ in 0..50 {
+        sim.step();
+    }
+
+    assert_eq!(sim.engine.tick, 100);
+    let odo: f32 = sim.engine.forklifts.odometer_empty_m.iter().sum();
+    eprintln!(
+        "full_sim: odo={:.2}m collisions={} shields={} tasks_active={}",
+        odo,
+        sim.engine.total_collisions,
+        sim.engine.total_shield_interventions,
+        sim.wms.active_task_by_forklift.iter().filter(|t| t.is_valid()).count()
+    );
+    assert!(odo > 5.0);
+}
+
+#[test]
+fn mode_b_surrogate_runs_8_hour_mega_shift_fast() {
+    let cfg = MegaWarehouseConfig {
+        width_m: 190.0,
+        depth_m: 120.0,
+        aisle_width_m: 4.1,
+        levels: 5,
+        forklift_count: 180,
+        inbound_docks: 10,
+        outbound_docks: 10,
+        charger_count: 36,
+        include_pillars: true,
+        sdf_resolution_m: 0.20,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    let mut sur = SurrogateEngine::new(world, 12345, 0.45, 500);
+    let disp = HeuristicDispatcher;
+    let slot = AbcCongestionSlotter;
+
+    let t0 = Instant::now();
+    let metrics = sur.run_shift(8.0 * 3600.0, 2400.0, 500, &disp, &slot);
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "Mode B 8h mega-shift (180 bots): {:.1} ms | orders={} putaways={} charges={} events={} avg_lift={:.2}m",
+        ms,
+        metrics.completed_orders,
+        metrics.completed_putaways,
+        metrics.total_charge_sessions,
+        metrics.total_events_processed,
+        metrics.avg_lift_height_m
+    );
+    assert!(metrics.completed_orders + metrics.completed_putaways > 2000);
+}

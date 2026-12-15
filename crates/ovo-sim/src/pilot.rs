@@ -1,0 +1,522 @@
+use crate::collision::{SimView, forklift_front_obb};
+use crate::engine::ideal_dock_pose;
+use crate::kinematics::{ControlCmd, integrate_arc};
+use crate::state::DockPhase;
+use crate::traffic::RoutePlan;
+use crate::traits::MotionPilot;
+use crate::wms::{Task, TaskKind, TaskStatus};
+use ovo_schema::geom::{
+    Pose2D, Vec2, angle_diff, atan_f32, atan2_f32, sincos_f32, sqrt_f32, wrap_angle,
+};
+use ovo_schema::spec::{PalletSpec, VehicleSpec};
+use ovo_schema::world::CompiledWorld;
+use rustc_hash::FxHashMap;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+#[derive(Clone, Copy, Debug)]
+pub struct LocalWaypoint {
+    pub pose: Pose2D,
+    pub reverse: bool,
+    pub steer_rad: f32,
+}
+
+pub fn follow_pose_rear_steer(
+    spec: &VehicleSpec,
+    pose: Pose2D,
+    target_pos: Vec2,
+    target_speed_mps: f32,
+    allow_reverse: bool,
+) -> (f32, f32) {
+    let local = pose.to_local(target_pos);
+    let dist = local.norm();
+    if dist < 0.05 {
+        return (0.0, 0.0);
+    }
+
+    let reverse = allow_reverse && local.x < -0.15;
+    let ld = dist.clamp(0.8, 3.2);
+    let kappa = (2.0 * local.y) / (ld * ld);
+    let max_steer = spec.max_steer_rad();
+    let steer = atan_f32(-kappa * spec.wheelbase_m).clamp(-max_steer, max_steer);
+
+    let turn_slowdown = 1.0 / (1.0 + 1.4 * steer.abs());
+    let stop_slowdown = (dist / 1.4).clamp(0.22, 1.0);
+    let v_mag = target_speed_mps * turn_slowdown * stop_slowdown;
+    let v_rear = if reverse {
+        -v_mag.min(spec.max_reverse_speed_mps)
+    } else {
+        v_mag
+    };
+    (v_rear, steer)
+}
+
+pub fn follow_corridor(
+    world: &CompiledWorld,
+    spec: &VehicleSpec,
+    pose: Pose2D,
+    route: &RoutePlan,
+    loaded: bool,
+) -> (f32, f32) {
+    if route.nodes.is_empty() || route.is_finished() {
+        return (0.0, 0.0);
+    }
+
+    let max_idx = route.base_len.saturating_sub(1).min(route.nodes.len() - 1);
+    if max_idx <= route.cursor {
+        return (0.0, 0.0);
+    }
+
+    let base_end = world.topology.nodes[route.nodes[max_idx].index()].pos;
+    let dist_to_stop = pose.position().distance(base_end);
+
+    let cur_n = &world.topology.nodes[route.nodes[route.cursor].index()];
+    let exiting_stall = matches!(
+        cur_n.kind,
+        ovo_schema::topology::NodeKind::ParkingApproach
+            | ovo_schema::topology::NodeKind::DockApproach
+            | ovo_schema::topology::NodeKind::ChargerApproach
+    );
+    if exiting_stall && cur_n.has_yaw_hint {
+        let (s, c) = sincos_f32(cur_n.yaw_hint);
+        let stall_dir = Vec2::new(c, s);
+        let along = (pose.position() - cur_n.pos).dot(stall_dir);
+        if along < 1.8 {
+            return (1.6, 0.0);
+        }
+    }
+
+    let lookahead = (1.2 + 0.45 * if loaded { spec.max_speed_loaded_mps } else { spec.max_speed_empty_mps })
+        .clamp(1.2, 3.2);
+    let mut target = world.topology.nodes[route.nodes[route.cursor + 1].index()].pos;
+    for idx in (route.cursor + 1)..=max_idx {
+        let p = world.topology.nodes[route.nodes[idx].index()].pos;
+        target = p;
+        if pose.position().distance(p) >= lookahead {
+            break;
+        }
+    }
+
+    let speed_limit = if route.cursor < route.edges.len() {
+        world.topology.edges[route.edges[route.cursor].index()].speed_limit_mps
+    } else {
+        spec.max_speed_empty_mps
+    };
+    let vehicle_cap = if loaded {
+        spec.max_speed_loaded_mps
+    } else {
+        spec.max_speed_empty_mps
+    };
+    let max_v = speed_limit.min(vehicle_cap);
+
+    let brake_v = sqrt_f32(2.0 * spec.max_decel_mps2 * 0.7 * dist_to_stop.max(0.0));
+    let desired_v = max_v.min(brake_v.max(0.25));
+
+    let local = pose.to_local(target);
+    let angle_err = atan2_f32(local.y, local.x);
+    if angle_err.abs() > 2.2 && dist_to_stop < 4.5 {
+        return follow_pose_rear_steer(spec, pose, target, desired_v.min(1.2), true);
+    }
+
+    let ld = local.norm().clamp(0.9, 3.2);
+    let kappa = (2.0 * local.y) / (ld * ld);
+    let max_steer = spec.max_steer_rad();
+    let steer = atan_f32(-kappa * spec.wheelbase_m).clamp(-max_steer, max_steer);
+    let curve_cap = desired_v / (1.0 + 1.5 * steer.abs());
+    (curve_cap, steer)
+}
+
+#[derive(Clone, Copy)]
+struct HaNode {
+    f: f32,
+    g: f32,
+    idx: u32,
+}
+
+impl PartialEq for HaNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.f.to_bits() == other.f.to_bits() && self.idx == other.idx
+    }
+}
+impl Eq for HaNode {}
+
+impl Ord for HaNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .total_cmp(&self.f)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+impl PartialOrd for HaNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HaRecord {
+    pose: Pose2D,
+    parent: u32,
+    reverse: bool,
+    steer_rad: f32,
+    g: f32,
+}
+
+pub fn local_hybrid_astar(
+    world: &CompiledWorld,
+    spec: &VehicleSpec,
+    carried: Option<&PalletSpec>,
+    start: Pose2D,
+    goal: Pose2D,
+    max_expansions: usize,
+) -> Option<Vec<LocalWaypoint>> {
+    let max_steer = spec.max_steer_rad().min(1.38);
+    let prim_steers = [-max_steer, -0.5 * max_steer, 0.0, 0.5 * max_steer, max_steer];
+    let prim_speeds = [1.0f32, -0.85f32];
+    let step_dt = 0.45f32;
+    let xy_res = 0.25f32;
+    let yaw_bins = 24.0f32;
+    let center = start.position().add_vec(goal.position()).scale(0.5);
+    let window_r = (start.position().distance(goal.position()) * 0.75 + 6.0).max(9.0);
+
+    let key_of = |p: Pose2D| -> (i32, i32, i32) {
+        let gx = (p.x / xy_res).round() as i32;
+        let gy = (p.y / xy_res).round() as i32;
+        let gyaw = (((wrap_angle(p.yaw) + std::f32::consts::PI) / std::f32::consts::TAU) * yaw_bins)
+            .floor() as i32
+            % (yaw_bins as i32);
+        (gx, gy, gyaw)
+    };
+
+    let heuristic = |p: Pose2D| -> f32 {
+        let d = p.position().distance(goal.position());
+        let yaw_pen = angle_diff(goal.yaw, p.yaw).abs() * 0.6;
+        d + yaw_pen
+    };
+
+    let mut records = Vec::with_capacity(max_expansions.min(1024));
+    let mut visited: FxHashMap<(i32, i32, i32), f32> = FxHashMap::default();
+    let mut heap = BinaryHeap::with_capacity(256);
+
+    records.push(HaRecord {
+        pose: start,
+        parent: u32::MAX,
+        reverse: false,
+        steer_rad: 0.0,
+        g: 0.0,
+    });
+    visited.insert(key_of(start), 0.0);
+    heap.push(HaNode {
+        f: heuristic(start),
+        g: 0.0,
+        idx: 0,
+    });
+
+    let mut goal_idx: Option<u32> = None;
+    let mut expansions = 0usize;
+
+    while let Some(HaNode { idx, g, .. }) = heap.pop() {
+        let rec = records[idx as usize];
+        if g > rec.g + 1e-4 {
+            continue;
+        }
+        let d_goal = rec.pose.position().distance(goal.position());
+        let y_goal = angle_diff(goal.yaw, rec.pose.yaw).abs();
+        if d_goal <= 0.35 && y_goal <= 0.14 {
+            goal_idx = Some(idx);
+            break;
+        }
+
+        if expansions.is_multiple_of(8)
+            && d_goal < 4.5
+            && let Some(mut shot) = try_analytical_rear_steer_shot(world, spec, carried, rec.pose, goal)
+        {
+            let mut path = reconstruct_ha_path(&records, idx);
+            path.append(&mut shot);
+            return Some(path);
+        }
+
+        expansions += 1;
+        if expansions >= max_expansions {
+            break;
+        }
+
+        for &v_r in &prim_speeds {
+            let reverse = v_r < 0.0;
+            for &steer in &prim_steers {
+                let (sd, cd) = sincos_f32(steer);
+                let v_f = v_r * cd;
+                let omega = -(v_r * sd) / spec.wheelbase_m.max(0.2);
+                let (dx, dy, dth) = integrate_arc(rec.pose.yaw, v_f, omega, step_dt);
+                let np = Pose2D::new(
+                    rec.pose.x + dx,
+                    rec.pose.y + dy,
+                    wrap_angle(rec.pose.yaw + dth),
+                );
+                if np.position().distance(center) > window_r {
+                    continue;
+                }
+                if !pose_clear_sdf(world, spec, carried, np, 0.04) {
+                    continue;
+                }
+                let step_cost = v_r.abs() * step_dt
+                    * if reverse { 1.25 } else { 1.0 }
+                    + if reverse != rec.reverse && idx != 0 {
+                        0.6
+                    } else {
+                        0.0
+                    }
+                    + (steer - rec.steer_rad).abs() * 0.12;
+                let ng = rec.g + step_cost;
+                let k = key_of(np);
+                if visited.get(&k).is_some_and(|&old| old <= ng + 1e-4) {
+                    continue;
+                }
+                visited.insert(k, ng);
+                let nidx = records.len() as u32;
+                records.push(HaRecord {
+                    pose: np,
+                    parent: idx,
+                    reverse,
+                    steer_rad: steer,
+                    g: ng,
+                });
+                heap.push(HaNode {
+                    f: ng + heuristic(np),
+                    g: ng,
+                    idx: nidx,
+                });
+            }
+        }
+    }
+
+    let end_idx = goal_idx?;
+    Some(reconstruct_ha_path(&records, end_idx))
+}
+
+fn reconstruct_ha_path(records: &[HaRecord], mut idx: u32) -> Vec<LocalWaypoint> {
+    let mut out = Vec::new();
+    while idx != u32::MAX {
+        let r = records[idx as usize];
+        out.push(LocalWaypoint {
+            pose: r.pose,
+            reverse: r.reverse,
+            steer_rad: r.steer_rad,
+        });
+        idx = r.parent;
+    }
+    out.reverse();
+    out
+}
+
+fn try_analytical_rear_steer_shot(
+    world: &CompiledWorld,
+    spec: &VehicleSpec,
+    carried: Option<&PalletSpec>,
+    start: Pose2D,
+    goal: Pose2D,
+) -> Option<Vec<LocalWaypoint>> {
+    let mut cur = start;
+    let mut pts = Vec::with_capacity(24);
+    let dt = 0.20f32;
+    let max_steer = spec.max_steer_rad().min(1.38);
+    for _ in 0..24 {
+        let dist = cur.position().distance(goal.position());
+        let yaw_err = angle_diff(goal.yaw, cur.yaw);
+        if dist < 0.15 && yaw_err.abs() < 0.08 {
+            return Some(pts);
+        }
+        let local = cur.to_local(goal.position());
+        let reverse = local.x < -0.05;
+        let ld = dist.clamp(0.6, 2.5);
+        let kappa = (2.0 * local.y) / (ld * ld) + 0.35 * yaw_err;
+        let steer = atan_f32(-kappa * spec.wheelbase_m).clamp(-max_steer, max_steer);
+        let v_r = if reverse { -0.9 } else { 0.9 };
+        let (sd, cd) = sincos_f32(steer);
+        let v_f = v_r * cd;
+        let omega = -(v_r * sd) / spec.wheelbase_m.max(0.2);
+        let (dx, dy, dth) = integrate_arc(cur.yaw, v_f, omega, dt);
+        cur = Pose2D::new(cur.x + dx, cur.y + dy, wrap_angle(cur.yaw + dth));
+        if !pose_clear_sdf(world, spec, carried, cur, 0.03) {
+            return None;
+        }
+        pts.push(LocalWaypoint {
+            pose: cur,
+            reverse,
+            steer_rad: steer,
+        });
+    }
+    None
+}
+
+#[inline]
+fn pose_clear_sdf(
+    world: &CompiledWorld,
+    spec: &VehicleSpec,
+    carried: Option<&PalletSpec>,
+    pose: Pose2D,
+    margin: f32,
+) -> bool {
+    let c = spec.chassis_obb(pose);
+    if world.static_sdf.min_clearance_obb(c) < margin {
+        return false;
+    }
+    let f = forklift_front_obb(spec, pose, carried);
+    world.static_sdf.min_clearance_obb(f) >= margin
+}
+
+pub struct DeterministicPilot;
+
+impl MotionPilot for DeterministicPilot {
+    fn name(&self) -> &'static str {
+        "deterministic_rear_steer_pilot"
+    }
+
+    fn compute_command(
+        &self,
+        view: SimView<'_>,
+        agent_idx: usize,
+        route: Option<&RoutePlan>,
+        active_task: Option<&Task>,
+        _dt: f32,
+    ) -> ControlCmd {
+        let world = view.world;
+        let forklifts = view.forklifts;
+        let spec = &world.vehicles[forklifts.archetype_idx[agent_idx] as usize];
+        let pose = forklifts.pose(agent_idx);
+        let loaded = forklifts.carried_pallet[agent_idx].is_valid();
+        let phase = forklifts.dock_phase[agent_idx];
+
+        let Some(task) = active_task else {
+            return ControlCmd {
+                target_v_rear: 0.0,
+                target_steer_rad: 0.0,
+                target_mast_h: 0.15,
+                target_tilt_deg: -2.0,
+                emergency_stop: false,
+            };
+        };
+
+        if matches!(task.kind, TaskKind::Charge | TaskKind::EvacuateToParking) {
+            let (v, s) = match route {
+                Some(r) if !r.is_finished() => follow_corridor(world, spec, pose, r, false),
+                _ => {
+                    let goal_pos = if task.kind == TaskKind::Charge && task.charger_id.is_valid() {
+                        world.chargers[task.charger_id.index()].pose.position()
+                    } else if task.parking_bay_id.is_valid() {
+                        world.parking_bays[task.parking_bay_id.index()].pose.position()
+                    } else {
+                        pose.position()
+                    };
+                    follow_pose_rear_steer(spec, pose, goal_pos, 1.4, true)
+                }
+            };
+            return ControlCmd {
+                target_v_rear: v,
+                target_steer_rad: s,
+                target_mast_h: 0.15,
+                target_tilt_deg: -2.0,
+                emergency_stop: false,
+            };
+        }
+
+        let target_slot = match task.status {
+            TaskStatus::Assigned | TaskStatus::PickingUp => task.source_slot,
+            _ => task.target_slot,
+        };
+
+        match phase {
+            DockPhase::Transit => {
+                let (v, s) = match route {
+                    Some(r) if !r.is_finished() => follow_corridor(world, spec, pose, r, loaded),
+                    _ => (0.0, 0.0),
+                };
+                ControlCmd {
+                    target_v_rear: v,
+                    target_steer_rad: s,
+                    target_mast_h: 0.15,
+                    target_tilt_deg: if loaded { -3.5 } else { -1.5 },
+                    emergency_stop: false,
+                }
+            }
+            DockPhase::ApproachAlign => {
+                let p_len = world.pallets[0].length_m;
+                let dock = ideal_dock_pose(world, spec, target_slot, p_len);
+                let pre = dock.to_world(Vec2::new(-(p_len + 0.45), 0.0));
+                let slot_z = world.slots.pos_z[target_slot.index()];
+                let (v, s) = follow_pose_rear_steer(spec, pose, pre, 1.0, true);
+                ControlCmd {
+                    target_v_rear: v,
+                    target_steer_rad: s,
+                    target_mast_h: slot_z,
+                    target_tilt_deg: 0.0,
+                    emergency_stop: false,
+                }
+            }
+            DockPhase::InsertForks | DockPhase::DropPosition => {
+                let p_len = world.pallets[0].length_m;
+                let dock = ideal_dock_pose(world, spec, target_slot, p_len);
+                let slot_z = world.slots.pos_z[target_slot.index()];
+                let err = dock.to_local(pose.position());
+                let yaw_err = angle_diff(dock.yaw, pose.yaw);
+                let steer = atan_f32(-(1.8 * (-err.y) + 1.5 * yaw_err) * spec.wheelbase_m)
+                    .clamp(-spec.max_steer_rad(), spec.max_steer_rad());
+                let v = (-err.x * 1.4).clamp(-0.5, 0.65);
+                ControlCmd {
+                    target_v_rear: v,
+                    target_steer_rad: steer,
+                    target_mast_h: if phase == DockPhase::DropPosition {
+                        slot_z + 0.04
+                    } else {
+                        slot_z
+                    },
+                    target_tilt_deg: 0.0,
+                    emergency_stop: false,
+                }
+            }
+            DockPhase::LiftAndTilt => {
+                let slot_z = world.slots.pos_z[target_slot.index()];
+                ControlCmd {
+                    target_v_rear: 0.0,
+                    target_steer_rad: 0.0,
+                    target_mast_h: (slot_z + 0.14).min(spec.max_lift_height_m),
+                    target_tilt_deg: -3.5,
+                    emergency_stop: false,
+                }
+            }
+            DockPhase::DropLowerAndLevel => {
+                let slot_z = world.slots.pos_z[target_slot.index()];
+                ControlCmd {
+                    target_v_rear: 0.0,
+                    target_steer_rad: 0.0,
+                    target_mast_h: slot_z,
+                    target_tilt_deg: 0.0,
+                    emergency_stop: false,
+                }
+            }
+            DockPhase::ExtractReverse | DockPhase::RetractReverse => {
+                let slot_z = world.slots.pos_z[target_slot.index()];
+                let hold_h = if phase == DockPhase::ExtractReverse {
+                    (slot_z + 0.14).min(spec.max_lift_height_m)
+                } else {
+                    slot_z
+                };
+                ControlCmd {
+                    target_v_rear: -0.75,
+                    target_steer_rad: 0.0,
+                    target_mast_h: hold_h,
+                    target_tilt_deg: if loaded { -3.5 } else { 0.0 },
+                    emergency_stop: false,
+                }
+            }
+            DockPhase::LowerToTravel => ControlCmd {
+                target_v_rear: 0.0,
+                target_steer_rad: 0.0,
+                target_mast_h: 0.15,
+                target_tilt_deg: if loaded { -3.5 } else { -1.5 },
+                emergency_stop: false,
+            },
+        }
+    }
+}

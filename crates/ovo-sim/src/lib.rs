@@ -1,8 +1,14 @@
 pub mod collision;
 pub mod engine;
 pub mod kinematics;
+pub mod pilot;
 pub mod rng;
 pub mod shield;
+pub mod simulation;
 pub mod spatial;
 pub mod state;
+pub mod surrogate;
 pub mod trace;
+pub mod traffic;
+pub mod traits;
+pub mod wms;
