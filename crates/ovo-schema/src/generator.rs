@@ -301,7 +301,8 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
 pub fn driving_school_spec(aisle_width_m: f32) -> LayoutSpec {
     let w = 24.0f32;
     let d = 16.0f32;
-    let rack = default_rack_spec(3);
+    let mut rack = default_rack_spec(3);
+    rack.bay_width_m = 3.0;
     let rack_y_south = 0.5 * d - 0.5 * aisle_width_m - 0.5 * rack.rack_depth_m;
     let rack_y_north = 0.5 * d + 0.5 * aisle_width_m + 0.5 * rack.rack_depth_m;
 

@@ -84,23 +84,27 @@ fn pure_rust_mlp_inference_and_neural_hot_swap() {
 #[test]
 fn vec_micro_env_throughput_and_bc_dataset_recording() {
     let n_envs = 128usize;
-    let mut vec_env = VecMicroEnv::new(n_envs, 7, CurriculumStage::StraightInsertion, 4.2, false);
+    let mut vec_env =
+        VecMicroEnv::new(n_envs, 7, CurriculumStage::StraightInsertion, 4.2, false).unwrap();
     let mut obs = vec![0.0f32; n_envs * MICRO_OBS_DIM];
     let mut rew = vec![0.0f32; n_envs];
     let mut term = vec![0u8; n_envs];
     let mut trunc = vec![0u8; n_envs];
     let actions = vec![0.4f32; n_envs * 2];
 
-    vec_env.reset_all(&mut obs);
+    vec_env.reset_all(&mut obs).unwrap();
     let steps = 200usize;
     let t0 = Instant::now();
     for _ in 0..steps {
-        vec_env.step_batch(&actions, &mut obs, &mut rew, &mut term, &mut trunc);
+        vec_env
+            .step_batch(&actions, &mut obs, &mut rew, &mut term, &mut trunc)
+            .unwrap();
     }
     let dt_s = t0.elapsed().as_secs_f64();
     let sps = (n_envs * steps) as f64 / dt_s;
 
-    let mut small_env = VecMicroEnv::new(4, 11, CurriculumStage::AngledAlignment, 4.2, true);
+    let mut small_env =
+        VecMicroEnv::new(4, 11, CurriculumStage::AngledAlignment, 4.2, true).unwrap();
     let bc = small_env.record_bc_dataset(50);
     assert_eq!(bc.len(), 200);
     assert!(
@@ -178,4 +182,78 @@ fn malformed_models_and_nonfinite_inference_are_rejected() {
     let mut json = serde_json::to_value(model).unwrap();
     json["layers"][0]["weights"] = serde_json::json!([]);
     assert!(MlpModel::from_bytes(&serde_json::to_vec(&json).unwrap()).is_err());
+}
+
+#[test]
+fn resets_are_clear_and_terminal_observations_survive_auto_reset() {
+    for stage in [
+        CurriculumStage::StraightInsertion,
+        CurriculumStage::AngledAlignment,
+        CurriculumStage::RightAngleStacking,
+        CurriculumStage::TightAisleRandom,
+    ] {
+        let mut batch = VecMicroEnv::new(64, 43, stage, 4.2, false).unwrap();
+        for arena in &mut batch.arenas {
+            for _ in 0..4 {
+                arena.reset();
+                assert_eq!(
+                    arena.engine.world.slots.level_index[arena.goal_slot.index()],
+                    0
+                );
+                assert_eq!(arena.engine.pallets.records.len(), 1);
+                let (_, _, done, _) = arena.step_action([0.0, 0.0]);
+                assert!(!done, "{stage:?} unexpectedly ended on first step");
+            }
+            arena.max_steps = 2;
+            let (_, _, done, truncated) = arena.step_action([0.0, 0.0]);
+            assert!(truncated && !done && !arena.last_success);
+            assert!(arena.final_observation.is_some());
+            assert_eq!(arena.step_count, 0);
+        }
+    }
+}
+
+#[test]
+fn straight_expert_engages_a_real_pallet_and_bad_batches_do_not_advance() {
+    let mut batch =
+        VecMicroEnv::new(32, 123, CurriculumStage::StraightInsertion, 4.2, false).unwrap();
+    let mut obs = vec![0.0; 32 * MICRO_OBS_DIM];
+    assert!(
+        batch
+            .step_batch(
+                &[0.0; 64],
+                &mut obs,
+                &mut [0.0; 31],
+                &mut [0; 32],
+                &mut [0; 32]
+            )
+            .is_err()
+    );
+    assert!(
+        batch
+            .step_batch(
+                &[f32::NAN; 64],
+                &mut obs,
+                &mut [0.0; 32],
+                &mut [0; 32],
+                &mut [0; 32]
+            )
+            .is_err()
+    );
+    for a in &mut batch.arenas {
+        assert_eq!(a.step_count, 0);
+        for _ in 0..a.max_steps {
+            let (_, _, done, truncated) = a.step_action(a.expert_action());
+            if done || truncated {
+                break;
+            }
+        }
+        assert!(
+            a.last_success,
+            "failed to engage: {:?}",
+            a.final_observation.map(|o| o[..14].to_vec())
+        );
+        assert_eq!(a.final_observation.unwrap()[6], 1.0);
+        assert_eq!(a.observe()[6], 0.0);
+    }
 }

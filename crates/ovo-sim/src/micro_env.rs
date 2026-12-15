@@ -1,14 +1,15 @@
-use crate::collision::{CollisionKind, SimView};
-use crate::engine::{SimConfig, SimEngine, ideal_dock_pose};
+use crate::collision::{CollisionKind, CollisionQuery, SimView, check_forklift_collision};
+use crate::engine::{EngagementOutcome, SimConfig, SimEngine, ideal_dock_pose};
 use crate::kinematics::ControlCmd;
 use crate::nn::{MICRO_OBS_DIM, build_micro_observation};
 use crate::pilot::follow_pose_rear_steer;
 use crate::rng::DeterministicRng;
-use crate::state::status_flags;
+use crate::state::{DockPhase, status_flags};
 use ovo_schema::compiler::compile_layout;
 use ovo_schema::generator::driving_school_spec;
 use ovo_schema::geom::{Pose2D, Vec2, angle_diff, wrap_angle};
-use ovo_schema::ids::SlotId;
+use ovo_schema::ids::{PalletId, SlotId};
+use ovo_schema::spec::VelocityClass;
 use ovo_schema::world::CompiledWorld;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -42,10 +43,18 @@ pub struct MicroArena {
     pub stage: CurriculumStage,
     pub rng: DeterministicRng,
     pub last_success: bool,
+    pub final_observation: Option<[f32; MICRO_OBS_DIM]>,
+    eligible_slots: Vec<SlotId>,
 }
 
 impl MicroArena {
-    pub fn new(world: Arc<CompiledWorld>, seed: u64, env_id: u64, stage: CurriculumStage, shield: bool) -> Self {
+    pub fn new(
+        world: Arc<CompiledWorld>,
+        seed: u64,
+        env_id: u64,
+        stage: CurriculumStage,
+        shield: bool,
+    ) -> Self {
         let mut cfg = SimConfig {
             parallel: false,
             seed,
@@ -53,6 +62,13 @@ impl MicroArena {
             ..SimConfig::default()
         };
         cfg.shield.enabled = shield;
+        let eligible_slots = world
+            .slots
+            .rack_slot_ids
+            .iter()
+            .copied()
+            .filter(|s| world.slots.level_index[s.index()] == 0)
+            .collect();
         let engine = SimEngine::new(world, cfg);
         let mut arena = Self {
             engine,
@@ -65,56 +81,110 @@ impl MicroArena {
             stage,
             rng: DeterministicRng::from_key(seed, 901, env_id),
             last_success: false,
+            final_observation: None,
+            eligible_slots,
         };
         arena.reset();
         arena
     }
 
     pub fn reset(&mut self) -> [f32; MICRO_OBS_DIM] {
-        let rack_slots = &self.engine.world.slots.rack_slot_ids;
-        let pick_idx = self.rng.range_usize(rack_slots.len());
-        let mut slot = rack_slots[pick_idx];
-        for _ in 0..8 {
-            if self.engine.world.slots.level_index[slot.index()] == 0 {
-                break;
-            }
-            slot = rack_slots[self.rng.range_usize(rack_slots.len())];
+        let slot = self.eligible_slots[self.rng.range_usize(self.eligible_slots.len())];
+        if self.goal_slot.is_valid() {
+            self.engine.slots.commit_pick(self.goal_slot);
         }
+        self.engine.pallets.records.clear();
+        let pallet = self
+            .engine
+            .pallets
+            .spawn(0, 1, 650.0, VelocityClass::A, slot, 0);
+        self.engine.slots.commit_place(slot, pallet);
+        self.engine.forklifts.carried_pallet[0] = PalletId::INVALID;
+        self.engine.forklifts.dock_phase[0] = DockPhase::InsertForks;
+        self.engine.forklifts.fault_until_tick[0] = 0;
+        self.engine.forklifts.odometer_empty_m[0] = 0.0;
+        self.engine.forklifts.odometer_loaded_m[0] = 0.0;
+        self.engine.forklifts.energy_consumed_wh[0] = 0.0;
+        self.engine.tick = 0;
+        self.engine.total_collisions = 0;
+        self.engine.total_shield_interventions = 0;
+        self.engine.traces.clear();
+        self.final_observation = None;
         self.goal_slot = slot;
         self.goal_z = self.engine.world.slots.pos_z[slot.index()];
         let spec = &self.engine.world.vehicles[0];
         let p_len = self.engine.world.pallets[0].length_m;
         self.goal_pose = ideal_dock_pose(&self.engine.world, spec, slot, p_len);
 
-        let spawn = match self.stage {
-            CurriculumStage::StraightInsertion => {
-                let back = self.rng.range_f32(1.0, 2.2);
-                let lat = self.rng.range_f32(-0.15, 0.15);
-                let p = self.goal_pose.to_world(Vec2::new(-back, lat));
-                Pose2D::new(p.x, p.y, wrap_angle(self.goal_pose.yaw + self.rng.range_f32(-0.08, 0.08)))
-            }
-            CurriculumStage::AngledAlignment => {
-                let back = self.rng.range_f32(1.8, 3.2);
-                let lat = self.rng.range_f32(-0.7, 0.7);
-                let p = self.goal_pose.to_world(Vec2::new(-back, lat));
-                Pose2D::new(p.x, p.y, wrap_angle(self.goal_pose.yaw + self.rng.range_f32(-0.45, 0.45)))
-            }
-            CurriculumStage::RightAngleStacking | CurriculumStage::TightAisleRandom => {
-                let approach = self.engine.world.topology.nodes
-                    [self.engine.world.slots.approach_node[slot.index()].index()]
-                .pos;
-                let side = if self.rng.next_f32() < 0.5 { -1.0 } else { 1.0 };
-                let x_off = side * self.rng.range_f32(2.2, 4.2);
-                let y_off = self.rng.range_f32(-0.35, 0.35);
-                let yaw = if side < 0.0 { 0.0 } else { std::f32::consts::PI };
-                Pose2D::new(
-                    (approach.x + x_off).clamp(2.5, 21.5),
-                    approach.y + y_off,
-                    wrap_angle(yaw + self.rng.range_f32(-0.15, 0.15)),
-                )
-            }
-        };
+        let aisle_id = self.engine.world.slots.aisle_id[slot.index()];
+        let width = self.engine.world.topology.aisles[aisle_id.index()].width_m;
+        let rear = spec.wheelbase_m + spec.rear_overhang_m;
+        let room = (width - rear - spec.front_overhang_m - 0.2).max(0.0);
+        let mut spawn = self.engine.world.fleet_spawns[0].spawn_pose;
+        for _ in 0..32 {
+            let candidate = match self.stage {
+                CurriculumStage::StraightInsertion => {
+                    let back = self.rng.range_f32(0.65, 1.0) * room;
+                    let lat = self.rng.range_f32(-0.045, 0.045);
+                    let p = self.goal_pose.to_world(Vec2::new(-back, lat));
+                    Pose2D::new(
+                        p.x,
+                        p.y,
+                        wrap_angle(self.goal_pose.yaw + self.rng.range_f32(-0.035, 0.035)),
+                    )
+                }
+                CurriculumStage::AngledAlignment => {
+                    let back = self.rng.range_f32(0.80, 1.0) * room;
+                    let lat = self.rng.range_f32(-0.35, 0.35);
+                    let p = self.goal_pose.to_world(Vec2::new(-back, lat));
+                    Pose2D::new(
+                        p.x,
+                        p.y,
+                        wrap_angle(self.goal_pose.yaw + self.rng.range_f32(-0.45, 0.45)),
+                    )
+                }
+                CurriculumStage::RightAngleStacking | CurriculumStage::TightAisleRandom => {
+                    let approach = self.engine.world.topology.nodes
+                        [self.engine.world.slots.approach_node[slot.index()].index()]
+                    .pos;
+                    let side = if self.rng.next_f32() < 0.5 { -1.0 } else { 1.0 };
+                    let x_off = side * self.rng.range_f32(2.2, 4.2);
+                    let y_off = self.rng.range_f32(-0.35, 0.35);
+                    let yaw = if side < 0.0 {
+                        0.0
+                    } else {
+                        std::f32::consts::PI
+                    };
+                    Pose2D::new(
+                        (approach.x + x_off).clamp(2.5, 21.5),
+                        approach.y + y_off,
+                        wrap_angle(yaw + self.rng.range_f32(-0.045, 0.045)),
+                    )
+                }
+            };
 
+            let view = SimView {
+                world: &self.engine.world,
+                forklifts: &self.engine.forklifts,
+                slots: &self.engine.slots,
+                pallets: &self.engine.pallets,
+                spatial: &self.engine.spatial,
+            };
+            let result = check_forklift_collision(
+                view,
+                CollisionQuery {
+                    agent_idx: 0,
+                    pose: candidate,
+                    mast_h: self.goal_z,
+                    carried_pallet_id: PalletId::INVALID,
+                    target_slot: slot,
+                },
+            );
+            if result.kind == CollisionKind::None && result.min_static_clearance_m > 0.025 {
+                spawn = candidate;
+                break;
+            }
+        }
         self.engine.forklifts.x[0] = spawn.x;
         self.engine.forklifts.y[0] = spawn.y;
         self.engine.forklifts.yaw[0] = spawn.yaw;
@@ -127,7 +197,9 @@ impl MicroArena {
         self.engine.forklifts.battery_wh[0] = spec.battery_capacity_wh;
         self.engine.forklifts.status_flags[0] = 0;
         self.engine.forklifts.target_slot[0] = slot;
-        self.engine.spatial.rebuild(&self.engine.forklifts.x, &self.engine.forklifts.y);
+        self.engine
+            .spatial
+            .rebuild(&self.engine.forklifts.x, &self.engine.forklifts.y);
 
         self.step_count = 0;
         self.last_success = false;
@@ -164,7 +236,8 @@ impl MicroArena {
         let pose = self.engine.forklifts.pose(0);
         let dist = pose.position().distance(self.goal_pose.position());
         let yaw_err = angle_diff(self.goal_pose.yaw, pose.yaw).abs();
-        let collided = (self.engine.forklifts.status_flags[0] & status_flags::COLLIDED_THIS_TICK) != 0;
+        let collided =
+            (self.engine.forklifts.status_flags[0] & status_flags::COLLIDED_THIS_TICK) != 0;
 
         let progress = self.prev_dist - dist;
         self.prev_dist = dist;
@@ -172,8 +245,16 @@ impl MicroArena {
         let steer_jerk = (self.engine.forklifts.steer[0] - prev_steer).abs();
         let mut reward = 2.0 * progress - 0.02 - 0.05 * steer_jerk - 0.15 * yaw_err;
 
-        let success = dist < 0.18 && yaw_err < 0.08 && self.engine.forklifts.v_rear[0].abs() < 0.5;
-        let truncated = self.step_count >= self.max_steps;
+        let success = !collided
+            && self.engine.forklifts.v_rear[0].abs() < 0.5
+            && self.engine.check_engagement_alignment(
+                0,
+                self.goal_slot,
+                self.engine.world.pallets[0].length_m,
+                self.goal_z,
+            )
+            && self.engine.try_pick_pallet(0, self.goal_slot) == EngagementOutcome::Success;
+        let truncated = self.step_count >= self.max_steps && !success && !collided;
         let mut terminated = false;
 
         if collided {
@@ -182,23 +263,43 @@ impl MicroArena {
         } else if success {
             reward += 25.0;
             terminated = true;
-            self.last_success = true;
         }
 
-        let obs = if terminated || truncated {
-            self.reset()
-        } else {
-            self.observe()
-        };
+        let mut obs = self.observe();
+        self.final_observation = None;
+        self.last_success = success;
+        if terminated || truncated {
+            let final_obs = obs;
+            obs = self.reset();
+            self.final_observation = Some(final_obs);
+            self.last_success = success;
+        }
         (obs, reward, terminated, truncated)
     }
 
     pub fn expert_action(&self) -> [f32; 2] {
         let spec = &self.engine.world.vehicles[0];
         let pose = self.engine.forklifts.pose(0);
+        if matches!(
+            self.stage,
+            CurriculumStage::StraightInsertion | CurriculumStage::AngledAlignment
+        ) {
+            let error = self.goal_pose.to_local(pose.position());
+            let yaw = angle_diff(self.goal_pose.yaw, pose.yaw);
+            let steer = (spec.wheelbase_m * (2.0 * error.y - 2.8 * yaw)).atan();
+            let speed = (-error.x * 1.5).clamp(-0.4, 0.8);
+            return [
+                speed / spec.max_speed_empty_mps,
+                (steer / spec.max_steer_rad()).clamp(-1.0, 1.0),
+            ];
+        }
         let pre = self.goal_pose.to_world(Vec2::new(-1.2, 0.0));
         let d_goal = pose.position().distance(self.goal_pose.position());
-        let target = if d_goal > 1.4 { pre } else { self.goal_pose.position() };
+        let target = if d_goal > 1.4 {
+            pre
+        } else {
+            self.goal_pose.position()
+        };
         let (v, s) = follow_pose_rear_steer(spec, pose, target, 1.5, true);
         [
             (v / spec.max_speed_empty_mps).clamp(-1.0, 1.0),
@@ -212,16 +313,33 @@ pub struct VecMicroEnv {
 }
 
 impl VecMicroEnv {
-    pub fn new(num_envs: usize, seed: u64, stage: CurriculumStage, aisle_width_m: f32, shield: bool) -> Self {
-        let world = Arc::new(compile_layout(&driving_school_spec(aisle_width_m)).unwrap());
+    pub fn new(
+        num_envs: usize,
+        seed: u64,
+        stage: CurriculumStage,
+        aisle_width_m: f32,
+        shield: bool,
+    ) -> Result<Self, &'static str> {
+        if num_envs == 0 || !aisle_width_m.is_finite() || aisle_width_m <= 0.0 {
+            return Err("invalid environment count or aisle width");
+        }
+        let world = Arc::new(
+            compile_layout(&driving_school_spec(aisle_width_m))
+                .map_err(|_| "invalid driving school layout")?,
+        );
+        if !world.validation.is_valid() {
+            return Err("unreachable driving school layout");
+        }
         let arenas = (0..num_envs)
             .map(|i| MicroArena::new(world.clone(), seed, i as u64, stage, shield))
             .collect();
-        Self { arenas }
+        Ok(Self { arenas })
     }
 
-    pub fn reset_all(&mut self, obs_out: &mut [f32]) {
-        debug_assert_eq!(obs_out.len(), self.arenas.len() * MICRO_OBS_DIM);
+    pub fn reset_all(&mut self, obs_out: &mut [f32]) -> Result<(), &'static str> {
+        if obs_out.len() != self.arenas.len() * MICRO_OBS_DIM {
+            return Err("invalid observation length");
+        }
         obs_out
             .par_chunks_mut(MICRO_OBS_DIM)
             .zip(self.arenas.par_iter_mut())
@@ -229,6 +347,7 @@ impl VecMicroEnv {
                 let o = arena.reset();
                 slot.copy_from_slice(&o);
             });
+        Ok(())
     }
 
     pub fn step_batch(
@@ -238,13 +357,19 @@ impl VecMicroEnv {
         rewards_out: &mut [f32],
         terminated_out: &mut [u8],
         truncated_out: &mut [u8],
-    ) {
+    ) -> Result<(), &'static str> {
         let n = self.arenas.len();
-        debug_assert_eq!(actions.len(), n * 2);
-        debug_assert_eq!(obs_out.len(), n * MICRO_OBS_DIM);
-        debug_assert_eq!(rewards_out.len(), n);
-        debug_assert_eq!(terminated_out.len(), n);
-        debug_assert_eq!(truncated_out.len(), n);
+        if actions.len() != n * 2
+            || obs_out.len() != n * MICRO_OBS_DIM
+            || rewards_out.len() != n
+            || terminated_out.len() != n
+            || truncated_out.len() != n
+        {
+            return Err("invalid batch lengths");
+        }
+        if actions.iter().any(|a| !a.is_finite()) {
+            return Err("actions must be finite");
+        }
 
         self.arenas
             .par_iter_mut()
@@ -253,13 +378,16 @@ impl VecMicroEnv {
             .zip(rewards_out.par_iter_mut())
             .zip(terminated_out.par_iter_mut())
             .zip(truncated_out.par_iter_mut())
-            .for_each(|(((((arena, act), obs_dst), rew_dst), term_dst), trunc_dst)| {
-                let (o, r, term, trunc) = arena.step_action([act[0], act[1]]);
-                obs_dst.copy_from_slice(&o);
-                *rew_dst = r;
-                *term_dst = u8::from(term);
-                *trunc_dst = u8::from(trunc);
-            });
+            .for_each(
+                |(((((arena, act), obs_dst), rew_dst), term_dst), trunc_dst)| {
+                    let (o, r, term, trunc) = arena.step_action([act[0], act[1]]);
+                    obs_dst.copy_from_slice(&o);
+                    *rew_dst = r;
+                    *term_dst = u8::from(term);
+                    *trunc_dst = u8::from(trunc);
+                },
+            );
+        Ok(())
     }
 
     pub fn record_bc_dataset(&mut self, steps_per_env: usize) -> Vec<BcTransition> {
