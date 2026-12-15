@@ -338,7 +338,17 @@ impl WmsState {
             pending_task_ids: Vec::new(),
             active_task_by_forklift: vec![TaskId::INVALID; world.fleet_spawns.len()],
             charger_reserved_by: vec![ForkliftId::INVALID; world.chargers.len()],
-            parking_reserved_by: vec![ForkliftId::INVALID; world.parking_bays.len()],
+            parking_reserved_by: world
+                .parking_bays
+                .iter()
+                .map(|pb| {
+                    world
+                        .fleet_spawns
+                        .iter()
+                        .position(|s| s.spawn_pose.position().distance(pb.pose.position()) < 0.5)
+                        .map_or(ForkliftId::INVALID, |i| ForkliftId::new(i as u32))
+                })
+                .collect(),
             slot_index: SlotFreeIndex::from_world(world),
             outbound_centroid,
             dock_by_name,
