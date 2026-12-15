@@ -1,0 +1,149 @@
+use ovo_schema::compiler::compile_layout;
+use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
+use ovo_sim::engine::SimConfig;
+use ovo_sim::kpi::KpiSnapshot;
+use ovo_sim::micro_env::{CurriculumStage, VecMicroEnv};
+use ovo_sim::nn::{
+    Activation, DISPATCH_FEAT_DIM, DenseLayer, MICRO_OBS_DIM, MlpModel, NeuralDispatcher,
+    NeuralPilot, NeuralSlotter, SLOT_FEAT_DIM,
+};
+use ovo_sim::replay::ReplayRecorder;
+use ovo_sim::simulation::WarehouseSimulation;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[test]
+fn pure_rust_mlp_inference_and_neural_hot_swap() {
+    let pilot_model = MlpModel::new(
+        "micro_driver_v1",
+        1,
+        vec![
+            DenseLayer::zeros(MICRO_OBS_DIM, 128, Activation::Tanh),
+            DenseLayer::zeros(128, 128, Activation::Tanh),
+            DenseLayer::zeros(128, 2, Activation::Tanh),
+        ],
+    );
+    let slot_model = MlpModel::new(
+        "slotter_v1",
+        1,
+        vec![
+            DenseLayer::zeros(SLOT_FEAT_DIM, 64, Activation::Relu),
+            DenseLayer::zeros(64, 1, Activation::Linear),
+        ],
+    );
+    let disp_model = MlpModel::new(
+        "dispatcher_v1",
+        1,
+        vec![
+            DenseLayer::zeros(DISPATCH_FEAT_DIM, 64, Activation::Relu),
+            DenseLayer::zeros(64, 1, Activation::Linear),
+        ],
+    );
+
+    let obs = [0.25f32; MICRO_OBS_DIM];
+    let mut out = [0.0f32; 2];
+    let t0 = Instant::now();
+    for _ in 0..10_000 {
+        pilot_model.forward_stack::<256>(&obs, &mut out);
+    }
+    let us_per_inf = t0.elapsed().as_secs_f64() * 1e6 / 10_000.0;
+    assert!(out[0].is_finite() && out[1].is_finite());
+
+    let bytes = pilot_model.to_bytes();
+    let roundtrip = MlpModel::from_bytes(&bytes).unwrap();
+    assert_eq!(roundtrip.version, 1);
+
+    let cfg = MegaWarehouseConfig {
+        width_m: 70.0,
+        depth_m: 50.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: 10,
+        inbound_docks: 2,
+        outbound_docks: 2,
+        charger_count: 4,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    let mut sim = WarehouseSimulation::new(world, SimConfig::default());
+    sim.swap_pilot(Box::new(NeuralPilot::new(pilot_model)));
+    sim.swap_slotter(Box::new(NeuralSlotter { scorer: slot_model }));
+    sim.swap_dispatcher(Box::new(NeuralDispatcher { scorer: disp_model }));
+    for _ in 0..20 {
+        sim.step();
+    }
+    let kpi = KpiSnapshot::collect(&sim);
+    assert_eq!(kpi.tick, 20);
+    eprintln!("MLP [52->128->128->2] inference: {:.2} us/call", us_per_inf);
+}
+
+#[test]
+fn vec_micro_env_throughput_and_bc_dataset_recording() {
+    let n_envs = 128usize;
+    let mut vec_env = VecMicroEnv::new(n_envs, 7, CurriculumStage::StraightInsertion, 4.2, false);
+    let mut obs = vec![0.0f32; n_envs * MICRO_OBS_DIM];
+    let mut rew = vec![0.0f32; n_envs];
+    let mut term = vec![0u8; n_envs];
+    let mut trunc = vec![0u8; n_envs];
+    let actions = vec![0.4f32; n_envs * 2];
+
+    vec_env.reset_all(&mut obs);
+    let steps = 200usize;
+    let t0 = Instant::now();
+    for _ in 0..steps {
+        vec_env.step_batch(&actions, &mut obs, &mut rew, &mut term, &mut trunc);
+    }
+    let dt_s = t0.elapsed().as_secs_f64();
+    let sps = (n_envs * steps) as f64 / dt_s;
+
+    let mut small_env = VecMicroEnv::new(4, 11, CurriculumStage::AngledAlignment, 4.2, true);
+    let bc = small_env.record_bc_dataset(50);
+    assert_eq!(bc.len(), 200);
+    assert!(bc.iter().all(|t| t.action[0].is_finite() && t.action[1].is_finite()));
+
+    eprintln!(
+        "VecMicroEnv (128 envs): {:.0} env-steps/sec ({:.2} ms for {} steps)",
+        sps,
+        dt_s * 1000.0,
+        n_envs * steps
+    );
+}
+
+#[test]
+fn replay_recorder_fits_8_hour_200_bot_shift_under_50mb() {
+    let cfg = MegaWarehouseConfig {
+        width_m: 140.0,
+        depth_m: 90.0,
+        aisle_width_m: 4.1,
+        levels: 4,
+        forklift_count: 200,
+        inbound_docks: 6,
+        outbound_docks: 6,
+        charger_count: 20,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    let mut sim = WarehouseSimulation::new(world, SimConfig::default());
+    let mut rec = ReplayRecorder::new(200);
+
+    for kf in 0..2880u64 {
+        let tick = kf * 200;
+        sim.engine.forklifts.x[0] = 5.0 + (kf as f32) * 0.01;
+        rec.record_tick(tick, &sim.engine.forklifts);
+    }
+
+    let mb = rec.memory_bytes() as f64 / (1024.0 * 1024.0);
+    assert!(mb < 50.0, "expected < 50 MB for 8h replay, got {:.2} MB", mb);
+
+    let t0 = Instant::now();
+    let (kf_tick, frames) = rec.decode_keyframe_at_or_before(300_123).unwrap();
+    let seek_us = t0.elapsed().as_secs_f64() * 1e6;
+    assert_eq!(kf_tick, 300_000);
+    assert_eq!(frames.len(), 200);
+    eprintln!(
+        "8h Replay (200 bots, 2880 LZ4 keyframes): {:.2} MB, seek decode: {:.1} us",
+        mb, seek_us
+    );
+}

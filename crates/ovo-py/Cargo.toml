@@ -1,0 +1,15 @@
+[package]
+name = "ovo-py"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "ovo_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+numpy = "0.23"
+ovo-schema = { path = "../ovo-schema" }
+ovo-sim = { path = "../ovo-sim" }
+pyo3 = { version = "0.23", features = ["extension-module"] }
