@@ -1,5 +1,4 @@
 /target
-/Cargo.lock
 /.venv
 /python/.venv
 __pycache__/
@@ -9,4 +8,3 @@ __pycache__/
 .DS_Store
 
 /crates/ovo-py/target
-/crates/ovo-py/Cargo.lock
