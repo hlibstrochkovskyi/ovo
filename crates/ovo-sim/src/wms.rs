@@ -31,6 +31,7 @@ pub enum TaskStatus {
     DroppingOff = 4,
     Completed = 5,
     Cancelled = 6,
+    AwaitingShipment = 7,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -535,6 +536,7 @@ impl WmsState {
                         return CommandAck::RejectedUnavailable;
                     };
                     if rec.location != PalletLocation::InSlot
+                        || rec.reserved_by_task.is_valid()
                         || !rec.holder_slot.is_valid()
                         || slots.occupancy[rec.holder_slot.index()] != SlotOccupancy::Occupied
                     {
@@ -599,6 +601,7 @@ impl WmsState {
                     return CommandAck::RejectedUnavailable;
                 };
                 if rec.location != PalletLocation::InSlot
+                    || rec.reserved_by_task.is_valid()
                     || !rec.holder_slot.is_valid()
                     || slots.occupancy[rec.holder_slot.index()] != SlotOccupancy::Occupied
                 {
@@ -911,9 +914,68 @@ impl WmsState {
         }
     }
 
+    pub(crate) fn handoff_shipment(
+        &mut self,
+        slots: &mut SlotStateSoA,
+        pallets: &PalletStore,
+        forklift: ForkliftId,
+    ) -> Option<TaskId> {
+        let tid = *self.active_task_by_forklift.get(forklift.index())?;
+        let task = self.tasks.get_mut(tid.index())?;
+        let pallet = pallets.get(task.pallet_id)?;
+        let slot = task.target_slot;
+        if task.kind != TaskKind::Retrieve
+            || task.assigned_forklift != forklift
+            || pallet.location != PalletLocation::InSlot
+            || pallet.holder_slot != slot
+            || pallet.reserved_by_task != tid
+            || slots.pallet_id[slot.index()] != task.pallet_id
+            || !slots.reserve_outbound(slot, tid)
+        {
+            return None;
+        }
+        task.status = TaskStatus::AwaitingShipment;
+        self.active_task_by_forklift[forklift.index()] = TaskId::INVALID;
+        Some(tid)
+    }
+
+    pub(crate) fn finish_shipment(
+        &mut self,
+        slots: &mut SlotStateSoA,
+        pallets: &mut PalletStore,
+        tid: TaskId,
+        tick: u64,
+    ) -> bool {
+        let task = &mut self.tasks[tid.index()];
+        let slot = task.target_slot;
+        let Some(pallet) = pallets.get_mut(task.pallet_id) else {
+            return false;
+        };
+        if task.status != TaskStatus::AwaitingShipment
+            || slots.occupancy[slot.index()] != SlotOccupancy::ReservedOutbound
+            || slots.reserved_by_task[slot.index()] != tid
+            || slots.pallet_id[slot.index()] != task.pallet_id
+            || pallet.location != PalletLocation::InSlot
+            || pallet.holder_slot != slot
+            || pallet.reserved_by_task != tid
+        {
+            return false;
+        }
+        slots.commit_pick(slot);
+        pallet.location = PalletLocation::Shipped;
+        pallet.holder_slot = SlotId::INVALID;
+        pallet.reserved_by_task = TaskId::INVALID;
+        task.status = TaskStatus::Completed;
+        task.completed_tick = tick;
+        self.completed_orders += 1;
+        self.total_order_cycle_ticks += tick.saturating_sub(task.created_tick);
+        self.late_orders += u64::from(tick > task.deadline_tick);
+        true
+    }
+
     pub fn complete_active_task(
         &mut self,
-        world: &CompiledWorld,
+        _world: &CompiledWorld,
         slots: &mut SlotStateSoA,
         pallets: &mut PalletStore,
         forklift: ForkliftId,
@@ -921,6 +983,12 @@ impl WmsState {
     ) {
         let tid = self.active_task_by_forklift[forklift.index()];
         if !tid.is_valid() {
+            return;
+        }
+        if self.tasks[tid.index()].kind == TaskKind::Retrieve {
+            if let Some(tid) = self.handoff_shipment(slots, pallets, forklift) {
+                self.finish_shipment(slots, pallets, tid, tick);
+            }
             return;
         }
         let t = &mut self.tasks[tid.index()];
@@ -937,25 +1005,7 @@ impl WmsState {
                     self.slot_index.mark_occupied(t.target_slot, t.sku_id);
                 }
             }
-            TaskKind::Retrieve => {
-                self.completed_orders += 1;
-                self.total_order_cycle_ticks += tick.saturating_sub(t.created_tick);
-                if tick > t.deadline_tick {
-                    self.late_orders += 1;
-                }
-                if t.target_slot.is_valid()
-                    && matches!(
-                        world.slots.access_kind[t.target_slot.index()],
-                        SlotAccessKind::DockOutbound | SlotAccessKind::ConveyorOut
-                    )
-                {
-                    let pid = slots.commit_pick(t.target_slot);
-                    if let Some(rec) = pallets.get_mut(pid) {
-                        rec.location = PalletLocation::Shipped;
-                        rec.holder_slot = SlotId::INVALID;
-                    }
-                }
-            }
+            TaskKind::Retrieve => unreachable!(),
             TaskKind::Relocate => {
                 self.completed_relocations += 1;
                 if t.target_slot.is_valid() {

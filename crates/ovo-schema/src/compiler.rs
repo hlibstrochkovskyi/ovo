@@ -2257,7 +2257,10 @@ fn validate_spec_preflight(spec: &LayoutSpec) -> Result<(), SchemaError> {
             return Err(SchemaError::DuplicateId(d.id.clone()));
         }
         check_pos("dock.slot_pitch_m", d.slot_pitch_m)?;
-        check_pos("dock.throughput_pallets_per_hr", d.throughput_pallets_per_hr)?;
+        check_pos(
+            "dock.throughput_pallets_per_hr",
+            d.throughput_pallets_per_hr,
+        )?;
         if d.slot_count == 0 {
             return Err(SchemaError::InvalidDimension("dock.slot_count", 0.0));
         }

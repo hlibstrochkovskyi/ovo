@@ -43,6 +43,7 @@ fn split_shift_matches_uninterrupted_run() {
 #[test]
 fn demand_arrives_while_agents_are_busy_and_stops_at_zero_rate() {
     let mut sim = school();
+    sim.dock_queue_capacity = 0;
     let metrics = run(&mut sim, 3.0, 36000.0);
     assert_eq!(metrics.demand_arrivals, 30);
     assert_eq!(metrics.rejected_arrivals, 29);
@@ -166,4 +167,83 @@ fn arrival_wakes_a_capable_forklift_in_a_mixed_fleet() {
         .find(|t| t.pallet_id.is_valid())
         .unwrap();
     assert_eq!(delivery.assigned_forklift.index(), 1);
+}
+
+#[test]
+fn inbound_queue_has_finite_capacity_and_preserves_arrival_times() {
+    use ovo_sim::wms::TaskKind;
+    let mut sim = school();
+    sim.dock_queue_capacity = 2;
+    let burst = run(&mut sim, 4.0, 3600.0);
+    assert_eq!(
+        (
+            burst.in_progress,
+            burst.waiting_arrivals,
+            burst.rejected_arrivals
+        ),
+        (1, 2, 1)
+    );
+    assert_eq!(burst.docks[0].queue_full, 1);
+    assert_eq!(sim.pallets.records.len(), 1);
+    assert_eq!(run(&mut sim, 56.0, 0.0).docks[0].admitted, 1);
+    let next = run(&mut sim, 0.1, 0.0);
+    assert_eq!(next.docks[0].admitted, 2);
+    assert_eq!(next.docks[0].total_wait_s, 59.0);
+    let done = run(&mut sim, 120.0, 0.0);
+    assert_eq!(done.completed_putaways, 3);
+    assert_eq!(done.waiting_arrivals, 0);
+    assert_eq!(done.docks[0].total_wait_s, 177.0);
+    let created: Vec<_> = sim
+        .wms
+        .tasks
+        .iter()
+        .filter(|t| t.kind == TaskKind::Putaway)
+        .map(|t| t.created_tick)
+        .collect();
+    assert_eq!(created, [0, 20, 40]);
+    assert_eq!(sim.pallets.records[2].created_tick, 2400);
+}
+
+#[test]
+fn outbound_service_owns_the_pallet_until_shipment_and_releases_the_forklift() {
+    use ovo_schema::spec::DockKind;
+    use ovo_sim::state::{PalletLocation, SlotOccupancy};
+    use ovo_sim::wms::TaskStatus;
+    let mut spec = driving_school_spec(4.2);
+    spec.docks[0].kind = DockKind::Outbound;
+    spec.docks[0].throughput_pallets_per_hr = 6.0;
+    let world = Arc::new(compile_layout(&spec).unwrap());
+    let mut sim = SurrogateEngine::new(world, 42, 0.9, 1);
+    let burst = sim.run_shift(2.0, 3600.0, 1, &HeuristicDispatcher, &AbcCongestionSlotter);
+    assert_eq!(burst.waiting_arrivals, 1);
+    let before = run(&mut sim, 500.0, 0.0);
+    assert_eq!(before.completed_orders, 0);
+    let task = sim.wms.tasks[0];
+    assert_eq!(task.status, TaskStatus::AwaitingShipment);
+    assert_ne!(sim.wms.active_task_by_forklift[0], task.id);
+    assert_eq!(
+        sim.slots.occupancy[task.target_slot.index()],
+        SlotOccupancy::ReservedOutbound
+    );
+    assert_eq!(
+        sim.slots.reserved_by_task[task.target_slot.index()],
+        task.id
+    );
+    let after = run(&mut sim, 250.0, 0.0);
+    assert_eq!(after.completed_orders, 1);
+    assert_eq!(after.late_orders, 1);
+    assert_eq!(after.waiting_arrivals, 0);
+    assert!(after.avg_order_cycle_s >= 600.0);
+    assert_eq!(
+        sim.pallets.get(task.pallet_id).unwrap().location,
+        PalletLocation::Shipped
+    );
+    let done = run(&mut sim, 800.0, 0.0);
+    assert_eq!(done.completed_orders, 2);
+    assert_eq!(done.in_progress, 0);
+    assert_eq!(done.late_orders, 2);
+    assert_eq!(
+        sim.slots.occupancy[task.target_slot.index()],
+        SlotOccupancy::Empty
+    );
 }

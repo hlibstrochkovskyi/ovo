@@ -1,12 +1,15 @@
+mod docks;
 use crate::rng::DeterministicRng;
 use crate::state::{PalletLocation, PalletStore, SlotOccupancy, SlotStateSoA};
 use crate::traffic::TrafficCoordinator;
 use crate::traits::{
     DispatchAction, DispatchCandidateFeatures, Dispatcher, SlotCandidateFeatures, Slotter,
 };
-use crate::wms::{CommandAck, TaskKind, TaskStatus, WmsState};
-use ovo_schema::ids::{ForkliftId, NodeId, SlotId};
-use ovo_schema::spec::{DockKind, VelocityClass, WmsCommand};
+use crate::wms::{TaskKind, TaskStatus, WmsState};
+pub use docks::DockMetrics;
+use docks::DockQueue;
+use ovo_schema::ids::{DockId, ForkliftId, NodeId, SlotId};
+
 use ovo_schema::world::CompiledWorld;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -19,6 +22,7 @@ enum EventKind {
     RetryRoute,
     Arrived(Leg),
     RetryTransfer,
+    RetryHandoff,
     FinishedCharge,
 }
 
@@ -32,11 +36,17 @@ struct Leg {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum Event {
+    Agent(ForkliftId, EventKind),
+    Admit(DockId),
+    Ship(DockId),
+}
+
+#[derive(Clone, Copy, Debug)]
 struct SurrogateEvent {
     time_s: f64,
     seq: u64,
-    forklift: ForkliftId,
-    kind: EventKind,
+    event: Event,
 }
 
 impl PartialEq for SurrogateEvent {
@@ -60,11 +70,15 @@ impl PartialOrd for SurrogateEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SurrogateShiftMetrics {
     pub simulated_hours: f64,
     pub demand_arrivals: u64,
     pub rejected_arrivals: u64,
+    pub waiting_arrivals: u64,
+    pub in_progress: u64,
+    pub no_dock: u64,
+    pub docks: Vec<DockMetrics>,
     pub route_failures: u64,
     pub transfer_failures: u64,
     pub completed_orders: u64,
@@ -100,14 +114,17 @@ pub struct SurrogateEngine {
     demand_start_s: f64,
     arrivals_at_rate: u64,
     demand_arrivals: u64,
-    rejected_arrivals: u64,
+    pub dock_queue_capacity: usize,
+    docks: Vec<DockQueue>,
+    inbound: Vec<DockId>,
+    outbound: Vec<DockId>,
+    no_dock: u64,
     route_failures: u64,
     transfer_failures: u64,
     last_prune_s: f64,
     event_seq: u64,
     heap: BinaryHeap<SurrogateEvent>,
     rng: DeterministicRng,
-    next_cmd_id: u64,
     idle_pool: Vec<ForkliftId>,
     slot_scratch: Vec<SlotCandidateFeatures>,
     dispatch_scratch: Vec<DispatchCandidateFeatures>,
@@ -151,11 +168,16 @@ impl SurrogateEngine {
             heap.push(SurrogateEvent {
                 time_s: (i as f64) * 0.05,
                 seq: i as u64,
-                forklift: ForkliftId::new(i as u32),
-                kind: EventKind::AgentIdle,
+                event: Event::Agent(ForkliftId::new(i as u32), EventKind::AgentIdle),
             });
         }
 
+        let docks: Vec<_> = world.docks.iter().map(DockQueue::new).collect();
+        let (inbound, outbound) = world
+            .docks
+            .iter()
+            .map(|d| d.id)
+            .partition(|id| docks[id.index()].metrics.inbound);
         Self {
             world,
             slots,
@@ -177,14 +199,17 @@ impl SurrogateEngine {
             demand_start_s: 0.0,
             arrivals_at_rate: 0,
             demand_arrivals: 0,
-            rejected_arrivals: 0,
+            dock_queue_capacity: 64,
+            docks,
+            inbound,
+            outbound,
+            no_dock: 0,
             route_failures: 0,
             transfer_failures: 0,
             last_prune_s: 0.0,
             event_seq: n as u64,
             heap,
-            rng,
-            next_cmd_id: 1,
+            rng: DeterministicRng::from_key(seed, 78, 0),
             idle_pool: Vec::with_capacity(n),
             slot_scratch: Vec::with_capacity(64),
             dispatch_scratch: Vec::with_capacity(64),
@@ -192,12 +217,15 @@ impl SurrogateEngine {
     }
 
     fn push_event(&mut self, time_s: f64, forklift: ForkliftId, kind: EventKind) {
+        self.schedule(time_s, Event::Agent(forklift, kind));
+    }
+
+    fn schedule(&mut self, time_s: f64, event: Event) {
         self.event_seq += 1;
         self.heap.push(SurrogateEvent {
             time_s,
             seq: self.event_seq,
-            forklift,
-            kind,
+            event,
         });
     }
 
@@ -209,21 +237,6 @@ impl SurrogateEngine {
         dispatcher: &dyn Dispatcher,
         slotter: &dyn Slotter,
     ) -> SurrogateShiftMetrics {
-        let inbound_docks: Vec<String> = self
-            .world
-            .docks
-            .iter()
-            .filter(|d| matches!(d.kind, DockKind::Inbound | DockKind::AutoConveyorIn))
-            .map(|d| d.spec_id.clone())
-            .collect();
-        let outbound_docks: Vec<String> = self
-            .world
-            .docks
-            .iter()
-            .filter(|d| matches!(d.kind, DockKind::Outbound | DockKind::AutoConveyorOut))
-            .map(|d| d.spec_id.clone())
-            .collect();
-
         let order_interval_s = if orders_per_hour.is_finite() && orders_per_hour > 0.0 {
             3600.0 / orders_per_hour
         } else {
@@ -242,8 +255,8 @@ impl SurrogateEngine {
                 } else {
                     f64::INFINITY
                 };
-                let agent_s = self.heap.peek().map_or(f64::INFINITY, |e| e.time_s);
-                let next_s = demand_s.min(agent_s);
+                let event_s = self.heap.peek().map_or(f64::INFINITY, |e| e.time_s);
+                let next_s = demand_s.min(event_s);
                 if next_s >= end_s {
                     break;
                 }
@@ -253,24 +266,16 @@ impl SurrogateEngine {
                     self.traffic.prune_expired(self.now_s as f32);
                     self.last_prune_s = self.now_s;
                 }
-                if demand_s <= agent_s {
+                if demand_s < event_s || (demand_s == event_s && self.now_s == 0.0) {
                     self.arrivals_at_rate += 1;
                     self.demand_arrivals += 1;
-                    if self.wms.pending_task_ids.len() >= 400
-                        || !self.submit_arrival(
-                            &inbound_docks,
-                            &outbound_docks,
-                            sku_count.max(1),
-                            slotter,
-                        )
-                    {
-                        self.rejected_arrivals += 1;
-                    } else {
-                        self.wake_for_pending_work();
-                    }
+                    self.arrive(sku_count.max(1), slotter);
                 } else {
-                    let event = self.heap.pop().unwrap();
-                    self.handle_event(event, dispatcher);
+                    match self.heap.pop().unwrap().event {
+                        Event::Agent(agent, kind) => self.handle_event(agent, kind, dispatcher),
+                        Event::Admit(dock) => self.admit(dock, slotter),
+                        Event::Ship(dock) => self.ship(dock, slotter),
+                    }
                 }
             }
             self.now_s = end_s;
@@ -287,10 +292,15 @@ impl SurrogateEngine {
             0.0
         };
 
+        let docks: Vec<_> = self.docks.iter().map(|d| d.snapshot(self.now_s)).collect();
         SurrogateShiftMetrics {
             simulated_hours: self.now_s / 3600.0,
             demand_arrivals: self.demand_arrivals,
-            rejected_arrivals: self.rejected_arrivals,
+            rejected_arrivals: self.no_dock + docks.iter().map(DockMetrics::rejected).sum::<u64>(),
+            waiting_arrivals: docks.iter().map(|d| d.waiting as u64).sum(),
+            in_progress: docks.iter().map(|d| d.admitted - d.completed).sum(),
+            no_dock: self.no_dock,
+            docks,
             route_failures: self.route_failures,
             transfer_failures: self.transfer_failures,
             completed_orders: self.wms.completed_orders,
@@ -321,66 +331,10 @@ impl SurrogateEngine {
         }
     }
 
-    fn submit_arrival(
-        &mut self,
-        inbound: &[String],
-        outbound: &[String],
-        skus: u32,
-        slotter: &dyn Slotter,
-    ) -> bool {
+    fn handle_event(&mut self, agent: ForkliftId, kind: EventKind, dispatcher: &dyn Dispatcher) {
+        let fi = agent.index();
         let tick = (self.now_s * 20.0) as u64;
-        let sku = 1 + self.rng.next_u32() % skus;
-        let command_id = self.next_cmd_id;
-        self.next_cmd_id += 1;
-        let cmd = if !inbound.is_empty() && (outbound.is_empty() || self.rng.next_f32() < 0.5) {
-            let velocity_class = if sku <= skus / 5 {
-                VelocityClass::A
-            } else if sku <= skus / 2 {
-                VelocityClass::B
-            } else {
-                VelocityClass::C
-            };
-            WmsCommand::Putaway {
-                command_id,
-                sku_id: sku,
-                pallet_spec_id: self.world.pallets[0].id.clone(),
-                mass_kg: self.rng.range_f32(300.0, 1100.0),
-                velocity_class,
-                source_dock_id: inbound[self.rng.range_usize(inbound.len())].clone(),
-                target_address: None,
-            }
-        } else if !outbound.is_empty() {
-            WmsCommand::Retrieve {
-                command_id,
-                sku_id: sku,
-                pallet_id: None,
-                target_dock_id: outbound[self.rng.range_usize(outbound.len())].clone(),
-                sequence_index: command_id as u32,
-                deadline_tick: tick + 7200,
-            }
-        } else {
-            return false;
-        };
-        matches!(
-            self.wms.submit_command(
-                &self.world,
-                &mut self.slots,
-                &mut self.pallets,
-                slotter,
-                &self.traffic.aisle_congestion,
-                &cmd,
-                tick,
-                &mut self.slot_scratch,
-            ),
-            CommandAck::Accepted(_)
-        )
-    }
-
-    fn handle_event(&mut self, ev: SurrogateEvent, dispatcher: &dyn Dispatcher) {
-        let fi = ev.forklift.index();
-        let tick = (self.now_s * 20.0) as u64;
-        let agent = ev.forklift;
-        match ev.kind {
+        match kind {
             EventKind::AgentIdle => {
                 let cur_node = self.agent_nodes[fi];
                 let pos = self.world.topology.nodes[cur_node.index()].pos;
@@ -398,7 +352,7 @@ impl SurrogateEngine {
                 let dec = dispatcher.select_action(
                     &self.world,
                     &self.wms,
-                    ev.forklift,
+                    agent,
                     self.agent_soc[fi],
                     &self.dispatch_scratch,
                 );
@@ -459,6 +413,7 @@ impl SurrogateEngine {
                 }
             }
             EventKind::RetryTransfer => self.transfer(agent),
+            EventKind::RetryHandoff => self.unload(agent),
             EventKind::FinishedCharge => {
                 self.agent_soc[fi] = self.wms.charge_release_soc;
                 self.finish_task(agent);
@@ -603,6 +558,10 @@ impl SurrogateEngine {
             pallet.holder_forklift = agent;
             self.wms.tasks[tid.index()].status = TaskStatus::InTransitLoaded;
             self.start_leg(agent);
+            if task.kind == TaskKind::Putaway {
+                let dock = self.world.slots.dock_id[src.index()];
+                self.schedule(self.now_s, Event::Admit(dock));
+            }
         } else {
             pallet.location = PalletLocation::InSlot;
             pallet.holder_slot = dst;
@@ -611,7 +570,15 @@ impl SurrogateEngine {
                 self.world.slots.pos_z[src.index()] + self.world.slots.pos_z[dst.index()],
             );
             self.lift_count += 1;
-            self.finish_task(agent);
+            if task.kind == TaskKind::Retrieve {
+                self.unload(agent);
+            } else {
+                if task.kind == TaskKind::Putaway {
+                    let dock = self.world.slots.dock_id[src.index()];
+                    self.docks[dock.index()].metrics.completed += 1;
+                }
+                self.finish_task(agent);
+            }
         }
     }
 

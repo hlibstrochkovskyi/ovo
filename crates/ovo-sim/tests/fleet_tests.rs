@@ -217,11 +217,41 @@ fn mode_b_surrogate_runs_8_hour_mega_shift_fast() {
         metrics.route_failures,
         metrics.transfer_failures
     );
+    for inbound in [true, false] {
+        let docks: Vec<_> = metrics
+            .docks
+            .iter()
+            .filter(|d| d.inbound == inbound)
+            .collect();
+        eprintln!(
+            "inbound={inbound} arrivals={} admitted={} completed={} waiting={} queue_full={} unavailable={} invalid={}",
+            docks.iter().map(|d| d.arrivals).sum::<u64>(),
+            docks.iter().map(|d| d.admitted).sum::<u64>(),
+            docks.iter().map(|d| d.completed).sum::<u64>(),
+            docks.iter().map(|d| d.waiting).sum::<usize>(),
+            docks.iter().map(|d| d.queue_full).sum::<u64>(),
+            docks.iter().map(|d| d.unavailable).sum::<u64>(),
+            docks.iter().map(|d| d.invalid).sum::<u64>()
+        );
+        for d in docks {
+            assert_eq!(d.arrivals, d.admitted + d.waiting as u64 + d.rejected());
+            assert!(d.completed <= 45 * 8);
+            assert!(d.peak_waiting <= sur.dock_queue_capacity);
+        }
+    }
     assert_eq!(metrics.demand_arrivals, 19_200);
+    assert_eq!(
+        metrics.demand_arrivals,
+        metrics.rejected_arrivals
+            + metrics.waiting_arrivals
+            + metrics.in_progress
+            + metrics.completed_orders
+            + metrics.completed_putaways
+    );
     assert_eq!(metrics.transfer_failures, 0);
     assert!(metrics.completed_orders + metrics.completed_putaways > 2000);
     assert_eq!(
-        metrics.demand_arrivals - metrics.rejected_arrivals,
+        metrics.demand_arrivals - metrics.rejected_arrivals - metrics.waiting_arrivals,
         metrics.completed_orders
             + metrics.completed_putaways
             + sur
