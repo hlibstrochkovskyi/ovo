@@ -1002,9 +1002,9 @@ impl WmsState {
             {
                 continue;
             }
-            let vel = if sku_id * 5 <= skus {
+            let vel = if sku_id <= skus / 5 {
                 VelocityClass::A
-            } else if sku_id * 2 <= skus {
+            } else if sku_id <= skus / 2 {
                 VelocityClass::B
             } else {
                 VelocityClass::C

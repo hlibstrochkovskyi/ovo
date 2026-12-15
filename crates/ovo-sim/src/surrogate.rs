@@ -55,6 +55,8 @@ impl PartialOrd for SurrogateEvent {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct SurrogateShiftMetrics {
     pub simulated_hours: f64,
+    pub demand_arrivals: u64,
+    pub rejected_arrivals: u64,
     pub completed_orders: u64,
     pub completed_putaways: u64,
     pub late_orders: u64,
@@ -84,6 +86,12 @@ pub struct SurrogateEngine {
     pub lift_count: u64,
     pub total_charge_sessions: u64,
     pub events_processed: u64,
+    demand_interval_s: f64,
+    demand_start_s: f64,
+    arrivals_at_rate: u64,
+    demand_arrivals: u64,
+    rejected_arrivals: u64,
+    last_prune_s: f64,
     event_seq: u64,
     heap: BinaryHeap<SurrogateEvent>,
     rng: DeterministicRng,
@@ -153,6 +161,12 @@ impl SurrogateEngine {
             lift_count: 0,
             total_charge_sessions: 0,
             events_processed: 0,
+            demand_interval_s: f64::INFINITY,
+            demand_start_s: 0.0,
+            arrivals_at_rate: 0,
+            demand_arrivals: 0,
+            rejected_arrivals: 0,
+            last_prune_s: 0.0,
             event_seq: n as u64,
             heap,
             rng,
@@ -201,124 +215,51 @@ impl SurrogateEngine {
         } else {
             f64::INFINITY
         };
-        let mut next_order_s = if order_interval_s.is_finite() {
-            0.0f64
-        } else {
-            f64::INFINITY
-        };
-        let mut last_prune_s = 0.0f64;
-        let skus = sku_count.max(1);
-
-        while let Some(ev) = self.heap.pop() {
-            if ev.time_s > duration_s {
-                break;
+        let end_s = self.now_s + duration_s;
+        if duration_s > 0.0 && end_s.is_finite() {
+            if order_interval_s != self.demand_interval_s {
+                self.demand_interval_s = order_interval_s;
+                self.demand_start_s = self.now_s;
+                self.arrivals_at_rate = 0;
             }
-            self.now_s = ev.time_s;
-            self.events_processed += 1;
-
-            if self.now_s - last_prune_s >= 15.0 {
-                self.traffic.prune_expired(self.now_s as f32);
-                last_prune_s = self.now_s;
-            }
-
-            while next_order_s <= self.now_s && self.wms.pending_task_ids.len() < 400 {
-                let tick = (next_order_s * 20.0) as u64;
-                if self.rng.next_f32() < 0.5 && !inbound_docks.is_empty() {
-                    let d_idx = self.rng.range_usize(inbound_docks.len());
-                    let sku = 1 + (self.rng.next_u32() % skus);
-                    let vel = if sku * 5 <= skus {
-                        VelocityClass::A
-                    } else if sku * 2 <= skus {
-                        VelocityClass::B
-                    } else {
-                        VelocityClass::C
-                    };
-                    let cmd = WmsCommand::Putaway {
-                        command_id: self.next_cmd_id,
-                        sku_id: sku,
-                        pallet_spec_id: self.world.pallets[0].id.clone(),
-                        mass_kg: self.rng.range_f32(300.0, 1100.0),
-                        velocity_class: vel,
-                        source_dock_id: inbound_docks[d_idx].clone(),
-                        target_address: None,
-                    };
-                    self.next_cmd_id += 1;
-                    let _ = self.wms.submit_command(
-                        &self.world,
-                        &mut self.slots,
-                        &mut self.pallets,
-                        slotter,
-                        &self.traffic.aisle_congestion,
-                        &cmd,
-                        tick,
-                        &mut self.slot_scratch,
-                    );
-                } else if !outbound_docks.is_empty() {
-                    let d_idx = self.rng.range_usize(outbound_docks.len());
-                    let sku = 1 + (self.rng.next_u32() % skus);
-                    let cmd = WmsCommand::Retrieve {
-                        command_id: self.next_cmd_id,
-                        sku_id: sku,
-                        pallet_id: None,
-                        target_dock_id: outbound_docks[d_idx].clone(),
-                        sequence_index: self.next_cmd_id as u32,
-                        deadline_tick: tick + 7200,
-                    };
-                    self.next_cmd_id += 1;
-                    let ack = self.wms.submit_command(
-                        &self.world,
-                        &mut self.slots,
-                        &mut self.pallets,
-                        slotter,
-                        &self.traffic.aisle_congestion,
-                        &cmd,
-                        tick,
-                        &mut self.slot_scratch,
-                    );
-                    if ack == CommandAck::RejectedUnavailable && !inbound_docks.is_empty() {
-                        let di = self.rng.range_usize(inbound_docks.len());
-                        let fallback = WmsCommand::Putaway {
-                            command_id: self.next_cmd_id,
-                            sku_id: sku,
-                            pallet_spec_id: self.world.pallets[0].id.clone(),
-                            mass_kg: 650.0,
-                            velocity_class: VelocityClass::B,
-                            source_dock_id: inbound_docks[di].clone(),
-                            target_address: None,
-                        };
-                        self.next_cmd_id += 1;
-                        let _ = self.wms.submit_command(
-                            &self.world,
-                            &mut self.slots,
-                            &mut self.pallets,
-                            slotter,
-                            &self.traffic.aisle_congestion,
-                            &fallback,
-                            tick,
-                            &mut self.slot_scratch,
-                        );
-                    }
+            loop {
+                let demand_s = if order_interval_s.is_finite() {
+                    self.demand_start_s + self.arrivals_at_rate as f64 * order_interval_s
+                } else {
+                    f64::INFINITY
+                };
+                let agent_s = self.heap.peek().map_or(f64::INFINITY, |e| e.time_s);
+                let next_s = demand_s.min(agent_s);
+                if next_s >= end_s {
+                    break;
                 }
-                next_order_s += order_interval_s;
-            }
-
-            if !self.wms.pending_task_ids.is_empty() && !self.idle_pool.is_empty() {
-                let wake = self.idle_pool.len().min(self.wms.pending_task_ids.len());
-                for _ in 0..wake {
-                    if let Some(fid) = self.idle_pool.pop() {
+                self.now_s = next_s;
+                self.events_processed += 1;
+                if self.now_s - self.last_prune_s >= 15.0 {
+                    self.traffic.prune_expired(self.now_s as f32);
+                    self.last_prune_s = self.now_s;
+                }
+                if demand_s <= agent_s {
+                    self.arrivals_at_rate += 1;
+                    self.demand_arrivals += 1;
+                    if self.wms.pending_task_ids.len() >= 400
+                        || !self.submit_arrival(
+                            &inbound_docks,
+                            &outbound_docks,
+                            sku_count.max(1),
+                            slotter,
+                        )
+                    {
+                        self.rejected_arrivals += 1;
+                    } else if let Some(fid) = self.idle_pool.pop() {
                         self.push_event(self.now_s, fid, EventKind::AgentIdle);
                     }
+                } else {
+                    let event = self.heap.pop().unwrap();
+                    self.handle_event(event, dispatcher);
                 }
             }
-
-            self.handle_event(ev, dispatcher);
-
-            if self.heap.is_empty()
-                && next_order_s <= duration_s
-                && let Some(fid) = self.idle_pool.pop()
-            {
-                self.push_event(next_order_s, fid, EventKind::AgentIdle);
-            }
+            self.now_s = end_s;
         }
 
         let avg_cycle_s = if self.wms.completed_orders > 0 {
@@ -333,7 +274,9 @@ impl SurrogateEngine {
         };
 
         SurrogateShiftMetrics {
-            simulated_hours: duration_s / 3600.0,
+            simulated_hours: self.now_s / 3600.0,
+            demand_arrivals: self.demand_arrivals,
+            rejected_arrivals: self.rejected_arrivals,
             completed_orders: self.wms.completed_orders,
             completed_putaways: self.wms.completed_putaways,
             late_orders: self.wms.late_orders,
@@ -345,6 +288,61 @@ impl SurrogateEngine {
             total_charge_sessions: self.total_charge_sessions,
             total_events_processed: self.events_processed,
         }
+    }
+
+    fn submit_arrival(
+        &mut self,
+        inbound: &[String],
+        outbound: &[String],
+        skus: u32,
+        slotter: &dyn Slotter,
+    ) -> bool {
+        let tick = (self.now_s * 20.0) as u64;
+        let sku = 1 + self.rng.next_u32() % skus;
+        let command_id = self.next_cmd_id;
+        self.next_cmd_id += 1;
+        let cmd = if !inbound.is_empty() && (outbound.is_empty() || self.rng.next_f32() < 0.5) {
+            let velocity_class = if sku <= skus / 5 {
+                VelocityClass::A
+            } else if sku <= skus / 2 {
+                VelocityClass::B
+            } else {
+                VelocityClass::C
+            };
+            WmsCommand::Putaway {
+                command_id,
+                sku_id: sku,
+                pallet_spec_id: self.world.pallets[0].id.clone(),
+                mass_kg: self.rng.range_f32(300.0, 1100.0),
+                velocity_class,
+                source_dock_id: inbound[self.rng.range_usize(inbound.len())].clone(),
+                target_address: None,
+            }
+        } else if !outbound.is_empty() {
+            WmsCommand::Retrieve {
+                command_id,
+                sku_id: sku,
+                pallet_id: None,
+                target_dock_id: outbound[self.rng.range_usize(outbound.len())].clone(),
+                sequence_index: command_id as u32,
+                deadline_tick: tick + 7200,
+            }
+        } else {
+            return false;
+        };
+        matches!(
+            self.wms.submit_command(
+                &self.world,
+                &mut self.slots,
+                &mut self.pallets,
+                slotter,
+                &self.traffic.aisle_congestion,
+                &cmd,
+                tick,
+                &mut self.slot_scratch,
+            ),
+            CommandAck::Accepted(_)
+        )
     }
 
     fn handle_event(&mut self, ev: SurrogateEvent, dispatcher: &dyn Dispatcher) {
@@ -430,6 +428,10 @@ impl SurrogateEngine {
                         }
                     }
                     DispatchAction::EvacuateToParking => {
+                        if self.wms.parking_reserved_by.contains(&ev.forklift) {
+                            self.idle_pool.push(ev.forklift);
+                            return;
+                        }
                         if let Some(tid) =
                             self.wms
                                 .assign_evacuate_to_parking(&self.world, ev.forklift, pos, tick)
