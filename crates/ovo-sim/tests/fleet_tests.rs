@@ -448,3 +448,61 @@ fn dispatcher_cannot_force_an_overweight_task() {
     sim.step();
     assert_eq!(sim.wms.active_task_by_forklift[0], TaskId::new(0));
 }
+
+#[test]
+fn standing_forklift_blocks_paths_through_its_junction() {
+    use ovo_schema::topology::NodeKind;
+    let cfg = MegaWarehouseConfig {
+        width_m: 80.0,
+        depth_m: 55.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: 4,
+        inbound_docks: 3,
+        outbound_docks: 3,
+        charger_count: 6,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = compile_layout(&mega_warehouse_spec(&cfg)).unwrap();
+    let g = &world.topology;
+    let highway =
+        |id: ovo_schema::ids::NodeId| g.nodes[id.index()].kind == NodeKind::HighwayJunction;
+    let (a, j, b) = g
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::HighwayJunction)
+        .find_map(|n| {
+            let next: Vec<_> = g
+                .outgoing(n.id)
+                .iter()
+                .map(|e| g.edges[e.index()].to)
+                .filter(|&m| highway(m))
+                .collect();
+            next.iter().find_map(|&a| {
+                next.iter()
+                    .copied()
+                    .find(|&b| {
+                        let da = g.nodes[a.index()].pos - n.pos;
+                        let db = g.nodes[b.index()].pos - n.pos;
+                        da.dot(db) < -0.99 * da.norm() * db.norm()
+                    })
+                    .map(|b| (a, n.id, b))
+            })
+        })
+        .unwrap();
+    let mut traffic = TrafficCoordinator::from_world(&world);
+    let (parked, mover) = (ForkliftId::new(0), ForkliftId::new(1));
+    traffic.hold_footprint(g, parked, j);
+    let plan = traffic
+        .plan_sipp_route(&world, mover, a, b, 0.0, 3.0, 0.0)
+        .unwrap();
+    assert!(plan.nodes.contains(&j));
+    assert_eq!(plan.base_len, 1);
+    assert_eq!(traffic.waiting_on[mover.index()], parked);
+    traffic.clear_agent_reservations(parked);
+    let mut plan = plan;
+    traffic.extend_base_locks(g, mover, &mut plan);
+    assert_eq!(plan.base_len, plan.nodes.len());
+    assert!(!traffic.waiting_on[mover.index()].is_valid());
+}
