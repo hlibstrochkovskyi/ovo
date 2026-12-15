@@ -318,7 +318,7 @@ impl WarehouseSimulation {
                 let pb_pos = self.engine.world.parking_bays[task.parking_bay_id.index()]
                     .pose
                     .position();
-                if pose.position().distance(pb_pos) < 0.8 {
+                if pose.position().distance(pb_pos) < 0.25 {
                     self.engine.forklifts.status_flags[i] &= !status_flags::EVACUATING;
                     self.release_route_keep_footprint(i);
                     self.wms.complete_active_task(
@@ -604,8 +604,11 @@ impl WarehouseSimulation {
             return;
         }
         let fid = ForkliftId::new(i as u32);
+        let origin = self.traffic.take_evade_origin(fid);
         let graph = &self.engine.world.topology;
-        let Some(from) = graph.nearest_node(self.engine.forklifts.pose(i).position()) else {
+        let Some(from) =
+            origin.or_else(|| graph.nearest_node(self.engine.forklifts.pose(i).position()))
+        else {
             return;
         };
         let Some(spot) = self.traffic.escape_node(graph, fid, from) else {

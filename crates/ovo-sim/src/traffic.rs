@@ -157,6 +157,7 @@ pub struct TrafficCoordinator {
     agent_locked_groups: Vec<SmallVec<[ConflictGroupId; 8]>>,
     agent_occupied: Vec<SmallVec<[ConflictGroupId; 8]>>,
     agent_yields: Vec<u8>,
+    evade_from: Vec<NodeId>,
     resources: Vec<Resource>,
     resource_grid: HashMap<(i32, i32), Vec<u32>>,
     grid_cell_m: f32,
@@ -251,6 +252,7 @@ impl TrafficCoordinator {
             agent_locked_groups: vec![SmallVec::new(); n_agents],
             agent_occupied: vec![SmallVec::new(); n_agents],
             agent_yields: vec![0; n_agents],
+            evade_from: vec![NodeId::INVALID; n_agents],
             resources,
             resource_grid,
             grid_cell_m,
@@ -897,6 +899,15 @@ impl TrafficCoordinator {
             self.take_lock(agent, node_group);
             plan.base_len += 1;
         }
+        if plan.base_len > plan.cursor + 2 || plan.base_len >= plan.nodes.len() {
+            self.stop_waiting(agent);
+        }
+    }
+
+    pub fn take_evade_origin(&mut self, agent: ForkliftId) -> Option<NodeId> {
+        let slot = self.evade_from.get_mut(agent.index())?;
+        let node = std::mem::replace(slot, NodeId::INVALID);
+        node.is_valid().then_some(node)
     }
 
     pub fn advance_cursor(&mut self, graph: &TopologyGraph, agent: ForkliftId) {
@@ -1017,11 +1028,15 @@ impl TrafficCoordinator {
         }
 
         for &v in &yielders {
-            self.agent_yields[v.index()] += 1;
+            self.agent_yields[v.index()] = self.agent_yields[v.index()].saturating_add(1);
             self.release_ahead(&world.topology, v);
             self.deadlocks_broken += 1;
         }
         for &v in &victims {
+            self.evade_from[v.index()] = self.routes[v.index()]
+                .as_ref()
+                .and_then(|r| r.current_node())
+                .unwrap_or(NodeId::INVALID);
             self.clear_agent_reservations(v);
             self.routes[v.index()] = None;
             if let Some(y) = self.agent_yields.get_mut(v.index()) {
