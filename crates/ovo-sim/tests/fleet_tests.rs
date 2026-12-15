@@ -210,7 +210,35 @@ fn mode_b_surrogate_runs_8_hour_mega_shift_fast() {
         metrics.total_events_processed,
         metrics.avg_lift_height_m
     );
+    eprintln!(
+        "Mode B arrivals={} rejected={} route_failures={} transfer_failures={}",
+        metrics.demand_arrivals,
+        metrics.rejected_arrivals,
+        metrics.route_failures,
+        metrics.transfer_failures
+    );
+    assert_eq!(metrics.demand_arrivals, 19_200);
+    assert_eq!(metrics.transfer_failures, 0);
     assert!(metrics.completed_orders + metrics.completed_putaways > 2000);
+    assert_eq!(
+        metrics.demand_arrivals - metrics.rejected_arrivals,
+        metrics.completed_orders
+            + metrics.completed_putaways
+            + sur
+                .wms
+                .tasks
+                .iter()
+                .filter(
+                    |t| t.pallet_id.is_valid() && t.status != ovo_sim::wms::TaskStatus::Completed
+                )
+                .count() as u64
+    );
+    assert!(
+        sur.traffic
+            .group_active_lock
+            .iter()
+            .all(|holder| !holder.is_valid())
+    );
 }
 
 #[test]

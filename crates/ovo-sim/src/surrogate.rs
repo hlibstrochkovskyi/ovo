@@ -1,5 +1,5 @@
 use crate::rng::DeterministicRng;
-use crate::state::{PalletLocation, PalletStore, SlotStateSoA};
+use crate::state::{PalletLocation, PalletStore, SlotOccupancy, SlotStateSoA};
 use crate::traffic::TrafficCoordinator;
 use crate::traits::{
     DispatchAction, DispatchCandidateFeatures, Dispatcher, SlotCandidateFeatures, Slotter,
@@ -13,14 +13,22 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
+#[derive(Clone, Copy, Debug)]
 enum EventKind {
-    AgentIdle = 0,
-    ArrivedPickup = 1,
-    ArrivedDropoff = 2,
-    FinishedCharge = 3,
-    ArrivedParking = 4,
+    AgentIdle,
+    RetryRoute,
+    Arrived(Leg),
+    RetryTransfer,
+    FinishedCharge,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Leg {
+    destination: NodeId,
+    duration_s: f32,
+    distance_m: f32,
+    height_m: f32,
+    load_kg: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +65,8 @@ pub struct SurrogateShiftMetrics {
     pub simulated_hours: f64,
     pub demand_arrivals: u64,
     pub rejected_arrivals: u64,
+    pub route_failures: u64,
+    pub transfer_failures: u64,
     pub completed_orders: u64,
     pub completed_putaways: u64,
     pub late_orders: u64,
@@ -91,6 +101,8 @@ pub struct SurrogateEngine {
     arrivals_at_rate: u64,
     demand_arrivals: u64,
     rejected_arrivals: u64,
+    route_failures: u64,
+    transfer_failures: u64,
     last_prune_s: f64,
     event_seq: u64,
     heap: BinaryHeap<SurrogateEvent>,
@@ -166,6 +178,8 @@ impl SurrogateEngine {
             arrivals_at_rate: 0,
             demand_arrivals: 0,
             rejected_arrivals: 0,
+            route_failures: 0,
+            transfer_failures: 0,
             last_prune_s: 0.0,
             event_seq: n as u64,
             heap,
@@ -277,6 +291,8 @@ impl SurrogateEngine {
             simulated_hours: self.now_s / 3600.0,
             demand_arrivals: self.demand_arrivals,
             rejected_arrivals: self.rejected_arrivals,
+            route_failures: self.route_failures,
+            transfer_failures: self.transfer_failures,
             completed_orders: self.wms.completed_orders,
             completed_putaways: self.wms.completed_putaways,
             late_orders: self.wms.late_orders,
@@ -348,15 +364,7 @@ impl SurrogateEngine {
     fn handle_event(&mut self, ev: SurrogateEvent, dispatcher: &dyn Dispatcher) {
         let fi = ev.forklift.index();
         let tick = (self.now_s * 20.0) as u64;
-        let (v_empty, v_loaded, batt_cap) = {
-            let spec = &self.world.vehicles[self.agent_archetype[fi] as usize];
-            (
-                spec.max_speed_empty_mps,
-                spec.max_speed_loaded_mps,
-                spec.battery_capacity_wh,
-            )
-        };
-
+        let agent = ev.forklift;
         match ev.kind {
             EventKind::AgentIdle => {
                 let cur_node = self.agent_nodes[fi];
@@ -379,207 +387,208 @@ impl SurrogateEngine {
                     self.agent_soc[fi],
                     &self.dispatch_scratch,
                 );
-                match dec.action.checked(&self.dispatch_scratch) {
-                    DispatchAction::AssignTask(tid) => {
-                        if self.wms.assign_task(ev.forklift, tid, tick) {
-                            let src = self.wms.tasks[tid.index()].source_slot;
-                            let src_node = self.world.slots.approach_node[src.index()];
-                            let z = self.world.slots.pos_z[src.index()];
-                            let dwell = calibrated_dock_time_s(
-                                &self.world.vehicles[self.agent_archetype[fi] as usize],
-                                z,
-                                0.0,
-                            );
-                            let (travel_s, dist_m) =
-                                self.estimate_leg(ev.forklift, cur_node, src_node, v_empty, dwell);
-                            self.empty_distance_m += dist_m as f64;
-                            self.consume_energy(fi, dist_m, z, 0.0, travel_s);
-                            self.agent_nodes[fi] = src_node;
-                            self.push_event(
-                                self.now_s + travel_s as f64,
-                                ev.forklift,
-                                EventKind::ArrivedPickup,
-                            );
-                        } else {
-                            self.push_event(self.now_s + 2.0, ev.forklift, EventKind::AgentIdle);
-                        }
-                    }
+                let assigned = match dec.action.checked(&self.dispatch_scratch) {
+                    DispatchAction::AssignTask(tid) => self.wms.assign_task(agent, tid, tick),
                     DispatchAction::AssignCharger(cid) => {
-                        if self.wms.assign_charger(ev.forklift, cid, tick).is_some() {
-                            let ch_node = self.world.chargers[cid.index()].approach_node;
-                            let ch_power = self.world.chargers[cid.index()].power_w;
-                            let (travel_s, dist_m) =
-                                self.estimate_leg(ev.forklift, cur_node, ch_node, v_empty, 2.0);
-                            self.empty_distance_m += dist_m as f64;
-                            self.consume_energy(fi, dist_m, 0.0, 0.0, travel_s);
-                            let needed_wh = (self.wms.charge_release_soc - self.agent_soc[fi])
-                                .max(0.1)
-                                * batt_cap;
-                            let charge_s = (needed_wh / ch_power.max(1000.0)) * 3600.0;
-                            self.agent_nodes[fi] = ch_node;
-                            self.total_charge_sessions += 1;
-                            self.push_event(
-                                self.now_s + (travel_s + charge_s) as f64,
-                                ev.forklift,
-                                EventKind::FinishedCharge,
-                            );
-                        } else {
-                            self.push_event(self.now_s + 3.0, ev.forklift, EventKind::AgentIdle);
-                        }
+                        self.wms.assign_charger(agent, cid, tick).is_some()
                     }
                     DispatchAction::EvacuateToParking => {
-                        if self.wms.parking_reserved_by.contains(&ev.forklift) {
-                            self.idle_pool.push(ev.forklift);
-                            return;
-                        }
-                        if let Some(tid) =
-                            self.wms
-                                .assign_evacuate_to_parking(&self.world, ev.forklift, pos, tick)
-                        {
-                            let pbid = self.wms.tasks[tid.index()].parking_bay_id;
-                            let pnode = self.world.parking_bays[pbid.index()].approach_node;
-                            let (travel_s, dist_m) =
-                                self.estimate_leg(ev.forklift, cur_node, pnode, v_empty, 0.0);
-                            self.empty_distance_m += dist_m as f64;
-                            self.consume_energy(fi, dist_m, 0.0, 0.0, travel_s);
-                            self.agent_nodes[fi] = pnode;
-                            self.push_event(
-                                self.now_s + travel_s as f64,
-                                ev.forklift,
-                                EventKind::ArrivedParking,
-                            );
-                        } else {
-                            self.idle_pool.push(ev.forklift);
-                        }
+                        !self.wms.parking_reserved_by.contains(&agent)
+                            && self
+                                .wms
+                                .assign_evacuate_to_parking(&self.world, agent, pos, tick)
+                                .is_some()
                     }
-                    DispatchAction::Hold => {
-                        self.idle_pool.push(ev.forklift);
-                    }
+                    DispatchAction::Hold => false,
+                };
+                if assigned {
+                    self.start_leg(agent);
+                } else {
+                    self.idle_pool.push(agent);
                 }
             }
-            EventKind::ArrivedPickup => {
-                let tid = self.wms.active_task_by_forklift[fi];
-                if !tid.is_valid() {
-                    self.push_event(self.now_s + 1.0, ev.forklift, EventKind::AgentIdle);
-                    return;
+            EventKind::RetryRoute => self.start_leg(agent),
+            EventKind::Arrived(leg) => {
+                self.agent_nodes[fi] = leg.destination;
+                if leg.load_kg > 0.0 {
+                    self.loaded_distance_m += leg.distance_m as f64;
+                } else {
+                    self.empty_distance_m += leg.distance_m as f64;
                 }
-                let src = self.wms.tasks[tid.index()].source_slot;
-                let dst = self.wms.tasks[tid.index()].target_slot;
-                let pid = self.slots.commit_pick(src);
-                self.wms
-                    .slot_index
-                    .mark_free(src, Some(self.wms.tasks[tid.index()].sku_id));
-                if let Some(r) = self.pallets.get_mut(pid) {
-                    r.location = PalletLocation::Carried;
-                    r.holder_slot = SlotId::INVALID;
-                    r.holder_forklift = ev.forklift;
-                }
-                let load_mass = self.pallets.get(pid).map_or(600.0, |r| r.mass_kg);
-                self.wms.tasks[tid.index()].status = TaskStatus::InTransitLoaded;
-
-                let src_z = self.world.slots.pos_z[src.index()];
-                let dst_z = self.world.slots.pos_z[dst.index()];
-                self.total_lift_height_m += (src_z + dst_z) as f64;
-                self.lift_count += 1;
-
-                let cur_node = self.agent_nodes[fi];
-                let dst_node = self.world.slots.approach_node[dst.index()];
-                let dwell = calibrated_dock_time_s(
-                    &self.world.vehicles[self.agent_archetype[fi] as usize],
-                    dst_z,
-                    load_mass,
+                self.consume_energy(
+                    fi,
+                    leg.distance_m,
+                    leg.height_m,
+                    leg.load_kg,
+                    leg.duration_s,
                 );
-                let (travel_s, dist_m) =
-                    self.estimate_leg(ev.forklift, cur_node, dst_node, v_loaded, dwell);
-                self.loaded_distance_m += dist_m as f64;
-                self.consume_energy(fi, dist_m, dst_z, load_mass, travel_s);
-                self.agent_nodes[fi] = dst_node;
-                self.push_event(
-                    self.now_s + travel_s as f64,
-                    ev.forklift,
-                    EventKind::ArrivedDropoff,
-                );
-            }
-            EventKind::ArrivedDropoff => {
                 let tid = self.wms.active_task_by_forklift[fi];
-                if tid.is_valid() {
-                    let dst = self.wms.tasks[tid.index()].target_slot;
-                    let pid = self.wms.tasks[tid.index()].pallet_id;
-                    self.slots.commit_place(dst, pid);
-                    if let Some(r) = self.pallets.get_mut(pid) {
-                        r.location = PalletLocation::InSlot;
-                        r.holder_slot = dst;
-                        r.holder_forklift = ForkliftId::INVALID;
+                let task = self.wms.tasks[tid.index()];
+                match task.kind {
+                    TaskKind::Charge => {
+                        let spec = &self.world.vehicles[self.agent_archetype[fi] as usize];
+                        let power = self.world.chargers[task.charger_id.index()]
+                            .power_w
+                            .min(spec.charge_rate_w);
+                        let needed_wh = (self.wms.charge_release_soc - self.agent_soc[fi]).max(0.0)
+                            * spec.battery_capacity_wh;
+                        self.total_charge_sessions += 1;
+                        self.push_event(
+                            self.now_s + f64::from(needed_wh / power) * 3600.0,
+                            agent,
+                            EventKind::FinishedCharge,
+                        );
                     }
-                    self.wms.complete_active_task(
-                        &self.world,
-                        &mut self.slots,
-                        &mut self.pallets,
-                        ev.forklift,
-                        tick,
-                    );
+                    TaskKind::EvacuateToParking => self.finish_task(agent),
+                    _ => self.transfer(agent),
                 }
-                self.push_event(self.now_s + 0.5, ev.forklift, EventKind::AgentIdle);
             }
+            EventKind::RetryTransfer => self.transfer(agent),
             EventKind::FinishedCharge => {
                 self.agent_soc[fi] = self.wms.charge_release_soc;
-                self.wms.complete_active_task(
-                    &self.world,
-                    &mut self.slots,
-                    &mut self.pallets,
-                    ev.forklift,
-                    tick,
-                );
-                self.push_event(self.now_s + 0.5, ev.forklift, EventKind::AgentIdle);
-            }
-            EventKind::ArrivedParking => {
-                let tid = self.wms.active_task_by_forklift[fi];
-                if tid.is_valid() && self.wms.tasks[tid.index()].kind == TaskKind::EvacuateToParking
-                {
-                    self.wms.complete_active_task(
-                        &self.world,
-                        &mut self.slots,
-                        &mut self.pallets,
-                        ev.forklift,
-                        tick,
-                    );
-                }
-                if self.wms.pending_task_ids.is_empty() {
-                    self.idle_pool.push(ev.forklift);
-                } else {
-                    self.push_event(self.now_s + 0.5, ev.forklift, EventKind::AgentIdle);
-                }
+                self.finish_task(agent);
             }
         }
     }
 
-    fn estimate_leg(
-        &mut self,
-        agent: ForkliftId,
-        from: NodeId,
-        to: NodeId,
-        speed_mps: f32,
-        dwell_s: f32,
-    ) -> (f32, f32) {
-        if let Some(plan) = self.traffic.plan_sipp_route(
+    fn finish_task(&mut self, agent: ForkliftId) {
+        let tid = self.wms.active_task_by_forklift[agent.index()];
+        let parked = self.wms.tasks[tid.index()].kind == TaskKind::EvacuateToParking;
+        self.wms.complete_active_task(
+            &self.world,
+            &mut self.slots,
+            &mut self.pallets,
+            agent,
+            (self.now_s * 20.0) as u64,
+        );
+        if parked && self.wms.pending_task_ids.is_empty() {
+            self.idle_pool.push(agent);
+        } else {
+            self.push_event(self.now_s + 0.5, agent, EventKind::AgentIdle);
+        }
+    }
+
+    fn start_leg(&mut self, agent: ForkliftId) {
+        let fi = agent.index();
+        let spec = &self.world.vehicles[self.agent_archetype[fi] as usize];
+        let task = self.wms.tasks[self.wms.active_task_by_forklift[fi].index()];
+        let (destination, height_m, load_kg, dwell_s) = match task.kind {
+            TaskKind::Charge => (
+                self.world.chargers[task.charger_id.index()].approach_node,
+                0.0,
+                0.0,
+                2.0,
+            ),
+            TaskKind::EvacuateToParking => (
+                self.world.parking_bays[task.parking_bay_id.index()].approach_node,
+                0.0,
+                0.0,
+                0.0,
+            ),
+            _ => {
+                let (slot, mass) = if task.status == TaskStatus::InTransitLoaded {
+                    (
+                        task.target_slot,
+                        self.pallets.records[task.pallet_id.index()].mass_kg,
+                    )
+                } else {
+                    (task.source_slot, 0.0)
+                };
+                let z = self.world.slots.pos_z[slot.index()];
+                (
+                    self.world.slots.approach_node[slot.index()],
+                    z,
+                    mass,
+                    calibrated_dock_time_s(spec, z, mass),
+                )
+            }
+        };
+        let speed = if load_kg > 0.0 {
+            spec.max_speed_loaded_mps
+        } else {
+            spec.max_speed_empty_mps
+        };
+        let Some(plan) = self.traffic.reserve_route(
             &self.world,
             agent,
-            from,
-            to,
+            self.agent_nodes[fi],
+            destination,
             self.now_s as f32,
-            speed_mps,
+            speed,
             dwell_s,
-        ) {
-            let mut dist = 0.0f32;
-            for &eid in &plan.edges {
-                dist += self.world.topology.edges[eid.index()].length_m;
-            }
-            (plan.total_est_time_s.max(dwell_s + 0.5), dist)
+        ) else {
+            self.route_failures += 1;
+            self.push_event(self.now_s + 2.0, agent, EventKind::RetryRoute);
+            return;
+        };
+        let leg = Leg {
+            destination,
+            duration_s: plan.total_est_time_s.max(dwell_s + 0.5),
+            distance_m: plan
+                .edges
+                .iter()
+                .map(|e| self.world.topology.edges[e.index()].length_m)
+                .sum(),
+            height_m,
+            load_kg,
+        };
+        self.push_event(
+            self.now_s + f64::from(leg.duration_s),
+            agent,
+            EventKind::Arrived(leg),
+        );
+    }
+
+    fn transfer(&mut self, agent: ForkliftId) {
+        let tid = self.wms.active_task_by_forklift[agent.index()];
+        let task = self.wms.tasks[tid.index()];
+        let pid = task.pallet_id;
+        let src = task.source_slot;
+        let dst = task.target_slot;
+        let picking = task.status == TaskStatus::Assigned;
+        let valid = self.slots.occupancy[dst.index()] == SlotOccupancy::ReservedInbound
+            && self.slots.reserved_by_task[dst.index()] == tid
+            && !self.slots.pallet_id[dst.index()].is_valid()
+            && self.slots.can_store(&self.world, dst)
+            && self.pallets.get(pid).is_some_and(|p| {
+                p.reserved_by_task == tid
+                    && p.sku_id == task.sku_id
+                    && if picking {
+                        p.location == PalletLocation::InSlot
+                            && p.holder_slot == src
+                            && self.slots.pallet_id[src.index()] == pid
+                            && self.slots.occupancy[src.index()] == SlotOccupancy::ReservedOutbound
+                            && self.slots.reserved_by_task[src.index()] == tid
+                            && self.slots.is_accessible(&self.world, src)
+                    } else {
+                        task.status == TaskStatus::InTransitLoaded
+                            && p.location == PalletLocation::Carried
+                            && p.holder_forklift == agent
+                    }
+            });
+        if !valid || (!picking && !self.slots.commit_place(dst, pid)) {
+            self.transfer_failures += 1;
+            self.push_event(self.now_s + 2.0, agent, EventKind::RetryTransfer);
+            return;
+        }
+        let pallet = &mut self.pallets.records[pid.index()];
+        if picking {
+            self.slots.commit_pick(src);
+            self.wms.slot_index.mark_free(src, Some(task.sku_id));
+            pallet.location = PalletLocation::Carried;
+            pallet.holder_slot = SlotId::INVALID;
+            pallet.holder_forklift = agent;
+            self.wms.tasks[tid.index()].status = TaskStatus::InTransitLoaded;
+            self.start_leg(agent);
         } else {
-            let d = self.world.topology.nodes[from.index()]
-                .pos
-                .distance(self.world.topology.nodes[to.index()].pos);
-            (d / speed_mps.max(0.5) + dwell_s + 2.0, d)
+            pallet.location = PalletLocation::InSlot;
+            pallet.holder_slot = dst;
+            pallet.holder_forklift = ForkliftId::INVALID;
+            self.total_lift_height_m += f64::from(
+                self.world.slots.pos_z[src.index()] + self.world.slots.pos_z[dst.index()],
+            );
+            self.lift_count += 1;
+            self.finish_task(agent);
         }
     }
 

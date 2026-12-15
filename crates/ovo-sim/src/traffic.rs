@@ -251,6 +251,30 @@ impl TrafficCoordinator {
         vehicle_speed_mps: f32,
         target_dock_dwell_s: f32,
     ) -> Option<RoutePlan> {
+        let mut plan = self.reserve_route(
+            world,
+            agent,
+            start,
+            goal,
+            start_time_s,
+            vehicle_speed_mps,
+            target_dock_dwell_s,
+        )?;
+        self.extend_base_locks(&world.topology, agent, &mut plan);
+        Some(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_route(
+        &mut self,
+        world: &CompiledWorld,
+        agent: ForkliftId,
+        start: NodeId,
+        goal: NodeId,
+        start_time_s: f32,
+        vehicle_speed_mps: f32,
+        target_dock_dwell_s: f32,
+    ) -> Option<RoutePlan> {
         let graph = &world.topology;
         self.clear_agent_reservations(agent);
         if agent.index() >= self.routes.len()
@@ -391,7 +415,7 @@ impl TrafficCoordinator {
             .map(|n| self.scratch.departure[n.index()])
             .collect();
         let total_est = self.scratch.arrival[goal.index()] - start_time_s + target_dock_dwell_s;
-        let mut plan = RoutePlan {
+        let plan = RoutePlan {
             nodes,
             edges,
             arrival_times_s,
@@ -403,7 +427,6 @@ impl TrafficCoordinator {
         };
 
         self.commit_route_reservations(graph, agent, &plan);
-        self.extend_base_locks(graph, agent, &mut plan);
         Some(plan)
     }
 
