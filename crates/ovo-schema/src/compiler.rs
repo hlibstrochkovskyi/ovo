@@ -201,7 +201,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             DockKind::AutoConveyorIn => SlotAccessKind::ConveyorIn,
             DockKind::AutoConveyorOut => SlotAccessKind::ConveyorOut,
         };
-        let count = d.slot_count.max(1);
+        let count = d.slot_count;
         for s in 0..count {
             let offset = (s as f32 - 0.5 * (count - 1) as f32) * d.slot_pitch_m;
             let sp = pos.add_vec(right.scale(offset));
@@ -2257,6 +2257,10 @@ fn validate_spec_preflight(spec: &LayoutSpec) -> Result<(), SchemaError> {
             return Err(SchemaError::DuplicateId(d.id.clone()));
         }
         check_pos("dock.slot_pitch_m", d.slot_pitch_m)?;
+        check_pos("dock.throughput_pallets_per_hr", d.throughput_pallets_per_hr)?;
+        if d.slot_count == 0 {
+            return Err(SchemaError::InvalidDimension("dock.slot_count", 0.0));
+        }
     }
 
     let mut seen_lanes = FxHashSet::default();

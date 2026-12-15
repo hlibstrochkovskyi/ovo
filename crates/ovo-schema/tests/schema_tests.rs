@@ -311,3 +311,15 @@ fn rejects_invalid_vehicle_power_and_lift_parameters() {
     spec.vehicle_catalog[0].lift_speed_loaded_mps = f32::NAN;
     assert!(compile_layout(&spec).is_err());
 }
+
+#[test]
+fn rejects_unusable_dock_capacity() {
+    let mut spec = driving_school_spec(4.2);
+    for rate in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        spec.docks[0].throughput_pallets_per_hr = rate;
+        assert!(compile_layout(&spec).is_err());
+    }
+    spec.docks[0].throughput_pallets_per_hr = 60.0;
+    spec.docks[0].slot_count = 0;
+    assert!(compile_layout(&spec).is_err());
+}
