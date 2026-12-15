@@ -148,9 +148,24 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
         },
         HighwaySpec {
             id: "HW-WEST".to_string(),
-            start: [4.5, dock_apron - 3.5],
-            end: [4.5, d - 5.0],
-            width_m: 5.5,
+            start: [5.8, dock_apron - 3.5],
+            end: [5.8, d - 5.0],
+            width_m: 4.0,
+            speed_limit_mps: 4.5,
+            bidirectional: true,
+        },
+        HighwaySpec {
+            id: "HW-EAST".to_string(),
+            start: [w - 5.8, dock_apron - 3.5],
+            end: [
+                w - 5.8,
+                if cfg.g_shaped {
+                    d * 0.65 - 5.0
+                } else {
+                    d - 5.0
+                },
+            ],
+            width_m: 4.0,
             speed_limit_mps: 4.5,
             bidirectional: true,
         },
@@ -242,12 +257,12 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
 
     let mut y = dock_apron + 2.5;
     while parking_bays.len() < p_count as usize && y <= west_y_limit {
-        add_bay(&mut parking_bays, 2.6, y, 0.0);
+        add_bay(&mut parking_bays, 2.2, y, 0.0);
         y += 2.6;
     }
     let mut y = dock_apron + 2.5;
     while parking_bays.len() < p_count as usize && y <= east_y_limit {
-        add_bay(&mut parking_bays, w - 2.6, y, 180.0);
+        add_bay(&mut parking_bays, w - 2.2, y, 180.0);
         y += 2.6;
     }
     let mut x = 10.0;
