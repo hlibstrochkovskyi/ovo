@@ -57,6 +57,7 @@ pub fn follow_corridor(
     pose: Pose2D,
     route: &RoutePlan,
     loaded: bool,
+    current_steer: f32,
 ) -> (f32, f32) {
     if route.nodes.is_empty() || route.is_finished() {
         return (0.0, 0.0);
@@ -71,13 +72,7 @@ pub fn follow_corridor(
     let dist_to_stop = pose.position().distance(base_end);
 
     let cur_n = &world.topology.nodes[route.nodes[route.cursor].index()];
-    let exiting_stall = matches!(
-        cur_n.kind,
-        ovo_schema::topology::NodeKind::ParkingApproach
-            | ovo_schema::topology::NodeKind::DockApproach
-            | ovo_schema::topology::NodeKind::ChargerApproach
-    );
-    if exiting_stall && cur_n.has_yaw_hint {
+    if cur_n.kind == ovo_schema::topology::NodeKind::ParkingApproach && cur_n.has_yaw_hint {
         let (s, c) = sincos_f32(cur_n.yaw_hint);
         let stall_dir = Vec2::new(c, s);
         let along = (pose.position() - cur_n.pos).dot(stall_dir);
@@ -86,23 +81,7 @@ pub fn follow_corridor(
         }
     }
 
-    let lookahead = (1.2
-        + 0.45
-            * if loaded {
-                spec.max_speed_loaded_mps
-            } else {
-                spec.max_speed_empty_mps
-            })
-    .clamp(1.2, 3.2);
-    let mut target = world.topology.nodes[route.nodes[route.cursor + 1].index()].pos;
-    for idx in (route.cursor + 1)..=max_idx {
-        let p = world.topology.nodes[route.nodes[idx].index()].pos;
-        target = p;
-        if pose.position().distance(p) >= lookahead {
-            break;
-        }
-    }
-
+    let target = world.topology.nodes[route.nodes[route.cursor + 1].index()].pos;
     let speed_limit = if route.cursor < route.edges.len() {
         world.topology.edges[route.edges[route.cursor].index()].speed_limit_mps
     } else {
@@ -115,7 +94,17 @@ pub fn follow_corridor(
     };
     let max_v = speed_limit.min(vehicle_cap);
 
-    let brake_v = sqrt_f32(2.0 * spec.max_decel_mps2 * 0.7 * dist_to_stop.max(0.0));
+    let incoming = target - cur_n.pos;
+    let turning = route.nodes.get(route.cursor + 2).is_some_and(|id| {
+        let outgoing = world.topology.nodes[id.index()].pos - target;
+        incoming.dot(outgoing) < 0.92 * incoming.norm() * outgoing.norm()
+    });
+    let brake_distance = if turning {
+        (pose.position().distance(target) - 0.9).max(0.0)
+    } else {
+        dist_to_stop
+    };
+    let brake_v = sqrt_f32(2.0 * spec.max_decel_mps2 * 0.7 * brake_distance);
     let desired_v = max_v.min(brake_v.max(0.25));
 
     let local = pose.to_local(target);
@@ -124,10 +113,22 @@ pub fn follow_corridor(
         return follow_pose_rear_steer(spec, pose, target, desired_v.min(1.2), true);
     }
 
+    if angle_err.abs() > 0.45 || (current_steer.abs() > 1.3 && angle_err.abs() > 0.13) {
+        let steer = -angle_err.signum() * spec.max_steer_rad();
+        let speed = if (current_steer - steer).abs() < 0.15 {
+            (angle_err.abs() * 2.0).min(1.0)
+        } else {
+            0.0
+        };
+        return (speed, steer);
+    }
     let ld = local.norm().clamp(0.9, 3.2);
     let kappa = (2.0 * local.y) / (ld * ld);
     let max_steer = spec.max_steer_rad();
     let steer = atan_f32(-kappa * spec.wheelbase_m).clamp(-max_steer, max_steer);
+    if (steer - current_steer).abs() > 0.3 {
+        return (0.0, steer);
+    }
     let curve_cap = desired_v / (1.0 + 1.5 * steer.abs());
     (curve_cap, steer)
 }
@@ -371,11 +372,34 @@ fn pose_clear_sdf(
     margin: f32,
 ) -> bool {
     let c = spec.chassis_obb(pose);
-    if world.static_sdf.min_clearance_obb(c) < margin {
+    if world.static_clearance_obb(c) < margin {
         return false;
     }
     let f = forklift_front_obb(spec, pose, carried);
-    world.static_sdf.min_clearance_obb(f) >= margin
+    world.static_clearance_obb(f) >= margin
+}
+
+pub(crate) fn transfer_height(
+    world: &CompiledWorld,
+    spec: &VehicleSpec,
+    slot: ovo_schema::ids::SlotId,
+    pallet: &PalletSpec,
+    lift: f32,
+) -> f32 {
+    let i = slot.index();
+    let z = world.slots.pos_z[i];
+    let mut ceiling = (z + world.slots.clearance_h[i]).min(world.ceiling_height_m);
+    if let Some(bay) = world.bays.get(world.slots.bay_id[i].index()) {
+        let start = bay.slot_start as usize;
+        for &above in &world.slots.pos_z[start..start + bay.slot_count as usize] {
+            if above > z {
+                ceiling = ceiling.min(above - bay.beam_height_m);
+            }
+        }
+    }
+    (z + lift)
+        .min((ceiling - pallet.height_m - 0.01).max(z))
+        .min(spec.max_lift_height_m)
 }
 
 pub struct DeterministicPilot;
@@ -412,7 +436,9 @@ impl MotionPilot for DeterministicPilot {
 
         if matches!(task.kind, TaskKind::Charge | TaskKind::EvacuateToParking) {
             let (v, s) = match route {
-                Some(r) if !r.is_finished() => follow_corridor(world, spec, pose, r, false),
+                Some(r) if !r.is_finished() => {
+                    follow_corridor(world, spec, pose, r, false, forklifts.steer[agent_idx])
+                }
                 _ => {
                     let goal_pos = if task.kind == TaskKind::Charge && task.charger_id.is_valid() {
                         world.chargers[task.charger_id.index()].pose.position()
@@ -440,10 +466,22 @@ impl MotionPilot for DeterministicPilot {
             _ => task.target_slot,
         };
 
+        let transfer = |lift| {
+            let record = &view.pallets.records[task.pallet_id.index()];
+            transfer_height(
+                world,
+                spec,
+                target_slot,
+                &world.pallets[record.archetype_idx as usize],
+                lift,
+            )
+        };
         match phase {
             DockPhase::Transit => {
                 let (v, s) = match route {
-                    Some(r) if !r.is_finished() => follow_corridor(world, spec, pose, r, loaded),
+                    Some(r) if !r.is_finished() => {
+                        follow_corridor(world, spec, pose, r, loaded, forklifts.steer[agent_idx])
+                    }
                     _ => (0.0, 0.0),
                 };
                 ControlCmd {
@@ -481,7 +519,7 @@ impl MotionPilot for DeterministicPilot {
                     target_v_rear: v,
                     target_steer_rad: steer,
                     target_mast_h: if phase == DockPhase::DropPosition {
-                        slot_z + 0.04
+                        transfer(0.04)
                     } else {
                         slot_z
                     },
@@ -489,16 +527,13 @@ impl MotionPilot for DeterministicPilot {
                     emergency_stop: false,
                 }
             }
-            DockPhase::LiftAndTilt => {
-                let slot_z = world.slots.pos_z[target_slot.index()];
-                ControlCmd {
-                    target_v_rear: 0.0,
-                    target_steer_rad: 0.0,
-                    target_mast_h: (slot_z + 0.14).min(spec.max_lift_height_m),
-                    target_tilt_deg: -3.5,
-                    emergency_stop: false,
-                }
-            }
+            DockPhase::LiftAndTilt => ControlCmd {
+                target_v_rear: 0.0,
+                target_steer_rad: 0.0,
+                target_mast_h: transfer(0.14),
+                target_tilt_deg: -3.5,
+                emergency_stop: false,
+            },
             DockPhase::DropLowerAndLevel => {
                 let slot_z = world.slots.pos_z[target_slot.index()];
                 ControlCmd {
@@ -512,7 +547,7 @@ impl MotionPilot for DeterministicPilot {
             DockPhase::ExtractReverse | DockPhase::RetractReverse => {
                 let slot_z = world.slots.pos_z[target_slot.index()];
                 let hold_h = if phase == DockPhase::ExtractReverse {
-                    (slot_z + 0.14).min(spec.max_lift_height_m)
+                    transfer(0.14)
                 } else {
                     slot_z
                 };
@@ -545,7 +580,7 @@ pub(crate) fn align_for_insertion(
     let yaw_err = angle_diff(dock.yaw, pose.yaw);
     let dist = pose.position().distance(pre);
     if (dist < 0.18 || (dist < 0.65 && current_steer.abs() > 0.8 * spec.max_steer_rad()))
-        && yaw_err.abs() > 0.03
+        && yaw_err.abs() > 0.007
     {
         let turn = spec.max_steer_rad();
         let radius = spec.inner_pivot_offset_m();

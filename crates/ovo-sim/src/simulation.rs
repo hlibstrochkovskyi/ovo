@@ -1,7 +1,7 @@
 use crate::collision::SimView;
 use crate::engine::{EngagementOutcome, SimConfig, SimEngine, ideal_dock_pose};
 use crate::kinematics::ControlCmd;
-use crate::pilot::DeterministicPilot;
+use crate::pilot::{DeterministicPilot, transfer_height};
 use crate::state::{DockPhase, status_flags};
 use crate::surrogate::calibrated_dock_time_s;
 use crate::trace::{DecisionLayer, DecisionTrace, TraceSeverity, reason};
@@ -264,6 +264,13 @@ impl WarehouseSimulation {
             } else if self.engine.forklifts.dock_phase[i] == DockPhase::Transit
                 && let Some(plan) = &self.traffic.routes[i]
             {
+                if plan.base_len < plan.nodes.len() && plan.base_len <= plan.cursor + 2 {
+                    let mut p = self.traffic.routes[i].take().unwrap();
+                    self.traffic
+                        .extend_base_locks(&self.engine.world.topology, fid, &mut p);
+                    self.traffic.routes[i] = Some(p);
+                }
+                let plan = self.traffic.routes[i].as_ref().unwrap();
                 if let Some(next_node) = plan.next_base_node() {
                     let p = self.engine.world.topology.nodes[next_node.index()].pos;
                     if now_s >= plan.departure_times_s[plan.cursor]
@@ -272,11 +279,6 @@ impl WarehouseSimulation {
                         self.traffic
                             .advance_cursor(&self.engine.world.topology, fid);
                     }
-                } else if !plan.is_finished() {
-                    let mut p = self.traffic.routes[i].take().unwrap();
-                    self.traffic
-                        .extend_base_locks(&self.engine.world.topology, fid, &mut p);
-                    self.traffic.routes[i] = Some(p);
                 }
             }
         }
@@ -359,7 +361,17 @@ impl WarehouseSimulation {
                 }
                 DockPhase::ApproachAlign => {
                     let near_pre = pose.position().distance(pre) < 0.35;
-                    let yaw_ok = angle_diff(dock.yaw, pose.yaw).abs() < 0.055;
+                    let yaw_limit = if self.engine.forklifts.carried_pallet[i].is_valid() {
+                        let pallet = &self.engine.world.pallets[record.archetype_idx as usize];
+                        let gap =
+                            self.engine.world.slots.width_m[target_slot.index()] - pallet.width_m;
+                        ((gap - self.engine.config.shield.docking_margin_m)
+                            / (spec.front_overhang_m + p_len))
+                            .clamp(0.01, 0.055)
+                    } else {
+                        0.055
+                    };
+                    let yaw_ok = angle_diff(dock.yaw, pose.yaw).abs() < yaw_limit;
                     let z_ok = (self.engine.forklifts.mast_h[i] - slot_z).abs() < 0.06;
                     if near_pre && yaw_ok && z_ok {
                         self.engine.forklifts.dock_phase[i] =
@@ -379,8 +391,14 @@ impl WarehouseSimulation {
                     }
                 }
                 DockPhase::LiftAndTilt => {
-                    let target_h = (slot_z + 0.14).min(spec.max_lift_height_m);
-                    if (self.engine.forklifts.mast_h[i] - target_h).abs() < 0.04 {
+                    let target_h = transfer_height(
+                        &self.engine.world,
+                        spec,
+                        target_slot,
+                        &self.engine.world.pallets[record.archetype_idx as usize],
+                        0.14,
+                    );
+                    if (self.engine.forklifts.mast_h[i] - target_h).abs() < 0.005 {
                         self.engine.forklifts.dock_phase[i] = DockPhase::ExtractReverse;
                     }
                 }
@@ -416,19 +434,22 @@ impl WarehouseSimulation {
                             let dwell = calibrated_dock_time_s(
                                 spec,
                                 self.engine.world.slots.pos_z[dst.index()],
-                                600.0,
+                                record.mass_kg,
                             );
                             self.plan_route_for(i, goal, now_s, spec.max_speed_loaded_mps, dwell);
                         } else {
-                            self.traffic.clear_agent_reservations(fid);
-                            self.traffic.routes[i] = None;
-                            self.wms.complete_active_task(
+                            if self.wms.complete_active_task(
                                 &self.engine.world,
                                 &mut self.engine.slots,
                                 &mut self.engine.pallets,
                                 fid,
                                 tick,
-                            );
+                            ) {
+                                self.traffic.clear_agent_reservations(fid);
+                                self.traffic.routes[i] = None;
+                            } else {
+                                self.engine.forklifts.dock_phase[i] = DockPhase::LowerToTravel;
+                            }
                         }
                     }
                 }
@@ -465,14 +486,47 @@ impl WarehouseSimulation {
             if task.is_some()
                 && view.forklifts.dock_phase[i] == DockPhase::Transit
                 && routes[i].as_ref().is_none_or(|r| {
-                    r.departure_times_s
-                        .get(r.cursor)
-                        .is_some_and(|&t| now_s < t)
+                    (r.base_len < r.nodes.len() && r.base_len <= r.cursor + 2)
+                        || r.departure_times_s
+                            .get(r.cursor)
+                            .is_some_and(|&t| now_s < t)
                 })
             {
                 cmd.target_v_rear = 0.0;
                 cmd.target_steer_rad = 0.0;
                 return;
+            }
+            if let Some(route) = &routes[i]
+                && view.forklifts.dock_phase[i] == DockPhase::Transit
+                && route.cursor > 0
+                && !route.is_finished()
+            {
+                let spec = &view.world.vehicles[view.forklifts.archetype_idx[i] as usize];
+                let pos = view.forklifts.pose(i).position();
+                let radius = spec.max_bounding_radius_m(None);
+                let stopping =
+                    crate::kinematics::stopping_distance_m(spec, view.forklifts.v_rear[i]);
+                let target = view.world.topology.nodes[route.nodes[route.cursor + 1].index()].pos;
+                view.spatial
+                    .query_radius(pos, 2.0 * radius + stopping + 1.0, |other| {
+                        let j = other as usize;
+                        if i == j {
+                            return;
+                        }
+                        let Some(node) = routes[j].as_ref().and_then(|r| r.current_node()) else {
+                            return;
+                        };
+
+                        let other_pos = view.forklifts.pose(j).position();
+                        let junction = &view.world.topology.nodes[node.index()];
+                        if junction.kind == ovo_schema::topology::NodeKind::HighwayJunction
+                            && (other_pos - pos).dot(target - pos)
+                                > 0.6 * pos.distance(other_pos) * pos.distance(target)
+                            && pos.distance(other_pos) < 2.0 * radius + stopping + 0.5
+                        {
+                            cmd.target_v_rear = 0.0;
+                        }
+                    });
             }
             if let (Some(task), Some(route)) = (task, &routes[i])
                 && route.cursor == 0

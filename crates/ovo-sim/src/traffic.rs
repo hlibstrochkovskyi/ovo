@@ -579,7 +579,7 @@ impl TrafficCoordinator {
         agent: ForkliftId,
         plan: &mut RoutePlan,
     ) {
-        let max_base = (plan.cursor + 1 + self.base_horizon_nodes).min(plan.nodes.len());
+        let max_base = (plan.cursor + 1 + self.base_horizon_nodes.max(2)).min(plan.nodes.len());
         if agent.index() < self.waiting_on.len() {
             self.waiting_on[agent.index()] = ForkliftId::INVALID;
         }
@@ -659,8 +659,19 @@ impl TrafficCoordinator {
                     break;
                 }
                 if color[next] == 1 {
-                    let victim = ForkliftId::new(cur as u32);
-                    victims.push(victim);
+                    let start_time = |idx: usize| {
+                        self.routes[idx]
+                            .as_ref()
+                            .and_then(|route| route.arrival_times_s.first().copied())
+                            .unwrap_or_default()
+                    };
+                    let cycle = path.iter().position(|&i| i == next).unwrap();
+                    let victim = path[cycle..]
+                        .iter()
+                        .copied()
+                        .max_by(|&a, &b| start_time(a).total_cmp(&start_time(b)))
+                        .unwrap();
+                    victims.push(ForkliftId::new(victim as u32));
                     break;
                 }
                 cur = next;
