@@ -1,4 +1,6 @@
-use numpy::{PyArray1, PyArray2, PyReadonlyArray2, PyReadwriteArray1, PyReadwriteArray2};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods, ndarray::Array2,
+};
 use ovo_schema::compiler::compile_layout;
 use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
 use ovo_sim::micro_env::{CurriculumStage, VecMicroEnv};
@@ -9,6 +11,26 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::sync::Arc;
 
+fn stage_from_id(stage: u8) -> PyResult<CurriculumStage> {
+    match stage {
+        0 => Ok(CurriculumStage::StraightInsertion),
+        1 => Ok(CurriculumStage::AngledAlignment),
+        2 => Ok(CurriculumStage::RightAngleStacking),
+        3 => Ok(CurriculumStage::TightAisleRandom),
+        _ => Err(PyValueError::new_err("stage must be between 0 and 3")),
+    }
+}
+
+fn borrow_error(_: numpy::BorrowError) -> PyErr {
+    PyValueError::new_err("arrays must be distinct and output arrays must be writable")
+}
+
+type Dataset<'py> = (
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray2<f32>>,
+    Bound<'py, PyArray1<f32>>,
+);
+
 #[pyclass]
 struct PyVecMicroEnv {
     inner: VecMicroEnv,
@@ -18,16 +40,18 @@ struct PyVecMicroEnv {
 impl PyVecMicroEnv {
     #[new]
     #[pyo3(signature = (num_envs, seed=42, stage=0, aisle_width_m=4.2, shield=false))]
-    fn new(num_envs: usize, seed: u64, stage: u8, aisle_width_m: f32, shield: bool) -> Self {
-        let st = match stage {
-            0 => CurriculumStage::StraightInsertion,
-            1 => CurriculumStage::AngledAlignment,
-            2 => CurriculumStage::RightAngleStacking,
-            _ => CurriculumStage::TightAisleRandom,
-        };
-        Self {
-            inner: VecMicroEnv::new(num_envs, seed, st, aisle_width_m, shield),
-        }
+    fn new(
+        num_envs: usize,
+        seed: u64,
+        stage: u8,
+        aisle_width_m: f32,
+        shield: bool,
+    ) -> PyResult<Self> {
+        let st = stage_from_id(stage)?;
+        Ok(Self {
+            inner: VecMicroEnv::new(num_envs, seed, st, aisle_width_m, shield)
+                .map_err(PyValueError::new_err)?,
+        })
     }
 
     #[getter]
@@ -40,62 +64,89 @@ impl PyVecMicroEnv {
         self.inner.num_envs()
     }
 
-    fn set_stage(&mut self, stage: u8) {
-        let st = match stage {
-            0 => CurriculumStage::StraightInsertion,
-            1 => CurriculumStage::AngledAlignment,
-            2 => CurriculumStage::RightAngleStacking,
-            _ => CurriculumStage::TightAisleRandom,
-        };
-        self.inner.set_stage(st);
-    }
-
-    fn reset_into<'py>(
-        &mut self,
-        py: Python<'py>,
-        mut obs_out: PyReadwriteArray2<'py, f32>,
-    ) -> PyResult<()> {
-        let n = self.inner.num_envs();
-        let shape = obs_out.shape();
-        if shape != [n, MICRO_OBS_DIM] {
-            return Err(PyValueError::new_err("invalid obs_out shape"));
-        }
-        let slice = obs_out.as_slice_mut()?;
-        py.allow_threads(|| {
-            self.inner.reset_all(slice);
-        });
+    fn set_stage(&mut self, stage: u8) -> PyResult<()> {
+        self.inner.set_stage(stage_from_id(stage)?);
         Ok(())
     }
 
-    fn step_into<'py>(
-        &mut self,
-        py: Python<'py>,
-        actions: PyReadonlyArray2<'py, f32>,
-        mut obs_out: PyReadwriteArray2<'py, f32>,
-        mut rewards_out: PyReadwriteArray1<'py, f32>,
-        mut terminated_out: PyReadwriteArray1<'py, u8>,
-        mut truncated_out: PyReadwriteArray1<'py, u8>,
-    ) -> PyResult<()> {
-        let n = self.inner.num_envs();
-        if actions.shape() != [n, 2] || obs_out.shape() != [n, MICRO_OBS_DIM] {
-            return Err(PyValueError::new_err("invalid action or obs shape"));
+    fn reset_into(&mut self, obs_out: &Bound<'_, PyArray2<f32>>) -> PyResult<()> {
+        if obs_out.shape() != [self.inner.num_envs(), MICRO_OBS_DIM]
+            || !obs_out.is_c_contiguous()
+            || !obs_out.data().is_aligned()
+        {
+            return Err(PyValueError::new_err(
+                "expected aligned C-contiguous observation matrix",
+            ));
         }
-        let act = actions.as_slice()?;
-        let obs = obs_out.as_slice_mut()?;
-        let rew = rewards_out.as_slice_mut()?;
-        let term = terminated_out.as_slice_mut()?;
-        let trunc = truncated_out.as_slice_mut()?;
-        py.allow_threads(|| {
-            self.inner.step_batch(act, obs, rew, term, trunc);
-        });
-        Ok(())
+        let mut obs = obs_out.try_readwrite().map_err(borrow_error)?;
+        self.inner
+            .reset_all(obs.as_slice_mut()?)
+            .map_err(PyValueError::new_err)
     }
 
-    fn record_bc<'py>(
+    fn step_into(
         &mut self,
-        py: Python<'py>,
-        steps_per_env: usize,
-    ) -> PyResult<(Bound<'py, PyArray2<f32>>, Bound<'py, PyArray2<f32>>, Bound<'py, PyArray1<f32>>)> {
+        actions: &Bound<'_, PyArray2<f32>>,
+        obs_out: &Bound<'_, PyArray2<f32>>,
+        rewards_out: &Bound<'_, PyArray1<f32>>,
+        terminated_out: &Bound<'_, PyArray1<u8>>,
+        truncated_out: &Bound<'_, PyArray1<u8>>,
+    ) -> PyResult<()> {
+        let n = self.inner.num_envs();
+        if actions.shape() != [n, 2]
+            || obs_out.shape() != [n, MICRO_OBS_DIM]
+            || rewards_out.shape() != [n]
+            || terminated_out.shape() != [n]
+            || truncated_out.shape() != [n]
+        {
+            return Err(PyValueError::new_err("invalid batch shapes"));
+        }
+        if !actions.is_c_contiguous()
+            || !obs_out.is_c_contiguous()
+            || !rewards_out.is_c_contiguous()
+            || !terminated_out.is_c_contiguous()
+            || !truncated_out.is_c_contiguous()
+            || !actions.data().is_aligned()
+            || !obs_out.data().is_aligned()
+            || !rewards_out.data().is_aligned()
+        {
+            return Err(PyValueError::new_err(
+                "expected aligned C-contiguous arrays",
+            ));
+        }
+        let act = actions.try_readonly().map_err(borrow_error)?;
+        let mut obs = obs_out.try_readwrite().map_err(borrow_error)?;
+        let mut rew = rewards_out.try_readwrite().map_err(borrow_error)?;
+        let mut term = terminated_out.try_readwrite().map_err(borrow_error)?;
+        let mut trunc = truncated_out.try_readwrite().map_err(borrow_error)?;
+        self.inner
+            .step_batch(
+                act.as_slice()?,
+                obs.as_slice_mut()?,
+                rew.as_slice_mut()?,
+                term.as_slice_mut()?,
+                trunc.as_slice_mut()?,
+            )
+            .map_err(PyValueError::new_err)
+    }
+
+    fn episode_ends(&self) -> Vec<(usize, bool, Vec<f32>)> {
+        self.inner
+            .arenas
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| a.final_observation.map(|o| (i, a.last_success, o.to_vec())))
+            .collect()
+    }
+
+    fn record_bc<'py>(&mut self, py: Python<'py>, steps_per_env: usize) -> PyResult<Dataset<'py>> {
+        if steps_per_env
+            .checked_mul(self.inner.num_envs())
+            .and_then(|n| n.checked_mul(std::mem::size_of::<ovo_sim::micro_env::BcTransition>()))
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return Err(PyValueError::new_err("dataset size overflow"));
+        }
         let data = py.allow_threads(|| self.inner.record_bc_dataset(steps_per_env));
         let total = data.len();
         let mut obs = Vec::with_capacity(total * MICRO_OBS_DIM);
@@ -106,14 +157,12 @@ impl PyVecMicroEnv {
             acts.extend_from_slice(&t.action);
             rews.push(t.reward);
         }
-        let obs_arr = PyArray2::from_vec2(
-            py,
-            &obs.chunks(MICRO_OBS_DIM).map(|c| c.to_vec()).collect::<Vec<_>>(),
-        )?;
-        let act_arr = PyArray2::from_vec2(
-            py,
-            &acts.chunks(2).map(|c| c.to_vec()).collect::<Vec<_>>(),
-        )?;
+        let obs_arr = Array2::from_shape_vec((total, MICRO_OBS_DIM), obs)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_pyarray(py);
+        let act_arr = Array2::from_shape_vec((total, 2), acts)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?
+            .into_pyarray(py);
         let rew_arr = PyArray1::from_vec(py, rews);
         Ok((obs_arr, act_arr, rew_arr))
     }
@@ -128,7 +177,16 @@ fn run_surrogate_shift_json(
     orders_per_hour: f64,
     seed: u64,
 ) -> PyResult<String> {
-    let json = py.allow_threads(|| {
+    if !hours.is_finite()
+        || !(hours * 3600.0).is_finite()
+        || hours <= 0.0
+        || !orders_per_hour.is_finite()
+        || orders_per_hour < 0.0
+        || forklift_count == 0
+    {
+        return Err(PyValueError::new_err("invalid shift parameters"));
+    }
+    py.allow_threads(|| {
         let cfg = MegaWarehouseConfig {
             width_m: 160.0,
             depth_m: 100.0,
@@ -142,7 +200,10 @@ fn run_surrogate_shift_json(
             sdf_resolution_m: 0.20,
             ..MegaWarehouseConfig::default()
         };
-        let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+        let world = Arc::new(
+            compile_layout(&mega_warehouse_spec(&cfg))
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        );
         let mut eng = SurrogateEngine::new(world, seed, 0.45, 400);
         let metrics = eng.run_shift(
             hours * 3600.0,
@@ -151,9 +212,8 @@ fn run_surrogate_shift_json(
             &HeuristicDispatcher,
             &AbcCongestionSlotter,
         );
-        serde_json::to_string(&metrics).unwrap_or_default()
-    });
-    Ok(json)
+        serde_json::to_string(&metrics).map_err(|e| PyValueError::new_err(e.to_string()))
+    })
 }
 
 #[pymodule]

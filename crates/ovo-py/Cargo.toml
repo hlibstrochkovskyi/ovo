@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 numpy = "0.23"
+serde_json = "1.0"
 ovo-schema = { path = "../ovo-schema" }
 ovo-sim = { path = "../ovo-sim" }
 pyo3 = { version = "0.23", features = ["extension-module"] }

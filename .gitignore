@@ -7,3 +7,6 @@ __pycache__/
 *.so
 *.pyd
 .DS_Store
+
+/crates/ovo-py/target
+/crates/ovo-py/Cargo.lock
