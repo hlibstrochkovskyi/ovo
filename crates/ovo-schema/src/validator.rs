@@ -252,10 +252,11 @@ fn validate_bay_swept_reachability(
             }
         };
 
-        let slot_w = bay.bay_width_m / bay.pallets_per_bay as f32;
         let mut worst_slot_clr = f32::INFINITY;
         for i in 0..bay.pallets_per_bay {
-            let offset = (i as f32 + 0.5) * slot_w - 0.5 * bay.bay_width_m;
+            let idx = bay.slot_start as usize + i as usize;
+            let center = Vec2::new(world.slots.pos_x[idx], world.slots.pos_y[idx]);
+            let offset = center.sub_vec(bay.center).dot(t_left);
             let face_pt = bay.face_center.add_vec(t_left.scale(offset));
             worst_slot_clr = worst_slot_clr.min(check_face_point(face_pt));
         }

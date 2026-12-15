@@ -777,7 +777,7 @@ fn compile_parametric_storage_zone(
                 let approach_yaw = atan2_f32(-face_normal.y, -face_normal.x);
                 let slot_start = slots.len() as u32;
                 let pallets_per_bay = rack.pallets_per_bay.max(1);
-                let slot_w = rack.bay_width_m / pallets_per_bay as f32;
+                let slot_w = slot_pitch(rack, spec);
 
                 for (lvl_idx, (&lvl_z, &lvl_clr)) in rack
                     .level_heights_m
@@ -786,7 +786,7 @@ fn compile_parametric_storage_zone(
                     .enumerate()
                 {
                     for p_idx in 0..pallets_per_bay {
-                        let local_u = (p_idx as f32 + 0.5) * slot_w - 0.5 * rack.bay_width_m;
+                        let local_u = (p_idx as f32 + 0.5 - 0.5 * pallets_per_bay as f32) * slot_w;
                         let sp = center.add_vec(axis_u.scale(local_u));
                         let side_tag = match side {
                             RackAccessSide::Right => "R",
@@ -1055,7 +1055,7 @@ fn compile_explicit_rack_row(
         let bay_id = BayId::new(bays.len() as u32);
         let slot_start = slots.len() as u32;
         let pallets_per_bay = rack.pallets_per_bay.max(1);
-        let slot_w = rack.bay_width_m / pallets_per_bay as f32;
+        let slot_w = slot_pitch(rack, spec);
         for (lvl_idx, (&lvl_z, &lvl_clr)) in rack
             .level_heights_m
             .iter()
@@ -1063,7 +1063,7 @@ fn compile_explicit_rack_row(
             .enumerate()
         {
             for p_idx in 0..pallets_per_bay {
-                let local_u = (p_idx as f32 + 0.5) * slot_w - 0.5 * rack.bay_width_m;
+                let local_u = (p_idx as f32 + 0.5 - 0.5 * pallets_per_bay as f32) * slot_w;
                 let sp = center.add_vec(axis_u.scale(local_u));
                 let addr = format!(
                     "{}{}{}{:03}{}{}{:02}{}{}{:02}",
@@ -1218,6 +1218,18 @@ fn compile_explicit_rack_row(
         beam_height_m: rack.beam_height_m,
     });
     Ok(())
+}
+
+fn slot_pitch(rack: &RackSpec, spec: &LayoutSpec) -> f32 {
+    let usable = rack.bay_width_m - rack.upright_width_m;
+    let count = rack.pallets_per_bay as f32;
+    let widest = spec
+        .pallet_catalog
+        .iter()
+        .map(|p| p.width_m)
+        .fold(0.0, f32::max);
+    let gap = (usable - count * widest) / (count + 1.0);
+    (widest + gap).min(usable / count)
 }
 
 fn split_parking_access(
@@ -1846,7 +1858,11 @@ fn rasterize_static_sdf(
             let row = y * width;
             for x in x0..=x1 {
                 let wx = bounds.min.x + (x as f32 + 0.5) * resolution_m;
-                if obb.signed_distance_to_point(Vec2::new(wx, wy)) <= 0.5 * resolution_m {
+                let half = 0.5 * resolution_m - 1e-6;
+                if obb.intersects_aabb(Aabb2::from_center_half(
+                    Vec2::new(wx, wy),
+                    Vec2::new(half, half),
+                )) {
                     solid[row + x] = true;
                 }
             }
@@ -2241,6 +2257,10 @@ fn validate_spec_preflight(spec: &LayoutSpec) -> Result<(), SchemaError> {
         check_pos("rack.pallets_per_bay", rack.pallets_per_bay as f32)?;
         check_pos("rack.max_weight_per_slot_kg", rack.max_weight_per_slot_kg)?;
         check_pos("rack.upright_width_m", rack.upright_width_m)?;
+        check_pos(
+            "rack.usable_width_m",
+            rack.bay_width_m - rack.upright_width_m,
+        )?;
         check_pos("rack.upright_depth_m", rack.upright_depth_m)?;
         check_pos("rack.beam_height_m", rack.beam_height_m)?;
         if rack.level_heights_m.len() > u8::MAX as usize {
