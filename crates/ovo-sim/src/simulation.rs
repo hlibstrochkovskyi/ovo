@@ -143,7 +143,8 @@ impl WarehouseSimulation {
                 self.wms.build_dispatch_candidates(
                     &self.engine.world,
                     pos,
-                    spec.max_lift_height_m,
+                    spec,
+                    &self.engine.pallets,
                     soc,
                     tick,
                     &self.traffic.aisle_congestion,
@@ -158,7 +159,7 @@ impl WarehouseSimulation {
                     &self.dispatch_scratch,
                 );
 
-                match dec.action {
+                match dec.action.checked(&self.dispatch_scratch) {
                     DispatchAction::AssignTask(tid) => {
                         if self.wms.assign_task(fid, tid, tick) {
                             let src = self.wms.tasks[tid.index()].source_slot;

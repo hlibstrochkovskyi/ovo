@@ -350,10 +350,9 @@ impl SurrogateEngine {
     fn handle_event(&mut self, ev: SurrogateEvent, dispatcher: &dyn Dispatcher) {
         let fi = ev.forklift.index();
         let tick = (self.now_s * 20.0) as u64;
-        let (max_lift, v_empty, v_loaded, batt_cap) = {
+        let (v_empty, v_loaded, batt_cap) = {
             let spec = &self.world.vehicles[self.agent_archetype[fi] as usize];
             (
-                spec.max_lift_height_m,
                 spec.max_speed_empty_mps,
                 spec.max_speed_loaded_mps,
                 spec.battery_capacity_wh,
@@ -367,7 +366,8 @@ impl SurrogateEngine {
                 self.wms.build_dispatch_candidates(
                     &self.world,
                     pos,
-                    max_lift,
+                    &self.world.vehicles[self.agent_archetype[fi] as usize],
+                    &self.pallets,
                     self.agent_soc[fi],
                     tick,
                     &self.traffic.aisle_congestion,
@@ -381,7 +381,7 @@ impl SurrogateEngine {
                     self.agent_soc[fi],
                     &self.dispatch_scratch,
                 );
-                match dec.action {
+                match dec.action.checked(&self.dispatch_scratch) {
                     DispatchAction::AssignTask(tid) => {
                         if self.wms.assign_task(ev.forklift, tid, tick) {
                             let src = self.wms.tasks[tid.index()].source_slot;

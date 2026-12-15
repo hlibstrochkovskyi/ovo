@@ -6,7 +6,7 @@ use crate::traits::{
 };
 use ovo_schema::geom::Vec2;
 use ovo_schema::ids::{ChargerId, DockId, ForkliftId, PalletId, ParkingBayId, SlotId, TaskId};
-use ovo_schema::spec::{DockKind, VelocityClass, WmsCommand};
+use ovo_schema::spec::{DockKind, VehicleSpec, VelocityClass, WmsCommand};
 use ovo_schema::world::{CompiledWorld, SlotAccessKind};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -690,7 +690,8 @@ impl WmsState {
         &self,
         world: &CompiledWorld,
         agent_pos: Vec2,
-        agent_max_lift_m: f32,
+        vehicle: &VehicleSpec,
+        pallets: &PalletStore,
         soc: f32,
         tick: u64,
         aisle_congestion: &[f32],
@@ -754,7 +755,14 @@ impl WmsState {
             } else {
                 0.0
             };
-            if src_z > agent_max_lift_m || dst_z > agent_max_lift_m {
+            if src_z.max(dst_z) > vehicle.max_lift_height_m
+                || !pallets.get(t.pallet_id).is_some_and(|p| {
+                    p.mass_kg <= vehicle.max_payload_kg
+                        && p.reserved_by_task == tid
+                        && p.location == PalletLocation::InSlot
+                        && p.holder_slot == t.source_slot
+                })
+            {
                 continue;
             }
             let src_pos = world.slots.position(t.source_slot);

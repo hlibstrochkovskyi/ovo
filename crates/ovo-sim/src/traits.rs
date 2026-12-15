@@ -46,6 +46,19 @@ pub enum DispatchAction {
     Hold,
 }
 
+impl DispatchAction {
+    pub fn checked(self, candidates: &[DispatchCandidateFeatures]) -> Self {
+        let eligible = match self {
+            Self::AssignTask(id) => candidates.iter().any(|c| !c.is_charger && c.task_id == id),
+            Self::AssignCharger(id) => candidates
+                .iter()
+                .any(|c| c.is_charger && c.charger_id == id),
+            Self::EvacuateToParking | Self::Hold => true,
+        };
+        if eligible { self } else { Self::Hold }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DispatchDecision {
     pub action: DispatchAction,

@@ -331,3 +331,62 @@ fn zero_demand_never_generates_orders() {
             .all(|task| !task.pallet_id.is_valid())
     );
 }
+
+#[test]
+fn dispatcher_cannot_force_an_overweight_task() {
+    use ovo_schema::ids::TaskId;
+    use ovo_schema::world::CompiledWorld;
+    use ovo_sim::traits::{
+        DispatchAction, DispatchCandidateFeatures, DispatchDecision, Dispatcher,
+    };
+    use ovo_sim::wms::{TaskStatus, WmsState};
+
+    struct ForceFirst;
+    impl Dispatcher for ForceFirst {
+        fn name(&self) -> &'static str {
+            "force_first"
+        }
+        fn select_action(
+            &self,
+            _: &CompiledWorld,
+            _: &WmsState,
+            _: ForkliftId,
+            _: f32,
+            candidates: &[DispatchCandidateFeatures],
+        ) -> DispatchDecision {
+            assert!(candidates.is_empty());
+            DispatchDecision {
+                action: DispatchAction::AssignTask(TaskId::new(0)),
+                top_candidates: Default::default(),
+                candidate_count: 0,
+            }
+        }
+    }
+
+    let mut world = compile_layout(&driving_school_spec(4.2)).unwrap();
+    let mut light = world.vehicles[0].clone();
+    light.max_payload_kg = 200.0;
+    world.vehicles.push(light);
+    let mut sim = WarehouseSimulation::new(Arc::new(world), SimConfig::default());
+    let command = WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 1,
+        pallet_spec_id: sim.engine.world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "DS-IN".into(),
+        target_address: None,
+    };
+    assert!(matches!(
+        sim.submit_command(&command),
+        CommandAck::Accepted(_)
+    ));
+    sim.engine.forklifts.archetype_idx[0] = 1;
+    sim.swap_dispatcher(Box::new(ForceFirst));
+    sim.step();
+    assert_eq!(sim.wms.tasks[0].status, TaskStatus::Pending);
+    sim.engine.forklifts.archetype_idx[0] = 0;
+    sim.swap_dispatcher(Box::new(HeuristicDispatcher));
+    sim.step();
+    assert_eq!(sim.wms.active_task_by_forklift[0], TaskId::new(0));
+}

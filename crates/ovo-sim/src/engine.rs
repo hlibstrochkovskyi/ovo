@@ -342,7 +342,7 @@ impl SimEngine {
     }
 
     pub fn try_pick_pallet(&mut self, agent_idx: usize, slot: SlotId) -> EngagementOutcome {
-        if !slot.is_valid() || slot.index() >= self.slots.occupancy.len() {
+        if agent_idx >= self.forklifts.len() || slot.index() >= self.slots.occupancy.len() {
             return EngagementOutcome::InvalidSlotOrState;
         }
         if self.forklifts.carried_pallet[agent_idx].is_valid() {
@@ -365,6 +365,13 @@ impl SimEngine {
         let p_spec = &self.world.pallets[p_rec.archetype_idx as usize];
         let v_spec = &self.world.vehicles[self.forklifts.archetype_idx[agent_idx] as usize];
         let slot_z = self.world.slots.pos_z[slot.index()];
+        if p_rec.mass_kg > v_spec.max_payload_kg
+            || p_rec.location != PalletLocation::InSlot
+            || p_rec.holder_slot != slot
+            || p_rec.reserved_by_task != self.slots.reserved_by_task[slot.index()]
+        {
+            return EngagementOutcome::InvalidSlotOrState;
+        }
         if slot_z > v_spec.max_lift_height_m {
             return EngagementOutcome::OutOfHeightRange;
         }
@@ -400,7 +407,7 @@ impl SimEngine {
     }
 
     pub fn try_drop_pallet(&mut self, agent_idx: usize, slot: SlotId) -> EngagementOutcome {
-        if !slot.is_valid() || slot.index() >= self.slots.occupancy.len() {
+        if agent_idx >= self.forklifts.len() || slot.index() >= self.slots.occupancy.len() {
             return EngagementOutcome::InvalidSlotOrState;
         }
         let pid = self.forklifts.carried_pallet[agent_idx];
@@ -423,6 +430,12 @@ impl SimEngine {
         let p_spec = &self.world.pallets[p_rec.archetype_idx as usize];
         let v_spec = &self.world.vehicles[self.forklifts.archetype_idx[agent_idx] as usize];
         let slot_z = self.world.slots.pos_z[slot.index()];
+        if p_rec.location != PalletLocation::Carried
+            || p_rec.holder_forklift.index() != agent_idx
+            || p_rec.reserved_by_task != self.slots.reserved_by_task[slot.index()]
+        {
+            return EngagementOutcome::InvalidSlotOrState;
+        }
         if slot_z > v_spec.max_lift_height_m {
             return EngagementOutcome::OutOfHeightRange;
         }
