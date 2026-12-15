@@ -2180,6 +2180,39 @@ fn validate_spec_preflight(spec: &LayoutSpec) -> Result<(), SchemaError> {
         check_pos("max_accel_mps2", v.max_accel_mps2)?;
         check_pos("max_decel_mps2", v.max_decel_mps2)?;
         check_pos("battery_capacity_wh", v.battery_capacity_wh)?;
+        check_pos("charge_rate_w", v.charge_rate_w)?;
+        check_nonneg("idle_power_w", v.idle_power_w)?;
+        check_nonneg("rolling_resistance_coeff", v.rolling_resistance_coeff)?;
+        check_pos("tare_mass_kg", v.tare_mass_kg)?;
+        check_nonneg("carriage_mass_kg", v.carriage_mass_kg)?;
+        check_pos("lift_speed_empty_mps", v.lift_speed_empty_mps)?;
+        check_pos("lift_speed_loaded_mps", v.lift_speed_loaded_mps)?;
+        check_pos("lower_speed_mps", v.lower_speed_mps)?;
+        check_pos("tilt_rate_deg_s", v.tilt_rate_deg_s)?;
+        check_pos("max_elevated_speed_mps", v.max_elevated_speed_mps)?;
+        check_nonneg("elevated_threshold_m", v.elevated_threshold_m)?;
+        check_pos("base_lateral_accel_mps2", v.base_lateral_accel_mps2)?;
+        check_pos("collapsed_mast_height_m", v.collapsed_mast_height_m)?;
+        check_nonneg("free_lift_height_m", v.free_lift_height_m)?;
+        check_pos("counterweight_length_m", v.counterweight_length_m)?;
+        if let Some(radius) = v.measured_wa_m {
+            check_pos("measured_wa_m", radius)?;
+        }
+        if let Some(offset) = v.measured_b13_m {
+            check_nonneg("measured_b13_m", offset)?;
+        }
+        check_pos("drive_efficiency", v.drive_efficiency)?;
+        check_pos("hydraulic_efficiency", v.hydraulic_efficiency)?;
+        check_nonneg("regen_efficiency", v.regen_efficiency)?;
+        for (name, value) in [
+            ("drive_efficiency", v.drive_efficiency),
+            ("hydraulic_efficiency", v.hydraulic_efficiency),
+            ("regen_efficiency", v.regen_efficiency),
+        ] {
+            if value > 1.0 {
+                return Err(SchemaError::InvalidDimension(name, value));
+            }
+        }
         check_pos("fork_width_m", v.fork_width_m)?;
         check_pos("fork_spacing_m", v.fork_spacing_m)?;
         check_pos("fork_thickness_m", v.fork_thickness_m)?;

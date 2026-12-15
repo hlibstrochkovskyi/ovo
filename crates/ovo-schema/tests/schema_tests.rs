@@ -295,3 +295,19 @@ fn sdf_detects_interior_cell_away_from_center_and_edges() {
     let body = Obb2::new(Vec2::new(5.0, 5.0), Vec2::new(2.0, 2.0), 0.4);
     assert!(grid.min_clearance_obb(body) <= 0.0);
 }
+
+#[test]
+fn rejects_invalid_vehicle_power_and_lift_parameters() {
+    let mut spec = driving_school_spec(4.2);
+    spec.vehicle_catalog[0].charge_rate_w = -10.0;
+    assert!(compile_layout(&spec).is_err());
+    spec.vehicle_catalog[0].charge_rate_w = 12000.0;
+    spec.vehicle_catalog[0].drive_efficiency = 0.0;
+    assert!(compile_layout(&spec).is_err());
+    spec.vehicle_catalog[0].drive_efficiency = 0.9;
+    spec.vehicle_catalog[0].hydraulic_efficiency = 1.1;
+    assert!(compile_layout(&spec).is_err());
+    spec.vehicle_catalog[0].hydraulic_efficiency = 0.8;
+    spec.vehicle_catalog[0].lift_speed_loaded_mps = f32::NAN;
+    assert!(compile_layout(&spec).is_err());
+}
