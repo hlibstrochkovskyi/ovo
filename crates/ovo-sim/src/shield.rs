@@ -80,14 +80,18 @@ pub fn filter_command(
             | DockPhase::ExtractReverse
             | DockPhase::DropPosition
             | DockPhase::RetractReverse
+            | DockPhase::LowerToTravel
     );
-    let static_margin = if docking {
-        cfg.docking_margin_m
-    } else {
-        cfg.static_margin_m
+    let margin_for = |cmd: &ControlCmd| {
+        if docking {
+            cfg.docking_margin_m
+        } else {
+            let speed = state.v_rear.abs().max(cmd.target_v_rear.abs()).min(1.0);
+            cfg.docking_margin_m + (cfg.static_margin_m - cfg.docking_margin_m) * speed
+        }
     };
 
-    let mut nearby = smallvec::SmallVec::<[(Obb2, Obb2); 8]>::new();
+    let mut nearby = smallvec::SmallVec::<[(Obb2, Obb2, f32); 8]>::new();
     let r_query = spec.max_bounding_radius_m(carried_spec)
         + stopping_distance_m(spec, state.v_rear.abs().max(proposed.target_v_rear.abs()))
         + 4.5;
@@ -101,22 +105,21 @@ pub fn filter_command(
         let o_carried = pallets
             .get(forklifts.carried_pallet[oi])
             .map(|r| &world.pallets[r.archetype_idx as usize]);
-        let oc = inflate_obb(o_spec.chassis_obb(o_pose), cfg.dynamic_margin_m);
-        let of = inflate_obb(
+        nearby.push((
+            o_spec.chassis_obb(o_pose),
             forklift_front_obb(o_spec, o_pose, o_carried),
-            cfg.dynamic_margin_m,
-        );
-        nearby.push((oc, of));
+            forklifts.v_rear[oi].abs(),
+        ));
     });
 
     let target_slot = forklifts.target_slot[agent_idx];
-    let rack = |chassis: Obb2, front: Obb2, mast_h: f32| {
+    let rack = |chassis: Obb2, front: Obb2, mast_h: f32, margin: f32| {
         rack_contact(
             world,
             view.slots,
             pallets,
             spec,
-            inflate_obb(chassis, static_margin),
+            inflate_obb(chassis, margin),
             front,
             mast_h,
             carried_spec,
@@ -133,7 +136,7 @@ pub fn filter_command(
         proposed,
         load_mass_kg,
         dt,
-        static_margin,
+        margin_for(&proposed),
         &nearby,
         &rack,
     );
@@ -148,7 +151,15 @@ pub fn filter_command(
 
     let fallbacks = [
         ControlCmd {
+            target_mast_h: state.mast_h,
+            ..proposed
+        },
+        ControlCmd {
             target_v_rear: proposed.target_v_rear * 0.5,
+            ..proposed
+        },
+        ControlCmd {
+            target_v_rear: proposed.target_v_rear.clamp(-0.1, 0.1),
             ..proposed
         },
         ControlCmd {
@@ -179,7 +190,7 @@ pub fn filter_command(
             fb,
             load_mass_kg,
             dt,
-            static_margin,
+            margin_for(&fb),
             &nearby,
             &rack,
         );
@@ -194,7 +205,7 @@ pub fn filter_command(
     }
 
     ShieldOutcome {
-        safe_cmd: fallbacks[3],
+        safe_cmd: fallbacks[5],
         intervened: true,
         reason_code: first_reason,
         min_clearance_m: first_clr,
@@ -212,8 +223,8 @@ fn evaluate_rollout(
     load_mass_kg: f32,
     dt: f32,
     static_margin: f32,
-    nearby: &[(Obb2, Obb2)],
-    rack: &dyn Fn(Obb2, Obb2, f32) -> bool,
+    nearby: &[(Obb2, Obb2, f32)],
+    rack: &dyn Fn(Obb2, Obb2, f32, f32) -> bool,
 ) -> (bool, u16, f32) {
     let v_max = init_state.v_rear.abs() + spec.max_accel_mps2 * dt;
     let t_stop = (v_max / spec.max_decel_mps2.max(0.5)) + cfg.lookahead_extra_s;
@@ -258,11 +269,20 @@ fn evaluate_rollout(
         if f_clr < static_margin {
             return (false, reason::SHIELD_STATIC_CLEARANCE, min_clr);
         }
-        if rack(chassis, front, cur.mast_h) {
+        if rack(chassis, front, cur.mast_h, static_margin) {
             return (false, reason::SHIELD_RACK_CONTACT, min_clr);
         }
 
-        for &(oc, of) in nearby {
+        for &(oc, of, other_speed) in nearby {
+            let closing = init_state
+                .v_rear
+                .abs()
+                .max(cmd.target_v_rear.abs())
+                .max(other_speed)
+                .min(1.0);
+            let margin =
+                cfg.docking_margin_m + (cfg.dynamic_margin_m - cfg.docking_margin_m) * closing;
+            let (oc, of) = (inflate_obb(oc, margin), inflate_obb(of, margin));
             if chassis.intersects_obb(oc)
                 || chassis.intersects_obb(of)
                 || front.intersects_obb(oc)
