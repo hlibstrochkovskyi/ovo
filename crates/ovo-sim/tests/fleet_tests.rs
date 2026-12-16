@@ -581,3 +581,103 @@ fn large_generated_fleets_spawn_in_dedicated_bays_off_the_road() {
         }
     }
 }
+
+#[test]
+fn an_agent_can_back_out_the_far_end_of_a_long_aisle() {
+    let world = compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap();
+    let graph = &world.topology;
+    let aisle = graph
+        .aisles
+        .iter()
+        .find(|a| a.is_open_both_ends && a.bay_nodes.len() >= 12)
+        .unwrap();
+    let agent = ForkliftId::new(0);
+    let start = aisle.bay_nodes[0];
+    let mut traffic = TrafficCoordinator::from_world(&world);
+    for &edge in graph.outgoing(start) {
+        if graph.edges[edge.index()].to != aisle.bay_nodes[1] {
+            traffic.set_edge_blocked(edge, true);
+        }
+    }
+    let escape = traffic.escape_node(graph, agent, start).unwrap();
+    assert!(!graph.nodes[escape.index()].aisle_id.is_valid());
+    let path = traffic
+        .plan_sipp_route(&world, agent, start, escape, 0.0, 2.0, 0.0)
+        .unwrap();
+    assert!(path.edges.len() > 10);
+    assert!(
+        path.edges
+            .iter()
+            .all(|edge| !traffic.edge_blocked[edge.index()])
+    );
+    for &edge in graph.outgoing(start) {
+        traffic.set_edge_blocked(edge, true);
+    }
+    assert!(traffic.escape_node(graph, agent, start).is_none());
+}
+
+#[test]
+fn stationary_footprints_reclaim_released_locks_and_follow_load_changes() {
+    let world = compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap();
+    let graph = &world.topology;
+    let spec = &world.vehicles[0];
+    let mut traffic = TrafficCoordinator::from_world(&world);
+    let agent = ForkliftId::new(0);
+    let other = ForkliftId::new(1);
+    let bay = &world.parking_bays[0];
+    let group = graph.nodes[bay.approach_node.index()].conflict_group;
+    let body = [spec.chassis_obb(bay.pose), spec.forks_obb(bay.pose)];
+    traffic.hold_footprint(graph, other, bay.approach_node);
+    traffic.update_occupancy(graph, agent, &body);
+    assert_eq!(traffic.group_active_lock[group.index()], other);
+    traffic.clear_agent_reservations(other);
+    traffic.update_occupancy(graph, agent, &body);
+    assert_eq!(traffic.group_active_lock[group.index()], agent);
+    let next = &world.parking_bays[1];
+    let next_group = graph.nodes[next.approach_node.index()].conflict_group;
+    traffic.update_occupancy(
+        graph,
+        agent,
+        &[body[0], spec.pallet_obb(next.pose, &world.pallets[0])],
+    );
+    assert!(traffic.occupied_groups(agent).contains(&next_group));
+    traffic.update_occupancy(graph, agent, &body);
+    assert_eq!(traffic.occupied_groups(agent), &[group]);
+    assert!(!traffic.group_active_lock[next_group.index()].is_valid());
+}
+
+#[test]
+fn approaching_a_partial_reservation_leaves_room_to_stop() {
+    use ovo_sim::kinematics::stopping_distance_m;
+    use ovo_sim::pilot::follow_corridor;
+    let world = compile_layout(&driving_school_spec(4.2)).unwrap();
+    let graph = &world.topology;
+    let aisle = graph
+        .aisles
+        .iter()
+        .find(|a| a.bay_nodes.len() >= 4)
+        .unwrap();
+    let mut traffic = TrafficCoordinator::from_world(&world);
+    let mut route = traffic
+        .plan_sipp_route(
+            &world,
+            ForkliftId::new(0),
+            aisle.bay_nodes[0],
+            aisle.bay_nodes[3],
+            0.0,
+            3.0,
+            0.0,
+        )
+        .unwrap();
+    assert_eq!(route.nodes.len(), 4);
+    let target = graph.nodes[route.nodes[1].index()].pos;
+    let dir = target - graph.nodes[route.nodes[0].index()].pos;
+    let p = target - dir * (1.2 / dir.norm());
+    let pose = Pose2D::new(p.x, p.y, dir.y.atan2(dir.x));
+    let spec = &world.vehicles[0];
+    let (cruise, _) = follow_corridor(&world, spec, pose, &route, true, 0.0);
+    route.base_len = 3;
+    let (approach, _) = follow_corridor(&world, spec, pose, &route, true, 0.0);
+    assert!(approach > 0.0 && approach < cruise);
+    assert!(stopping_distance_m(spec, approach) < 0.3);
+}

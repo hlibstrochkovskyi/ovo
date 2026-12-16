@@ -164,6 +164,7 @@ pub struct TrafficCoordinator {
     agent_reserved_groups: Vec<SmallVec<[ConflictGroupId; 16]>>,
     agent_locked_groups: Vec<SmallVec<[ConflictGroupId; 8]>>,
     agent_occupied: Vec<SmallVec<[ConflictGroupId; 8]>>,
+    last_body: Vec<Option<[Obb2; 2]>>,
     agent_yields: Vec<u8>,
     evade_from: Vec<NodeId>,
     resources: Vec<Resource>,
@@ -259,6 +260,7 @@ impl TrafficCoordinator {
             agent_reserved_groups: vec![SmallVec::new(); n_agents],
             agent_locked_groups: vec![SmallVec::new(); n_agents],
             agent_occupied: vec![SmallVec::new(); n_agents],
+            last_body: vec![None; n_agents],
             agent_yields: vec![0; n_agents],
             evade_from: vec![NodeId::INVALID; n_agents],
             resources,
@@ -377,6 +379,39 @@ impl TrafficCoordinator {
         if ai >= self.agent_occupied.len() || body.is_empty() {
             return;
         }
+        let pair: Option<[Obb2; 2]> = body.try_into().ok();
+        if pair.is_some() && pair == self.last_body[ai] {
+            self.claim_occupied(agent);
+            return;
+        }
+        self.last_body[ai] = pair;
+        let now = self.overlapping_groups(body);
+        let before = std::mem::replace(&mut self.agent_occupied[ai], now);
+        for g in before {
+            if self.agent_occupied[ai].contains(&g) {
+                continue;
+            }
+            let in_window = self.routes[ai]
+                .as_ref()
+                .is_some_and(|plan| window_groups(graph, plan, usize::MAX).any(|w| w == g));
+            if !in_window {
+                self.drop_lock(agent, g);
+            }
+        }
+        self.claim_occupied(agent);
+    }
+
+    fn claim_occupied(&mut self, agent: ForkliftId) {
+        let ai = agent.index();
+        for i in 0..self.agent_occupied[ai].len() {
+            let group = self.agent_occupied[ai][i];
+            if !self.group_active_lock[group.index()].is_valid() {
+                self.take_lock(agent, group);
+            }
+        }
+    }
+
+    fn overlapping_groups(&self, body: &[Obb2]) -> SmallVec<[ConflictGroupId; 8]> {
         let mut lo = body[0].aabb().min;
         let mut hi = body[0].aabb().max;
         for b in &body[1..] {
@@ -411,24 +446,7 @@ impl TrafficCoordinator {
         if now.is_empty() {
             now = edges;
         }
-        for &g in &now {
-            let holder = self.group_active_lock[g.index()];
-            if !holder.is_valid() || holder == agent {
-                self.take_lock(agent, g);
-            }
-        }
-        let before = std::mem::replace(&mut self.agent_occupied[ai], now);
-        for g in before {
-            if self.agent_occupied[ai].contains(&g) {
-                continue;
-            }
-            let in_window = self.routes[ai]
-                .as_ref()
-                .is_some_and(|plan| window_groups(graph, plan, usize::MAX).any(|w| w == g));
-            if !in_window {
-                self.drop_lock(agent, g);
-            }
-        }
+        now
     }
 
     pub fn occupied_groups(&self, agent: ForkliftId) -> &[ConflictGroupId] {
@@ -482,6 +500,38 @@ impl TrafficCoordinator {
                 .any(|r| r.nodes.last() == Some(&node))
     }
 
+    fn escape_origin(
+        &self,
+        graph: &TopologyGraph,
+        idx: usize,
+        reserved: &[NodeId],
+    ) -> Option<NodeId> {
+        let route = self.routes[idx].as_ref()?;
+        let agent = ForkliftId::new(idx as u32);
+        let can_escape = |node| {
+            self.escape_node_avoiding(graph, agent, node, reserved)
+                .is_some()
+        };
+        let current = route.current_node()?;
+        if can_escape(current) {
+            return Some(current);
+        }
+        let previous = route.nodes[route.cursor.checked_sub(1)?];
+        let group = graph.nodes[previous.index()].conflict_group;
+        if !self.agent_occupied[idx].contains(&group)
+            || self.group_active_lock[group.index()] != agent
+        {
+            return None;
+        }
+        let reversible = graph.outgoing(current).iter().any(|e| {
+            let edge = &graph.edges[e.index()];
+            edge.to == previous
+                && !self.edge_blocked[e.index()]
+                && self.lock_blocker(agent, edge.conflict_group).is_none()
+        });
+        (reversible && can_escape(previous)).then_some(previous)
+    }
+
     pub fn escape_node(
         &self,
         graph: &TopologyGraph,
@@ -525,9 +575,9 @@ impl TrafficCoordinator {
                     .iter()
                     .all(|c| !busy[c.index()])
         };
-        let mut depth = vec![u8::MAX; graph.nodes.len()];
+        let mut seen = vec![false; graph.nodes.len()];
         let mut queue = std::collections::VecDeque::from([from]);
-        depth[from.index()] = 0;
+        seen[from.index()] = true;
         while let Some(u) = queue.pop_front() {
             let node = &graph.nodes[u.index()];
             if u != from
@@ -540,16 +590,13 @@ impl TrafficCoordinator {
             {
                 return Some(u);
             }
-            if depth[u.index()] >= 10 {
-                continue;
-            }
             for &eid in graph.outgoing(u) {
                 let e = &graph.edges[eid.index()];
                 let v = e.to;
                 if (e.kind == EdgeKind::RackAisle
                     && e.aisle_id.is_valid()
                     && e.aisle_id != graph.nodes[from.index()].aisle_id)
-                    || depth[v.index()] != u8::MAX
+                    || seen[v.index()]
                     || self.edge_blocked[eid.index()]
                     || self.lock_blocker(agent, e.conflict_group).is_some()
                     || self
@@ -558,7 +605,7 @@ impl TrafficCoordinator {
                 {
                     continue;
                 }
-                depth[v.index()] = depth[u.index()] + 1;
+                seen[v.index()] = true;
                 queue.push_back(v);
             }
         }
@@ -1056,7 +1103,9 @@ impl TrafficCoordinator {
     }
 
     pub fn detect_and_break_deadlocks(&mut self, world: &CompiledWorld) -> Vec<ForkliftId> {
-        self.break_deadlocks(world, &[])
+        let broken = self.break_deadlocks(world, &[]);
+        self.resume_after_evasion(&world.topology, &broken);
+        broken
     }
 
     pub(crate) fn break_deadlocks(
@@ -1112,46 +1161,42 @@ impl TrafficCoordinator {
                             .copied()
                             .filter(|&h| self.agent_yields[h] < YIELD_LIMIT),
                     );
+                    if let Some(holder) = fresh_yielder {
+                        yielders.push(ForkliftId::new(holder as u32));
+                        break;
+                    }
                     let in_aisle = |idx: usize| {
                         self.routes[idx]
                             .as_ref()
                             .and_then(|r| r.current_node())
                             .is_some_and(|n| world.topology.nodes[n.index()].aisle_id.is_valid())
                     };
-                    let can_escape = |idx: usize| {
-                        self.routes[idx]
-                            .as_ref()
-                            .and_then(|r| r.current_node())
-                            .and_then(|n| {
-                                self.escape_node_avoiding(
-                                    &world.topology,
-                                    ForkliftId::new(idx as u32),
-                                    n,
-                                    reserved,
-                                )
-                            })
-                            .is_some()
+                    let evader = cycle
+                        .iter()
+                        .copied()
+                        .filter_map(|a| {
+                            self.escape_origin(&world.topology, a, reserved)
+                                .map(|origin| (a, origin))
+                        })
+                        .max_by(|&(a, _), &(b, _)| {
+                            in_aisle(b)
+                                .cmp(&in_aisle(a))
+                                .then(start_time(a).total_cmp(&start_time(b)))
+                        });
+                    let (victim, origin) = if let Some(escape) = evader {
+                        escape
+                    } else if let Some(holder) = newest(&mut ahead_holders.iter().copied()) {
+                        yielders.push(ForkliftId::new(holder as u32));
+                        break;
+                    } else {
+                        let v = newest(&mut cycle.iter().copied()).unwrap();
+                        let from = self.routes[v].as_ref().and_then(RoutePlan::current_node);
+                        (v, from.unwrap_or(NodeId::INVALID))
                     };
-                    let evader =
-                        cycle
-                            .iter()
-                            .copied()
-                            .filter(|&a| can_escape(a))
-                            .max_by(|&a, &b| {
-                                in_aisle(b)
-                                    .cmp(&in_aisle(a))
-                                    .then(start_time(a).total_cmp(&start_time(b)))
-                            });
-                    match (fresh_yielder, evader) {
-                        (Some(h), _) => yielders.push(ForkliftId::new(h as u32)),
-                        (None, Some(v)) => victims.push(ForkliftId::new(v as u32)),
-                        (None, None) => match newest(&mut ahead_holders.iter().copied()) {
-                            Some(h) => yielders.push(ForkliftId::new(h as u32)),
-                            None => victims.push(ForkliftId::new(
-                                newest(&mut cycle.iter().copied()).unwrap() as u32,
-                            )),
-                        },
+                    if let Some(slot) = self.evade_from.get_mut(victim) {
+                        *slot = origin;
                     }
+                    victims.push(ForkliftId::new(victim as u32));
                     break;
                 }
                 cur = next;
@@ -1167,12 +1212,6 @@ impl TrafficCoordinator {
             self.deadlocks_broken += 1;
         }
         for &v in &victims {
-            if let Some(origin) = self.evade_from.get_mut(v.index()) {
-                *origin = self.routes[v.index()]
-                    .as_ref()
-                    .and_then(RoutePlan::current_node)
-                    .unwrap_or(NodeId::INVALID);
-            }
             self.clear_agent_reservations(v);
             self.routes[v.index()] = None;
             if let Some(y) = self.agent_yields.get_mut(v.index()) {
@@ -1182,19 +1221,22 @@ impl TrafficCoordinator {
         }
         victims.extend_from_slice(&yielders);
 
-        if !victims.is_empty() {
-            for i in 0..self.routes.len() {
-                if yielders.iter().any(|y| y.index() == i) {
-                    continue;
-                }
-                if let Some(mut plan) = self.routes[i].take() {
-                    self.extend_base_locks(&world.topology, ForkliftId::new(i as u32), &mut plan);
-                    self.routes[i] = Some(plan);
-                }
+        victims
+    }
+
+    pub(crate) fn resume_after_evasion(&mut self, graph: &TopologyGraph, broken: &[ForkliftId]) {
+        if broken.is_empty() {
+            return;
+        }
+        for i in 0..self.routes.len() {
+            let agent = ForkliftId::new(i as u32);
+            if !broken.contains(&agent)
+                && let Some(mut plan) = self.routes[i].take()
+            {
+                self.extend_base_locks(graph, agent, &mut plan);
+                self.routes[i] = Some(plan);
             }
         }
-
-        victims
     }
 }
 
@@ -1408,6 +1450,34 @@ mod tests {
     use super::*;
     use ovo_schema::compiler::compile_layout;
     use ovo_schema::generator::driving_school_spec;
+
+    #[test]
+    fn retreat_needs_a_held_footprint_and_a_reversible_edge() {
+        let mut layout = driving_school_spec(4.2);
+        layout.fleet[0].count = 2;
+        let world = compile_layout(&layout).unwrap();
+        let graph = &world.topology;
+        let mut traffic = TrafficCoordinator::from_world(&world);
+        let agent = ForkliftId::new(0);
+        let current = world.parking_bays[0].approach_node;
+        let reverse = graph.outgoing(current)[0];
+        let previous = graph.edges[reverse.index()].to;
+        let group = graph.nodes[previous.index()].conflict_group;
+        let neighbor = graph.nodes[world.chargers[0].approach_node.index()].conflict_group;
+        traffic.routes[0] =
+            traffic.plan_sipp_route(&world, agent, previous, current, 0.0, 2.0, 0.0);
+        traffic.advance_cursor(graph, agent);
+        traffic.group_conflicts[group.index()].push(neighbor);
+        traffic.take_lock(ForkliftId::new(1), neighbor);
+        assert!(traffic.escape_node(graph, agent, current).is_none());
+        assert_eq!(traffic.escape_origin(graph, 0, &[]), None);
+        traffic.agent_occupied[0].push(group);
+        assert_eq!(traffic.escape_origin(graph, 0, &[]), None);
+        traffic.take_lock(agent, group);
+        assert_eq!(traffic.escape_origin(graph, 0, &[]), Some(previous));
+        traffic.set_edge_blocked(reverse, true);
+        assert_eq!(traffic.escape_origin(graph, 0, &[]), None);
+    }
 
     #[test]
     fn unavailable_detour_preserves_the_original_locks_and_bookings() {

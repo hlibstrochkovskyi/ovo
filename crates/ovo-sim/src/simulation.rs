@@ -160,6 +160,8 @@ impl WarehouseSimulation {
             for &fid in &broken {
                 self.evade(fid.index(), now_s, &reserved);
             }
+            self.traffic
+                .resume_after_evasion(&self.engine.world.topology, &broken);
             for fid in broken {
                 self.engine.traces.push(DecisionTrace::simple(
                     tick,

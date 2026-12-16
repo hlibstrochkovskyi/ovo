@@ -4,7 +4,7 @@ use ovo_schema::spec::{VelocityClass, WmsCommand};
 use ovo_sim::engine::SimConfig;
 use ovo_sim::simulation::WarehouseSimulation;
 use ovo_sim::simulation::inbound::{InboundError, InboundStatus, MAX_WAITING_PER_DOCK};
-use ovo_sim::state::{PalletLocation, SlotOccupancy};
+use ovo_sim::state::{PalletLocation, SlotOccupancy, status_flags};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -231,18 +231,10 @@ fn shared_aprons_serve_oldest_requests_and_release_independent_docks() {
     }
 }
 
-#[test]
-fn hub_stores_a_burst_clears_the_north_road_and_ships_a_wave() {
-    use ovo_schema::ids::ForkliftId;
-    use ovo_sim::state::status_flags;
-    let mut sim = hub();
-    for id in 1..=24 {
-        sim.enqueue_inbound(&put(&sim, id, &format!("IN-{:02}", (id - 1) % 6)))
-            .unwrap();
-    }
-    for _ in 0..40000 {
+fn run_until_parked(sim: &mut WarehouseSimulation, orders: u64, limit: u64) {
+    for _ in 0..limit {
         sim.step();
-        if sim.wms.completed_putaways == 24
+        if sim.wms.completed_putaways == orders
             && sim
                 .wms
                 .active_task_by_forklift
@@ -253,9 +245,65 @@ fn hub_stores_a_burst_clears_the_north_road_and_ships_a_wave() {
                         || sim.engine.forklifts.status_flags[i] & status_flags::CHARGING != 0
                 })
         {
-            break;
+            return;
         }
     }
+    panic!(
+        "stored {}/{} pallets, {} trucks still moving or waiting",
+        sim.wms.completed_putaways,
+        orders,
+        sim.wms
+            .active_task_by_forklift
+            .iter()
+            .enumerate()
+            .filter(|(i, task)| task.is_valid()
+                && sim.engine.forklifts.status_flags[*i] & status_flags::CHARGING == 0)
+            .count()
+    );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "long simulation with 180 trucks")]
+fn mega_fleet_clears_a_wave_through_tight_aisles() {
+    let cfg = MegaWarehouseConfig {
+        aisle_width_m: 3.8,
+        ..Default::default()
+    };
+    let mut sim = WarehouseSimulation::new(
+        Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap()),
+        SimConfig {
+            parallel: false,
+            ..Default::default()
+        },
+    );
+    let orders = 4 * u64::from(cfg.inbound_docks);
+    for id in 1..=orders {
+        let dock = format!("IN-{:02}", (id - 1) % u64::from(cfg.inbound_docks));
+        sim.enqueue_inbound(&put(&sim, id, &dock)).unwrap();
+    }
+    run_until_parked(&mut sim, orders, 90000);
+    assert_eq!(sim.engine.total_collisions, 0);
+    assert_eq!(sim.inbound_waiting(), 0);
+    assert!(
+        sim.inbound_docks()
+            .iter()
+            .all(|d| d.completed == 4 && d.active_command.is_none())
+    );
+    assert_eq!(
+        sim.wms.slot_index.free_rack_count() + orders as usize,
+        sim.engine.world.slots.rack_slot_ids.len()
+    );
+}
+
+#[test]
+fn hub_stores_a_burst_clears_the_north_road_and_ships_a_wave() {
+    use ovo_schema::ids::ForkliftId;
+    let mut sim = hub();
+    for id in 1..=24 {
+        sim.enqueue_inbound(&put(&sim, id, &format!("IN-{:02}", (id - 1) % 6)))
+            .unwrap();
+    }
+    run_until_parked(&mut sim, 24, 40000);
     assert_eq!(sim.wms.completed_putaways, 24);
     assert_eq!(sim.engine.total_collisions, 0);
     assert!(
