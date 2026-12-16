@@ -200,16 +200,19 @@ impl AppState {
     }
 
     pub async fn advance_if_running(&self) {
-        let mut session = self.session.clone().write_owned().await;
-        if session.running {
-            tokio::task::spawn_blocking(move || {
-                for _ in 0..session.speed {
-                    session.step();
+        let session = self.session.clone();
+        tokio::task::spawn_blocking(move || {
+            let speed = session.blocking_read().speed;
+            for _ in 0..speed {
+                let mut session = session.blocking_write();
+                if !session.running {
+                    return;
                 }
-            })
-            .await
-            .expect("simulation step failed");
-        }
+                session.step();
+            }
+        })
+        .await
+        .expect("simulation step failed");
     }
 }
 
