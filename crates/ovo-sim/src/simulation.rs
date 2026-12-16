@@ -49,6 +49,7 @@ pub struct WarehouseSimulation {
     dispatch_scratch: Vec<DispatchCandidateFeatures>,
     busy_pickups: Vec<bool>,
     next_obstacle_id: u32,
+    pub shift: Option<crate::shift::ShiftDriver>,
 }
 
 impl WarehouseSimulation {
@@ -77,6 +78,7 @@ impl WarehouseSimulation {
             dispatch_scratch: Vec::with_capacity(64),
             busy_pickups: vec![false; world.topology.aisles.len()],
             next_obstacle_id: 1,
+            shift: None,
         };
         for i in 0..n {
             sim.refresh_occupancy(i);
@@ -155,6 +157,29 @@ impl WarehouseSimulation {
             duration_ticks,
         ));
         Ok(())
+    }
+
+    pub fn start_shift(&mut self, plan: crate::shift::ShiftPlan) -> Result<(), &'static str> {
+        if self
+            .shift
+            .as_ref()
+            .is_some_and(|s| !s.finished(self.engine.tick))
+        {
+            return Err("a shift is already running");
+        }
+        self.shift = Some(crate::shift::ShiftDriver::start(plan, self)?);
+        Ok(())
+    }
+
+    pub fn stop_shift(&mut self) -> Result<(), &'static str> {
+        let tick = self.engine.tick;
+        match self.shift.as_mut() {
+            Some(s) if !s.finished(tick) => {
+                s.end_tick = tick;
+                Ok(())
+            }
+            _ => Err("no shift is running"),
+        }
     }
 
     pub fn place_obstacle(
@@ -406,6 +431,10 @@ impl WarehouseSimulation {
         let now_s = tick as f32 * self.engine.config.dt;
 
         self.expire_obstacles();
+        if let Some(mut shift) = self.shift.take() {
+            shift.step(self);
+            self.shift = Some(shift);
+        }
         if tick.is_multiple_of(20) {
             self.traffic.prune_expired(now_s);
             self.reroute_blocked_traffic(now_s);

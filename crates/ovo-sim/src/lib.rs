@@ -8,6 +8,7 @@ pub mod pilot;
 pub mod replay;
 pub mod rng;
 pub mod shield;
+pub mod shift;
 pub mod simulation;
 pub mod spatial;
 pub mod state;

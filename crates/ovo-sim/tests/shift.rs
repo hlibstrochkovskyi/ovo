@@ -1,0 +1,136 @@
+use ovo_schema::compiler::compile_layout;
+use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
+use ovo_sim::engine::SimConfig;
+use ovo_sim::shift::ShiftPlan;
+use ovo_sim::simulation::WarehouseSimulation;
+use std::sync::Arc;
+
+fn plan(hours: f32) -> ShiftPlan {
+    ShiftPlan {
+        hours,
+        inbound_per_hour: 60.0,
+        outbound_per_hour: 40.0,
+        start_hour: 9.0,
+        seed: 3,
+        initial_fill: 0.3,
+        skus: 200,
+    }
+}
+
+fn warehouse(parallel: bool) -> WarehouseSimulation {
+    let cfg = MegaWarehouseConfig {
+        width_m: 80.0,
+        depth_m: 55.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: 8,
+        inbound_docks: 3,
+        outbound_docks: 3,
+        charger_count: 6,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    WarehouseSimulation::new(
+        world,
+        SimConfig {
+            parallel,
+            ..SimConfig::default()
+        },
+    )
+}
+
+#[test]
+fn a_shift_generates_seeded_mixed_demand_and_stops_on_time() {
+    let mut sim = warehouse(false);
+    sim.start_shift(plan(0.25)).unwrap();
+    assert!(sim.engine.pallets.records.len() > 50);
+    assert_eq!(
+        sim.start_shift(plan(0.25)),
+        Err("a shift is already running")
+    );
+    let end = sim.shift.as_ref().unwrap().end_tick;
+    assert_eq!(end, 18_000);
+    while sim.engine.tick < end + 400 {
+        sim.step();
+    }
+    let stats = sim.shift.as_ref().unwrap().stats;
+    let expected_in = 60.0 * 0.25 * f64::from(plan(0.25).demand_factor(0.125));
+    assert!(
+        (stats.inbound_requested as f64 - expected_in).abs() <= 2.0,
+        "{stats:?}"
+    );
+    assert!(stats.outbound_requested >= 8, "{stats:?}");
+    assert_eq!(stats.outbound_without_stock, 0);
+    assert!(sim.wms.completed_putaways > 0 && sim.wms.completed_orders > 0);
+    assert_eq!(sim.engine.total_collisions, 0);
+    let after = sim.shift.as_ref().unwrap().stats;
+    sim.step();
+    assert_eq!(sim.shift.as_ref().unwrap().stats, after);
+    sim.start_shift(ShiftPlan {
+        initial_fill: 0.0,
+        ..plan(0.1)
+    })
+    .unwrap();
+    assert_eq!(sim.stop_shift(), Ok(()));
+    assert_eq!(sim.stop_shift(), Err("no shift is running"));
+}
+
+#[test]
+fn shifts_replay_identically_and_validate_plans() {
+    let run = |parallel: bool| {
+        let mut sim = warehouse(parallel);
+        sim.start_shift(plan(0.05)).unwrap();
+        while sim.engine.tick < 4000 {
+            sim.step();
+        }
+        sim.engine.state_hash()
+    };
+    assert_eq!(run(false), run(false));
+    assert_eq!(run(false), run(true));
+    let mut sim = warehouse(false);
+    for bad in [
+        ShiftPlan {
+            hours: 0.0,
+            ..plan(1.0)
+        },
+        ShiftPlan {
+            hours: f32::NAN,
+            ..plan(1.0)
+        },
+        ShiftPlan {
+            inbound_per_hour: -1.0,
+            ..plan(1.0)
+        },
+        ShiftPlan {
+            start_hour: 24.0,
+            ..plan(1.0)
+        },
+        ShiftPlan {
+            initial_fill: 0.95,
+            ..plan(1.0)
+        },
+        ShiftPlan {
+            skus: 0,
+            ..plan(1.0)
+        },
+    ] {
+        assert!(sim.start_shift(bad).is_err());
+    }
+    sim.submit_command(&ovo_schema::spec::WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 1,
+        pallet_spec_id: sim.engine.world.pallets[0].id.clone(),
+        mass_kg: 400.0,
+        velocity_class: ovo_schema::spec::VelocityClass::A,
+        source_dock_id: "IN-00".into(),
+        target_address: None,
+    });
+    assert_eq!(
+        sim.start_shift(plan(1.0)),
+        Err("inventory can only be seeded before any work")
+    );
+    let quiet = plan(1.0);
+    assert!(quiet.demand_factor(0.0) < quiet.demand_factor(6.0));
+    assert!(quiet.demand_factor(17.0) < quiet.demand_factor(6.0));
+}
