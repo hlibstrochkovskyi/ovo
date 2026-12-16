@@ -52,20 +52,42 @@ struct Session {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Input {
-    Command { command: WmsCommand },
-    Enqueue { command: WmsCommand },
-    CancelInbound { command_id: u64 },
-    SetShield { enabled: bool },
+    Command {
+        command: WmsCommand,
+    },
+    Enqueue {
+        command: WmsCommand,
+    },
+    CancelInbound {
+        command_id: u64,
+    },
+    SetShield {
+        enabled: bool,
+    },
+    FaultForklift {
+        forklift_id: u32,
+        duration_ticks: u32,
+    },
+    RepairForklift {
+        forklift_id: u32,
+    },
     SwapPilotDeterministic,
-    SwapPilotNeural { model: MlpModel },
+    SwapPilotNeural {
+        model: MlpModel,
+    },
     SwapSlotterHeuristic,
-    SwapSlotterNeural { model: MlpModel },
+    SwapSlotterNeural {
+        model: MlpModel,
+    },
     SwapDispatcherHeuristic,
-    SwapDispatcherNeural { model: MlpModel },
+    SwapDispatcherNeural {
+        model: MlpModel,
+    },
 }
 
 enum Effect {
     Control,
+    Rejected(&'static str),
     Command(CommandAck),
     Inbound(Result<bool, InboundError>),
 }
@@ -82,8 +104,21 @@ impl Effect {
 }
 
 impl Input {
-    fn validate(&self) -> Result<(), &'static str> {
+    fn validate(&self, fleet_size: usize, tick: u64) -> Result<(), &'static str> {
         match self {
+            Self::FaultForklift { forklift_id, .. } | Self::RepairForklift { forklift_id }
+                if *forklift_id as usize >= fleet_size =>
+            {
+                Err("unknown forklift")
+            }
+            Self::FaultForklift {
+                duration_ticks: 0, ..
+            } => Err("fault duration must be positive"),
+            Self::FaultForklift { duration_ticks, .. }
+                if tick.checked_add(u64::from(*duration_ticks)).is_none() =>
+            {
+                Err("fault deadline overflow")
+            }
             Self::SwapPilotNeural { model } => model.check_shape(MICRO_OBS_DIM, 2, 256),
             Self::SwapSlotterNeural { model } => model.check_shape(SLOT_FEAT_DIM, 1, 128),
             Self::SwapDispatcherNeural { model } => model.check_shape(DISPATCH_FEAT_DIM, 1, 128),
@@ -99,6 +134,20 @@ impl Input {
                 return Effect::Inbound(sim.cancel_inbound(*command_id));
             }
             Self::SetShield { enabled } => sim.set_shield_enabled(*enabled),
+            Self::FaultForklift {
+                forklift_id,
+                duration_ticks,
+            } => {
+                if let Err(why) = sim.fault_forklift(ForkliftId::new(*forklift_id), *duration_ticks)
+                {
+                    return Effect::Rejected(why);
+                }
+            }
+            Self::RepairForklift { forklift_id } => {
+                if let Err(why) = sim.repair_forklift(ForkliftId::new(*forklift_id)) {
+                    return Effect::Rejected(why);
+                }
+            }
             Self::SwapPilotDeterministic => sim.swap_pilot(Box::new(DeterministicPilot)),
             Self::SwapPilotNeural { model } => {
                 sim.swap_pilot(Box::new(NeuralPilot::new(model.clone())))
@@ -425,19 +474,14 @@ async fn sim_control(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ControlRequest>,
 ) -> Result<Json<ControlResponse>, (StatusCode, &'static str)> {
-    if let ControlRequest::Input(input) = &req {
-        if matches!(
-            input,
-            Input::Command { .. } | Input::Enqueue { .. } | Input::CancelInbound { .. }
-        ) {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "use the command or inbound endpoint",
-            ));
-        }
-        input
-            .validate()
-            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    if let ControlRequest::Input(
+        Input::Command { .. } | Input::Enqueue { .. } | Input::CancelInbound { .. },
+    ) = &req
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "use the command or inbound endpoint",
+        ));
     }
     let mut session = state.session.clone().write_owned().await;
     tokio::task::spawn_blocking(move || {
@@ -462,7 +506,12 @@ async fn sim_control(
                 .seek(tick)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
             ControlRequest::Input(input) => {
-                session.submit(input);
+                input
+                    .validate(session.sim.engine.forklifts.len(), session.sim.engine.tick)
+                    .map_err(|why| (StatusCode::UNPROCESSABLE_ENTITY, why))?;
+                if let Effect::Rejected(why) = session.submit(input) {
+                    return Err((StatusCode::CONFLICT, why));
+                }
             }
         }
         Ok(Json(ControlResponse {
@@ -496,6 +545,8 @@ struct AgentTelemetryResponse {
     pilot: &'static str,
     waiting_on: Option<u32>,
     stopped_by: Option<u32>,
+    fault_until_tick: Option<u64>,
+    tick_seconds: f32,
     task: Option<TaskView>,
     lidar_ranges: Vec<f32>,
     route_points: Vec<[f32; 2]>,
@@ -580,6 +631,9 @@ async fn agent_telemetry(
         pilot: sim.pilot.name(),
         waiting_on: waiting.is_valid().then_some(waiting.0),
         stopped_by: sim.engine.stopped_by(idx).map(|fid| fid.0),
+        fault_until_tick: Some(sim.engine.forklifts.fault_until_tick[idx])
+            .filter(|&until| until > sim.engine.tick),
+        tick_seconds: sim.engine.config.dt,
         task,
         lidar_ranges: lidar.to_vec(),
         route_points,

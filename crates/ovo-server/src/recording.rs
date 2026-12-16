@@ -89,7 +89,7 @@ impl Session {
             }
             event
                 .input
-                .validate()
+                .validate(self.sim.engine.forklifts.len(), event.tick)
                 .map_err(|why| format!("tick {}: {why}", event.tick))?;
             previous = event.tick;
         }
@@ -102,6 +102,7 @@ impl Session {
                 let reason = match effect {
                     Effect::Command(ack) => format!("{ack:?}"),
                     Effect::Inbound(result) => format!("{result:?}"),
+                    Effect::Rejected(why) => why.to_owned(),
                     Effect::Control => unreachable!(),
                 };
                 return Err(format!(

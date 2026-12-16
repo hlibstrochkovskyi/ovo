@@ -70,6 +70,11 @@ button.primary.on { background: #3a2a0f; border-color: #8a5a12; color: var(--war
 .agent > header div { display: flex; gap: 4px; }
 #agent-blocker { margin: 10px 12px 0; width: calc(100% - 24px); text-align: left; color: var(--accent); }
 #agent-blocker:hover, #agent-blocker:focus-visible { border-color: var(--accent); }
+#agent-fault:not([hidden]) { display: flex; align-items: center; gap: 8px; padding: 10px 12px 0; }
+#agent-fault select, #fault-countdown { flex: 1; min-width: 0; }
+#fault-countdown { color: var(--warn); font-variant-numeric: tabular-nums; }
+#fault-action:disabled { opacity: 0.6; cursor: wait; }
+#agent-fault :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #agent-body { padding: 10px 12px; }
 .agent dl { display: grid; grid-template-columns: 64px 1fr; gap: 4px 10px; margin: 0; }
 .agent dt { color: var(--muted); }

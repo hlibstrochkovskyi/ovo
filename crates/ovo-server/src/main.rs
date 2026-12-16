@@ -38,6 +38,9 @@ Layout writes the selected layout to stdout. Validate prints its engineering rep
 Pilot model loads a trained driving-school checkpoint (training/train_pilot.py) as
 the fork-insertion pilot at the start position; the swap is part of the recording.
 Save writes a new recording file. Resume a recording at its saved position with --recording.
+Faults suspend a truck's job until its deadline or an earlier repair. Example events
+[{"tick":100,"action":"fault_forklift","forklift_id":0,"duration_ticks":600},
+ {"tick":300,"action":"repair_forklift","forklift_id":0}]
 Export the live session with GET /api/sim/recording and inspect it with GET /api/sim/status.
 
 Example event file

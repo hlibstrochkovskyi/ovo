@@ -300,6 +300,8 @@ async fn invalid_scripts_fail_before_stepping_and_control_cannot_submit_orders()
     for events in [
         json!([{"tick":5,"action":"set_shield","enabled":true},{"tick":1,"action":"set_shield","enabled":true}]),
         json!([{"tick":21,"action":"set_shield","enabled":true}]),
+        json!([{"tick":10,"action":"fault_forklift","forklift_id":9,"duration_ticks":10}]),
+        json!([{"tick":10,"action":"fault_forklift","forklift_id":0,"duration_ticks":0}]),
     ] {
         assert!(
             state
@@ -454,4 +456,68 @@ async fn mission_control_reads_world_occupancy_agents_and_static_files() {
         StatusCode::NOT_FOUND
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn timed_faults_replay_and_rejected_repairs_preserve_the_future() {
+    let state = AppState::new(&driving_school_spec(4.2), SimConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    let fault = json!({"action":"fault_forklift","forklift_id":0,"duration_ticks":60});
+    let repair = json!({"action":"repair_forklift","forklift_id":0});
+    let telemetry = "/api/sim/agent/0/telemetry";
+    for invalid in [
+        json!({"action":"fault_forklift","forklift_id":1,"duration_ticks":60}),
+        json!({"action":"fault_forklift","forklift_id":0,"duration_ticks":0}),
+        json!({"action":"repair_forklift","forklift_id":5}),
+    ] {
+        call(&app, CONTROL, invalid, StatusCode::UNPROCESSABLE_ENTITY).await;
+    }
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"step","ticks":10}),
+        StatusCode::OK,
+    )
+    .await;
+    call(&app, CONTROL, fault.clone(), StatusCode::OK).await;
+    call(&app, CONTROL, fault, StatusCode::CONFLICT).await;
+    let active = call(&app, telemetry, Value::Null, StatusCode::OK).await;
+    assert_eq!(active["fault_until_tick"], 70);
+    assert_eq!(state.report().await.kpi.faulted_agents, 1);
+    let end = state.run_until(vec![], 70).await.unwrap();
+    assert_eq!(end.kpi.faulted_agents, 0);
+    assert_eq!(end.input_count, 1);
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"seek","tick":3}),
+        StatusCode::OK,
+    )
+    .await;
+    call(&app, CONTROL, repair.clone(), StatusCode::CONFLICT).await;
+    assert_eq!(state.report().await.latest_tick, 70);
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"seek","tick":30}),
+        StatusCode::OK,
+    )
+    .await;
+    let replay = state.recording().await.restore().unwrap();
+    assert_eq!(replay.report().await.kpi.faulted_agents, 1);
+    assert_eq!(
+        replay.run_until(vec![], 70).await.unwrap().physics_hash,
+        end.physics_hash
+    );
+    call(&app, CONTROL, repair, StatusCode::OK).await;
+    let branch = state.report().await;
+    assert_eq!(branch.latest_tick, 30);
+    assert_eq!(branch.kpi.faulted_agents, 0);
+    assert_eq!(branch.input_count, 2);
+    let restored = state.recording().await.restore().unwrap();
+    assert_eq!(restored.report().await.physics_hash, branch.physics_hash);
+    assert_eq!(
+        call(&app, telemetry, Value::Null, StatusCode::OK).await["fault_until_tick"],
+        Value::Null
+    );
 }

@@ -102,6 +102,8 @@ export interface Telemetry {
   pilot: string;
   waiting_on: number | null;
   stopped_by?: number | null;
+  fault_until_tick?: number | null;
+  tick_seconds?: number;
   task: {
     id: number;
     kind: string;

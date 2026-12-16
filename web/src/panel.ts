@@ -13,6 +13,8 @@ const REASONS: Record<number, string> = {
   203: "Collision with forklift",
   204: "Overhead beam contact",
   205: "Dock alignment error",
+  206: "Simulated fault started",
+  207: "Forklift repaired",
   300: "Pallet picked",
   301: "Pallet placed",
   400: "Waiting for corridor lock",
@@ -200,9 +202,42 @@ export class Panel {
       .join("");
   }
 
+  private showFaultControls(t: Telemetry | null) {
+    const row = el("agent-fault");
+    const dt = t?.tick_seconds;
+    row.hidden = !dt || t?.fault_until_tick === undefined;
+    if (!dt || !t || row.hidden) return;
+
+    const duration = el<HTMLSelectElement>("fault-duration");
+    const countdown = el("fault-countdown");
+    const action = el<HTMLButtonElement>("fault-action");
+    const until = t.fault_until_tick;
+    duration.hidden = until != null;
+    countdown.hidden = until == null;
+    if (until != null) {
+      const remaining = Math.max(0, (until - t.tick) * dt);
+      countdown.textContent = `Repair in ${clock(Math.ceil(remaining))}`;
+    }
+    action.textContent = until == null ? "Simulate fault" : "Repair now";
+    action.onclick = async () => {
+      if (this.status && this.status.latest_tick > this.status.kpi.tick
+          && !confirm("This change replaces the recorded future. Continue?")) return;
+      const forklift_id = t.forklift_id;
+      action.disabled = true;
+      try {
+        await this.control(until == null
+          ? { action: "fault_forklift", forklift_id, duration_ticks: Math.max(1, Math.round(Number(duration.value) / dt)) }
+          : { action: "repair_forklift", forklift_id });
+      } finally {
+        action.disabled = false;
+      }
+    };
+  }
+
   showAgent(t: Telemetry | null, id: number | null) {
     const card = el("agent");
     card.hidden = id === null;
+    this.showFaultControls(t);
     const blocker = el<HTMLButtonElement>("agent-blocker");
     const other = t?.stopped_by ?? t?.waiting_on;
     blocker.hidden = other == null;
