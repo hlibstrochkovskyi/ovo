@@ -281,6 +281,84 @@ impl WarehouseSimulation {
         }
     }
 
+    fn open_reachability(&self, from: NodeId) -> Vec<bool> {
+        let graph = &self.engine.world.topology;
+        let mut seen = vec![false; graph.nodes.len()];
+        let mut stack = vec![from];
+        seen[from.index()] = true;
+        while let Some(u) = stack.pop() {
+            for &e in graph.outgoing(u) {
+                let v = graph.edges[e.index()].to;
+                if !self.traffic.edge_blocked[e.index()] && !seen[v.index()] {
+                    seen[v.index()] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        seen
+    }
+
+    fn retarget_cut_off_putaway(&mut self, i: usize) {
+        let tid = self.wms.active_task_by_forklift[i];
+        let Some(task) = self.wms.tasks.get(tid.index()).copied() else {
+            return;
+        };
+        let world = self.engine.world.clone();
+        let pos = self.engine.forklifts.pose(i).position();
+        let Some(start) = world.topology.nearest_node(pos) else {
+            return;
+        };
+        let reach = self.open_reachability(start);
+        if task.status == TaskStatus::Assigned
+            && task.source_slot.is_valid()
+            && !reach[world.slots.approach_node[task.source_slot.index()].index()]
+            && self.wms.unassign_task(ForkliftId::new(i as u32)).is_some()
+        {
+            self.release_route_keep_footprint(i);
+            self.engine.forklifts.target_slot[i] = ovo_schema::ids::SlotId::INVALID;
+            self.engine.traces.push(DecisionTrace::simple(
+                self.engine.tick,
+                ForkliftId::new(i as u32),
+                DecisionLayer::WmsDispatch,
+                TraceSeverity::Yield,
+                reason::TASK_RELEASED,
+                tid.0,
+            ));
+            return;
+        }
+        if task.kind != TaskKind::Putaway || task.status != TaskStatus::InTransitLoaded {
+            return;
+        }
+        let approach =
+            |sid: ovo_schema::ids::SlotId| reach[world.slots.approach_node[sid.index()].index()];
+        if approach(task.target_slot) {
+            return;
+        }
+        let Some(chosen) = self.wms.retarget_putaway(
+            &world,
+            &mut self.engine.slots,
+            &self.engine.pallets,
+            self.slotter.as_ref(),
+            &self.traffic.aisle_congestion,
+            tid,
+            pos,
+            &approach,
+            &mut self.slot_scratch,
+        ) else {
+            return;
+        };
+        self.engine.forklifts.target_slot[i] = chosen;
+        self.release_route_keep_footprint(i);
+        self.engine.traces.push(DecisionTrace::simple(
+            self.engine.tick,
+            ForkliftId::new(i as u32),
+            DecisionLayer::WmsSlotting,
+            TraceSeverity::Yield,
+            reason::SLOT_RETARGETED,
+            chosen.0,
+        ));
+    }
+
     fn crosses_blocked_edge(&self, i: usize) -> bool {
         self.traffic.routes[i].as_ref().is_some_and(|r| {
             r.edges[r.cursor.min(r.edges.len())..]
@@ -384,6 +462,27 @@ impl WarehouseSimulation {
                         speed,
                     );
                 }
+                let routeless = self.traffic.routes[i].is_none()
+                    && self.engine.forklifts.dock_phase[i] == DockPhase::Transit;
+                if self.crosses_blocked_edge(i) || routeless {
+                    self.retarget_cut_off_putaway(i);
+                }
+                let fid = ForkliftId::new(i as u32);
+                if self.crosses_blocked_edge(i)
+                    && self.engine.forklifts.dock_phase[i] == DockPhase::Transit
+                    && self.traffic.waiting_on.contains(&fid)
+                {
+                    let reserved: Vec<_> = self
+                        .engine
+                        .world
+                        .parking_bays
+                        .iter()
+                        .filter(|pb| self.wms.parking_reserved_by[pb.id.index()].is_valid())
+                        .map(|pb| pb.approach_node)
+                        .collect();
+                    self.release_route_keep_footprint(i);
+                    self.evade(i, now_s, &reserved);
+                }
             }
         }
         for i in 0..self.traffic.waiting_on.len() {
@@ -469,6 +568,21 @@ impl WarehouseSimulation {
                     32,
                     &mut self.dispatch_scratch,
                 );
+                if !self.engine.obstacles.is_empty()
+                    && let Some(start) = self.engine.world.topology.nearest_node(pos)
+                {
+                    let reach = self.open_reachability(start);
+                    let world = &self.engine.world;
+                    let tasks = &self.wms.tasks;
+                    self.dispatch_scratch.retain(|c| {
+                        let node = if c.is_charger {
+                            world.chargers[c.charger_id.index()].approach_node
+                        } else {
+                            world.slots.approach_node[tasks[c.task_id.index()].source_slot.index()]
+                        };
+                        reach[node.index()]
+                    });
+                }
                 let dec = self.dispatcher.select_action(
                     &self.engine.world,
                     &self.wms,

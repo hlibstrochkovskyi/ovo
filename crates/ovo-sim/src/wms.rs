@@ -341,6 +341,8 @@ pub struct WmsState {
     pub total_order_cycle_ticks: u64,
     pub completed_putaways: u64,
     pub completed_relocations: u64,
+    pub pinned_targets: rustc_hash::FxHashSet<TaskId>,
+    pub retargeted_putaways: u64,
 }
 
 impl WmsState {
@@ -389,6 +391,8 @@ impl WmsState {
             total_order_cycle_ticks: 0,
             completed_putaways: 0,
             completed_relocations: 0,
+            pinned_targets: Default::default(),
+            retargeted_putaways: 0,
         }
     }
 
@@ -497,6 +501,65 @@ impl WmsState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn retarget_putaway(
+        &mut self,
+        world: &CompiledWorld,
+        slots: &mut SlotStateSoA,
+        pallets: &PalletStore,
+        slotter: &dyn Slotter,
+        aisle_congestion: &[f32],
+        task_id: TaskId,
+        from: Vec2,
+        reachable: &dyn Fn(SlotId) -> bool,
+        scratch: &mut Vec<SlotCandidateFeatures>,
+    ) -> Option<SlotId> {
+        let task = *self.tasks.get(task_id.index())?;
+        if task.kind != TaskKind::Putaway || self.pinned_targets.contains(&task_id) {
+            return None;
+        }
+        let record = *pallets.get(task.pallet_id)?;
+        let pallet = &world.pallets[record.archetype_idx as usize];
+        let old = task.target_slot;
+        self.slot_index.sample_eligible(
+            world,
+            slots,
+            from,
+            self.outbound_centroid,
+            record.velocity_class,
+            record.mass_kg,
+            aisle_congestion,
+            32,
+            scratch,
+            |sid| {
+                sid != old
+                    && reachable(sid)
+                    && validate_storage(world, slots, sid, pallet, record.mass_kg).is_ok()
+            },
+        );
+        let chosen = slotter
+            .select_slot(
+                world,
+                record.sku_id,
+                record.velocity_class,
+                record.mass_kg,
+                scratch,
+            )?
+            .chosen_slot;
+        if !scratch.iter().any(|c| c.slot_id == chosen) || !slots.reserve_inbound(chosen, task_id) {
+            return None;
+        }
+        if old.is_valid() && slots.reserved_by_task[old.index()] == task_id {
+            slots.occupancy[old.index()] = SlotOccupancy::Empty;
+            slots.reserved_by_task[old.index()] = TaskId::INVALID;
+            self.slot_index.mark_free(old, None);
+        }
+        self.slot_index.mark_reserved(chosen);
+        self.tasks[task_id.index()].target_slot = chosen;
+        self.retargeted_putaways += 1;
+        Some(chosen)
+    }
+
     fn try_submit(
         &mut self,
         world: &CompiledWorld,
@@ -606,6 +669,9 @@ impl WmsState {
                     completed_tick: 0,
                 });
                 self.pending_task_ids.push(task_id);
+                if target.is_some() {
+                    self.pinned_targets.insert(task_id);
+                }
                 CommandAck::Accepted(task_id)
             }
             WmsCommand::Retrieve {
@@ -949,6 +1015,20 @@ impl WmsState {
         }
         self.release_parking(forklift);
         true
+    }
+
+    pub fn unassign_task(&mut self, forklift: ForkliftId) -> Option<TaskId> {
+        let task_id = *self.active_task_by_forklift.get(forklift.index())?;
+        let task = self.tasks.get_mut(task_id.index())?;
+        if task.status != TaskStatus::Assigned || task.kind == TaskKind::Charge {
+            return None;
+        }
+        task.status = TaskStatus::Pending;
+        task.assigned_forklift = ForkliftId::INVALID;
+        task.started_tick = 0;
+        self.active_task_by_forklift[forklift.index()] = TaskId::INVALID;
+        self.pending_task_ids.push(task_id);
+        Some(task_id)
     }
 
     pub fn assign_charger(

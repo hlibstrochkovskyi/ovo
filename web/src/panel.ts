@@ -22,6 +22,9 @@ const REASONS: Record<number, string> = {
   500: "Task assigned",
   501: "Slot selected",
   502: "Charger assigned",
+  503: "Re-slotted around a closure",
+  504: "Job released: pickup cut off",
+  208: "Collision with obstacle",
 };
 
 const PILOTS: Record<string, string> = {

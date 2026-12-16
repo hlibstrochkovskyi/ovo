@@ -219,9 +219,14 @@ fn hub_traffic_waits_short_of_a_road_closure_and_recovers() {
         .place_obstacle(Vec2::new(40.0, 12.5), Vec2::new(4.0, 2.4), 0.0, None)
         .unwrap();
     let shield_before = sim.engine.total_shield_interventions;
-    while sim.engine.tick < 4640 {
+    while sim.engine.tick < 8000 {
         sim.step();
     }
+    assert!(
+        sim.wms.completed_putaways >= 4,
+        "the closure stopped the hub: {} putaways",
+        sim.wms.completed_putaways
+    );
     let pushed = sim.engine.total_shield_interventions - shield_before;
     assert!(
         pushed < 400,
@@ -237,6 +242,48 @@ fn hub_traffic_waits_short_of_a_road_closure_and_recovers() {
         sim.wms.completed_putaways >= stored + 4,
         "only {stored} -> {} putaways after reopening",
         sim.wms.completed_putaways
+    );
+    assert_eq!(sim.engine.total_collisions, 0);
+}
+
+#[test]
+fn a_loaded_pallet_is_reslotted_when_its_cell_is_cut_off() {
+    let mut sim = small_hub(1);
+    let world = sim.engine.world.clone();
+    let command = WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 7,
+        pallet_spec_id: world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-01".into(),
+        target_address: None,
+    };
+    let CommandAck::Accepted(tid) = sim.submit_command(&command) else {
+        panic!("putaway rejected")
+    };
+    while sim.wms.tasks[tid.index()].status != ovo_sim::wms::TaskStatus::InTransitLoaded {
+        sim.step();
+        assert!(sim.engine.tick < 4000, "pallet never picked");
+    }
+    let first = sim.wms.tasks[tid.index()].target_slot;
+    let approach = world.topology.nodes[world.slots.approach_node[first.index()].index()].pos;
+    sim.place_obstacle(approach, Vec2::new(1.6, 1.6), 0.0, None)
+        .unwrap();
+    while sim.wms.completed_putaways == 0 {
+        sim.step();
+        assert!(sim.engine.tick < 12000, "pallet never stored");
+    }
+    let stored = sim.wms.tasks[tid.index()].target_slot;
+    assert_ne!(stored, first);
+    assert_eq!(sim.wms.retargeted_putaways, 1);
+    assert_eq!(
+        sim.engine.slots.occupancy[first.index()],
+        ovo_sim::state::SlotOccupancy::Empty
+    );
+    assert_eq!(
+        sim.engine.slots.occupancy[stored.index()],
+        ovo_sim::state::SlotOccupancy::Occupied
     );
     assert_eq!(sim.engine.total_collisions, 0);
 }

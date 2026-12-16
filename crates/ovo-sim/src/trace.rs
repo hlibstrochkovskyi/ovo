@@ -44,6 +44,8 @@ pub mod reason {
     pub const TPG_DEADLOCK_BROKEN: u16 = 401;
     pub const DISPATCH_ASSIGNED: u16 = 500;
     pub const SLOT_SELECTED: u16 = 501;
+    pub const SLOT_RETARGETED: u16 = 503;
+    pub const TASK_RELEASED: u16 = 504;
     pub const CHARGER_ASSIGNED: u16 = 502;
 }
 
