@@ -19,6 +19,7 @@ use ovo_sim::nn::{
 use ovo_sim::pilot::DeterministicPilot;
 use ovo_sim::replay::{PackedForkliftFrame, ReplayRecorder};
 use ovo_sim::simulation::WarehouseSimulation;
+use ovo_sim::simulation::inbound::{InboundError, InboundReceipt};
 use ovo_sim::trace::DecisionTrace;
 use ovo_sim::wms::{AbcCongestionSlotter, CommandAck, HeuristicDispatcher};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,10 @@ struct Session {
 enum Input {
     #[serde(skip)]
     Command(WmsCommand),
+    #[serde(skip)]
+    Enqueue(WmsCommand),
+    #[serde(skip)]
+    CancelInbound(u64),
     SetShield {
         enabled: bool,
     },
@@ -61,6 +66,23 @@ enum Input {
     },
 }
 
+enum Effect {
+    Control,
+    Command(CommandAck),
+    Inbound(Result<bool, InboundError>),
+}
+
+impl Effect {
+    fn changed(&self) -> bool {
+        matches!(
+            self,
+            Self::Control
+                | Self::Command(CommandAck::Accepted(_) | CommandAck::QueuedPendingVacancy)
+                | Self::Inbound(Ok(true))
+        )
+    }
+}
+
 impl Input {
     fn validate(&self) -> Result<(), &'static str> {
         match self {
@@ -71,9 +93,11 @@ impl Input {
         }
     }
 
-    fn apply(&self, sim: &mut WarehouseSimulation) -> Option<CommandAck> {
+    fn apply(&self, sim: &mut WarehouseSimulation) -> Effect {
         match self {
-            Self::Command(cmd) => return Some(sim.submit_command(cmd)),
+            Self::Command(cmd) => return Effect::Command(sim.submit_command(cmd)),
+            Self::Enqueue(cmd) => return Effect::Inbound(sim.enqueue_inbound(cmd)),
+            Self::CancelInbound(id) => return Effect::Inbound(sim.cancel_inbound(*id)),
             Self::SetShield { enabled } => sim.set_shield_enabled(*enabled),
             Self::SwapPilotDeterministic => sim.swap_pilot(Box::new(DeterministicPilot)),
             Self::SwapPilotNeural { model } => {
@@ -90,23 +114,16 @@ impl Input {
                 }))
             }
         }
-        None
+        Effect::Control
     }
 }
 
 impl Session {
-    fn submit(&mut self, input: Input) -> Option<CommandAck> {
+    fn submit(&mut self, input: Input) -> Effect {
         let tick = self.sim.engine.tick;
-        let ack = input.apply(&mut self.sim);
-        if matches!(
-            ack,
-            Some(
-                CommandAck::RejectedInvalidAddress
-                    | CommandAck::RejectedOutOfSpec
-                    | CommandAck::RejectedUnavailable
-            )
-        ) {
-            return ack;
+        let effect = input.apply(&mut self.sim);
+        if !effect.changed() {
+            return effect;
         }
         if tick < self.latest_tick {
             self.inputs
@@ -116,7 +133,7 @@ impl Session {
             self.latest_tick = tick;
         }
         self.inputs.push((tick, input));
-        ack
+        effect
     }
 
     fn step(&mut self) {
@@ -188,6 +205,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/layout/validate", post(validate_layout))
         .route("/api/sim/kpi", get(get_kpi))
         .route("/api/sim/command", post(submit_wms_command))
+        .route("/api/sim/inbound", get(inbound_docks).post(enqueue_inbound))
+        .route(
+            "/api/sim/inbound/{id}",
+            get(inbound_receipt).delete(cancel_inbound),
+        )
         .route("/api/sim/control", post(sim_control))
         .route("/api/sim/agent/{id}/telemetry", get(agent_telemetry))
         .route("/ws/frames", get(ws_frames))
@@ -256,12 +278,9 @@ async fn submit_wms_command(
     State(state): State<Arc<AppState>>,
     Json(cmd): Json<WmsCommand>,
 ) -> Json<AckResponse> {
-    let ack = state
-        .session
-        .write()
-        .await
-        .submit(Input::Command(cmd))
-        .expect("command returns an acknowledgement");
+    let Effect::Command(ack) = state.session.write().await.submit(Input::Command(cmd)) else {
+        unreachable!()
+    };
     let (label, task_id) = match ack {
         CommandAck::Accepted(tid) => ("accepted", Some(tid.0)),
         CommandAck::QueuedPendingVacancy => ("queued_pending_vacancy", None),
@@ -273,6 +292,66 @@ async fn submit_wms_command(
         ack: label.to_string(),
         task_id,
     })
+}
+
+type InboundResponse = Result<Json<InboundReceipt>, (StatusCode, Json<InboundError>)>;
+
+fn inbound_error(error: InboundError) -> (StatusCode, Json<InboundError>) {
+    let code = match error {
+        InboundError::QueueFull => StatusCode::TOO_MANY_REQUESTS,
+        InboundError::UnknownCommand => StatusCode::NOT_FOUND,
+        InboundError::IdConflict | InboundError::AlreadyAdmitted => StatusCode::CONFLICT,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (code, Json(error))
+}
+
+async fn inbound_docks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let session = state.session.read().await;
+    Json(session.sim.inbound_docks()).into_response()
+}
+
+fn get_receipt(session: &Session, id: u64) -> InboundResponse {
+    session
+        .sim
+        .inbound_receipt(id)
+        .map(Json)
+        .ok_or_else(|| inbound_error(InboundError::UnknownCommand))
+}
+
+async fn inbound_receipt(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> InboundResponse {
+    let session = state.session.read().await;
+    get_receipt(&session, id)
+}
+
+async fn enqueue_inbound(
+    State(state): State<Arc<AppState>>,
+    Json(cmd): Json<WmsCommand>,
+) -> InboundResponse {
+    let WmsCommand::Putaway { command_id, .. } = cmd else {
+        return Err(inbound_error(InboundError::NotPutaway));
+    };
+    let mut session = state.session.write().await;
+    let Effect::Inbound(result) = session.submit(Input::Enqueue(cmd)) else {
+        unreachable!()
+    };
+    result.map_err(inbound_error)?;
+    get_receipt(&session, command_id)
+}
+
+async fn cancel_inbound(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> InboundResponse {
+    let mut session = state.session.write().await;
+    let Effect::Inbound(result) = session.submit(Input::CancelInbound(id)) else {
+        unreachable!()
+    };
+    result.map_err(inbound_error)?;
+    get_receipt(&session, id)
 }
 
 #[derive(Deserialize)]

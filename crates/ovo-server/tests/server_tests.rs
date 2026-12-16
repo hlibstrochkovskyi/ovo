@@ -176,3 +176,64 @@ async fn incompatible_models_are_rejected_without_breaking_step() {
     .await;
     assert_eq!(response["tick"], 1);
 }
+
+#[tokio::test]
+async fn inbound_replay_preserves_queue_order_cancellation_and_idempotent_retries() {
+    const INBOUND: &str = "/api/sim/inbound";
+    let spec = driving_school_spec(4.2);
+    let app = build_router(AppState::new(&spec, SimConfig::default()).unwrap());
+    let put = |id, sku| {
+        json!({"type":"putaway","command_id":id,"sku_id":sku,
+        "pallet_spec_id":spec.pallet_catalog[0].id,"mass_kg":500.0,"velocity_class":"a",
+        "source_dock_id":"DS-IN","target_address":null})
+    };
+    let ok = StatusCode::OK;
+    let first = call(&app, INBOUND, put(1, 11), ok).await;
+    assert_eq!(first["status"], "queued");
+    call(&app, INBOUND, put(2, 12), ok).await;
+    assert_eq!(call(&app, KPI, Value::Null, ok).await["queued_inbound"], 2);
+    call(&app, CONTROL, json!({"action":"step","ticks":20}), ok).await;
+    let active = call(&app, "/api/sim/inbound/1", Value::Null, ok).await;
+    assert_eq!(active["status"], "admitted");
+    assert_eq!(active["admitted_tick"], 0);
+    let cancel = |id| {
+        Request::delete(format!("{INBOUND}/{id}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(cancel(1)).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(app.clone().oneshot(cancel(2)).await.unwrap().status(), ok);
+    call(&app, CONTROL, json!({"action":"step","ticks":1600}), ok).await;
+    let done = call(&app, "/api/sim/inbound/1", Value::Null, ok).await;
+    assert_eq!(done["status"], "completed");
+    assert_eq!(
+        call(&app, INBOUND, Value::Null, ok).await[0]["completed"],
+        1
+    );
+    call(&app, CONTROL, json!({"action":"seek","tick":0}), ok).await;
+    assert_eq!(call(&app, INBOUND, put(1, 11), ok).await, first);
+    call(&app, INBOUND, put(1, 99), StatusCode::CONFLICT).await;
+    assert_eq!(call(&app, INBOUND, Value::Null, ok).await[0]["waiting"], 2);
+    call(&app, CONTROL, json!({"action":"seek","tick":1620}), ok).await;
+    assert_eq!(
+        call(&app, "/api/sim/inbound/1", Value::Null, ok).await,
+        done
+    );
+    assert_eq!(
+        call(&app, "/api/sim/inbound/2", Value::Null, ok).await["status"],
+        "cancelled"
+    );
+    call(&app, CONTROL, json!({"action":"seek","tick":5}), ok).await;
+    call(&app, INBOUND, put(3, 13), ok).await;
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"seek","tick":1620}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(call(&app, INBOUND, Value::Null, ok).await[0]["waiting"], 2);
+}
