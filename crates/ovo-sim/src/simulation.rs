@@ -513,11 +513,6 @@ impl WarehouseSimulation {
                         self.engine.forklifts.dock_phase[i] = DockPhase::ExtractReverse;
                     }
                 }
-                DockPhase::ExtractReverse => {
-                    if pose.position().distance(dock.position()) >= p_len + 0.35 {
-                        self.engine.forklifts.dock_phase[i] = DockPhase::LowerToTravel;
-                    }
-                }
                 DockPhase::DropPosition => {
                     let err = dock.to_local(pose.position());
                     if err.x.abs() < 0.10 && err.y.abs() < 0.08 {
@@ -529,8 +524,19 @@ impl WarehouseSimulation {
                         self.engine.forklifts.dock_phase[i] = DockPhase::RetractReverse;
                     }
                 }
-                DockPhase::RetractReverse => {
-                    if pose.position().distance(dock.position()) >= p_len + 0.35 {
+                DockPhase::RetractReverse | DockPhase::ExtractReverse => {
+                    let travel = if self.engine.world.slots.aisle_id[target_slot.index()].is_valid()
+                    {
+                        let brake = crate::kinematics::stopping_distance_m(
+                            spec,
+                            self.engine.forklifts.v_rear[i],
+                        );
+                        (dock.position().distance(pre) - brake)
+                            .max(p_len + self.engine.config.shield.docking_margin_m)
+                    } else {
+                        p_len + 0.35
+                    };
+                    if -dock.to_local(pose.position()).x >= travel {
                         self.engine.forklifts.dock_phase[i] = DockPhase::LowerToTravel;
                     }
                 }

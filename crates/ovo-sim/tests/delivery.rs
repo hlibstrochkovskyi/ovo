@@ -371,7 +371,7 @@ fn dock_ships_in_sequence_at_its_own_rate_and_retries_a_blocked_load() {
 }
 
 #[test]
-fn pilot_backs_into_every_crowded_mega_parking_bay() {
+fn pilot_backs_into_every_crowded_mega_parking_and_charging_bay() {
     use ovo_schema::geom::{Pose2D, Vec2, angle_diff};
     use ovo_sim::kinematics::{ControlCmd, KinematicState, step_kinematics};
     use ovo_sim::pilot::follow_corridor;
@@ -387,9 +387,17 @@ fn pilot_backs_into_every_crowded_mega_parking_bay() {
         pitch < 2.0,
         "mega parking rows should be crowded, got {pitch}"
     );
-    let mut parked = 0;
-    for bay in world.parking_bays.iter().step_by(7) {
-        let bay_node = bay.approach_node;
+    let bays = world
+        .parking_bays
+        .iter()
+        .map(|b| (&b.spec_id, b.pose, b.approach_node))
+        .chain(
+            world
+                .chargers
+                .iter()
+                .map(|c| (&c.spec_id, c.pose, c.approach_node)),
+        );
+    for (name, pose, bay_node) in bays {
         let lane_edge = topology
             .incoming(bay_node)
             .iter()
@@ -399,14 +407,14 @@ fn pilot_backs_into_every_crowded_mega_parking_bay() {
         let lane_node = topology.edges[lane_edge.index()].from;
         let lane = topology.nodes[lane_node.index()].pos;
         for (start, side) in [(1.5f32, 1.0f32), (0.4, -1.0)] {
-            let along = Vec2::new(-bay.pose.yaw.sin(), bay.pose.yaw.cos()) * side;
+            let along = Vec2::new(-pose.yaw.sin(), pose.yaw.cos()) * side;
             let mut state = KinematicState {
                 pose: Pose2D::new(
                     lane.x - along.x * start,
                     lane.y - along.y * start,
                     along.y.atan2(along.x),
                 ),
-                battery_wh: spec.battery_capacity_wh as f64 as f32,
+                battery_wh: spec.battery_capacity_wh,
                 ..KinematicState::default()
             };
             let route = RoutePlan {
@@ -436,20 +444,18 @@ fn pilot_backs_into_every_crowded_mega_parking_bay() {
                     emergency_stop: false,
                 };
                 state = step_kinematics(spec, state, cmd, 0.0, 0.05).next;
-                let err = bay.pose.to_local(state.pose.position());
-                if err.norm() < 0.2 && angle_diff(bay.pose.yaw, state.pose.yaw).abs() < 0.1 {
+                let err = pose.to_local(state.pose.position());
+                if err.norm() < 0.1 && angle_diff(pose.yaw, state.pose.yaw).abs() < 0.1 {
                     break;
                 }
             }
-            let err = bay.pose.to_local(state.pose.position());
+            let err = pose.to_local(state.pose.position());
             assert!(
-                err.norm() < 0.3 && angle_diff(bay.pose.yaw, state.pose.yaw).abs() < 0.15,
+                err.norm() < 0.1 && angle_diff(pose.yaw, state.pose.yaw).abs() < 0.1,
                 "{} from {start} m: ended at {err:?} after {reversals} reversals",
-                bay.spec_id
+                name
             );
-            assert!(reversals < 12, "{} dithered {reversals} times", bay.spec_id);
-            parked += 1;
+            assert!(reversals < 12, "{} dithered {reversals} times", name);
         }
     }
-    assert!(parked >= 50);
 }

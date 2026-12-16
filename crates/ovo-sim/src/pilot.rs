@@ -106,10 +106,15 @@ fn leaving_crowded_bay(
 
 fn crowded_bay(world: &CompiledWorld, spec: &VehicleSpec, bay: Vec2) -> bool {
     let tight = spec.chassis_width_m.max(spec.counterweight_width_m) + 1.0;
-    world.parking_bays.iter().any(|b| {
-        let d = b.pose.position().distance(bay);
-        d > 0.01 && d < tight
-    })
+    world
+        .parking_bays
+        .iter()
+        .map(|b| b.pose.position())
+        .chain(world.chargers.iter().map(|c| c.pose.position()))
+        .any(|p| {
+            let d = p.distance(bay);
+            d > 0.01 && d < tight
+        })
 }
 
 pub fn follow_corridor(
@@ -141,10 +146,10 @@ pub fn follow_corridor(
         if lane > 0.0 {
             let local = bay.to_local(pose.position());
             let entry = bay.to_world(Vec2::new(lane, 0.0));
-            if pose.to_local(entry).x > 0.5
+            if pose.to_local(entry).x > 0.1
+                && current_steer.abs() < spec.max_steer_rad() - 0.15
                 && local.x > lane - 0.5
                 && angle_diff(pose.yaw, bay.yaw).abs() > 1.0
-                && next.kind == NodeKind::ParkingApproach
                 && crowded_bay(world, spec, bay.position())
             {
                 return follow_pose_rear_steer(spec, pose, entry, 0.8, false);
@@ -191,7 +196,8 @@ pub fn follow_corridor(
         let outgoing = world.topology.nodes[id.index()].pos - target;
         incoming.dot(outgoing) < 0.92 * incoming.norm() * outgoing.norm()
     });
-    let brake_distance = if turning {
+    let approaching_hold = route.base_len < route.nodes.len() && max_idx == route.cursor + 2;
+    let brake_distance = if turning || approaching_hold {
         (pose.position().distance(target) - 0.9).max(0.0)
     } else {
         dist_to_stop
@@ -607,8 +613,13 @@ impl MotionPilot for DeterministicPilot {
                 let steer_now = forklifts.steer[agent_idx];
                 let in_aisle = world.slots.aisle_id[target_slot.index()].is_valid();
                 let (v, s) = if in_aisle {
+                    let aisle =
+                        &world.topology.aisles[world.slots.aisle_id[target_slot.index()].index()];
+                    let (nose, tail) = rack_pivot_envelope(spec, pallet);
+                    let tolerance = (0.25 * (aisle.width_m - nose - tail)).clamp(0.03, 0.12);
                     approach_rack(
                         spec,
+                        tolerance,
                         pose,
                         dock,
                         pre,
@@ -697,6 +708,17 @@ pub fn pivot_radius_m(spec: &VehicleSpec) -> f32 {
     spec.wheelbase_m / tan_f32(spec.max_steer_rad()).abs().max(1e-3)
 }
 
+fn rack_pivot_envelope(spec: &VehicleSpec, pallet: &PalletSpec) -> (f32, f32) {
+    let r = pivot_radius_m(spec);
+    let half = 0.5 * spec.chassis_width_m.max(spec.counterweight_width_m);
+    let rear = spec.wheelbase_m + spec.rear_overhang_m;
+    let tail = sqrt_f32(rear * rear + (half + r) * (half + r));
+    let reach = spec.front_overhang_m + spec.fork_length_m.max(pallet.length_m);
+    let nose_half = 0.5 * pallet.width_m.max(spec.fork_spacing_m + spec.fork_width_m);
+    let nose = sqrt_f32(reach * reach + (nose_half + r) * (nose_half + r));
+    (nose, tail)
+}
+
 pub fn pre_insertion_point(
     world: &CompiledWorld,
     spec: &VehicleSpec,
@@ -712,13 +734,7 @@ pub fn pre_insertion_point(
     else {
         return fallback;
     };
-    let r = pivot_radius_m(spec);
-    let half = 0.5 * spec.chassis_width_m.max(spec.counterweight_width_m);
-    let rear = spec.wheelbase_m + spec.rear_overhang_m;
-    let tail = sqrt_f32(rear * rear + (half + r) * (half + r));
-    let reach = spec.front_overhang_m + spec.fork_length_m.max(pallet.length_m);
-    let nose_half = 0.5 * pallet.width_m.max(spec.fork_spacing_m + spec.fork_width_m);
-    let nose = sqrt_f32(reach * reach + (nose_half + r) * (nose_half + r));
+    let (nose, tail) = rack_pivot_envelope(spec, pallet);
     let hi = aisle.width_m - tail;
     let from_face = if nose <= hi { 0.5 * (nose + hi) } else { hi };
     let (sn, cs) = sincos_f32(dock.yaw);
@@ -733,8 +749,9 @@ pub fn pre_insertion_point(
     dock.to_world(Vec2::new(-back, 0.0))
 }
 
-pub(crate) fn approach_rack(
+fn approach_rack(
     spec: &VehicleSpec,
+    tolerance: f32,
     pose: Pose2D,
     dock: Pose2D,
     pre: Vec2,
@@ -786,7 +803,7 @@ pub(crate) fn approach_rack(
     if ahead.abs() <= 0.006 || committed {
         return pivot(settle(0.6));
     }
-    let misaligned = lateral.abs() > 0.12 || skew.abs() > 0.12;
+    let misaligned = lateral.abs() > tolerance || skew.abs() > 0.12;
     let backing = current_v < -0.01;
     if misaligned && (ahead < 0.5 || (backing && ahead < 1.5)) {
         return if current_steer.abs() > 0.1 {
