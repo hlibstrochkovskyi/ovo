@@ -16,6 +16,7 @@ pub enum NodeKind {
     StagingApproach,
     ChargerApproach,
     ParkingApproach,
+    Lane,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

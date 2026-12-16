@@ -169,7 +169,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
         .map(|b| b.position)
         .chain(spec.chargers.iter().map(|c| c.position))
     {
-        split_highway_at(&mut topology, Vec2::from_array(pos), None, &mut alloc_cg);
+        split_highway_at(&mut topology, Vec2::from_array(pos), Some(6.0), &mut alloc_cg);
     }
 
     let half_width = connector_half_width(spec);
@@ -388,6 +388,12 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
         });
     }
 
+    crate::lanes::split_two_lane_roads(
+        &mut topology,
+        spec.traffic_policy.two_lane_min_width_m,
+        half_width + 0.3,
+        &mut alloc_cg,
+    );
     topology.conflict_group_count = next_conflict_group;
     topology.finalize(16);
 

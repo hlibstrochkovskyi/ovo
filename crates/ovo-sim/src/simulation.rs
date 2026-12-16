@@ -113,6 +113,7 @@ impl GoalCheck<'_> {
 
 const PARKING_TOLERANCE_M: f32 = 0.1;
 const MAX_OBSTACLES: usize = 64;
+const SHIELD_STANDOFF_S: f32 = 3.0;
 const LONG_FAULT_S: f32 = 60.0;
 
 pub struct WarehouseSimulation {
@@ -130,6 +131,7 @@ pub struct WarehouseSimulation {
     slot_scratch: Vec<SlotCandidateFeatures>,
     dispatch_scratch: Vec<DispatchCandidateFeatures>,
     busy_pickups: Vec<bool>,
+    shield_held_since: Vec<u64>,
     reach: ReachCache,
     next_obstacle_id: u32,
     pub shift: Option<crate::shift::ShiftDriver>,
@@ -160,6 +162,7 @@ impl WarehouseSimulation {
             slot_scratch: Vec::with_capacity(64),
             dispatch_scratch: Vec::with_capacity(64),
             busy_pickups: vec![false; world.topology.aisles.len()],
+            shield_held_since: vec![0; n],
             reach: ReachCache::default(),
             next_obstacle_id: 1,
             shift: None,
@@ -556,7 +559,11 @@ impl WarehouseSimulation {
                 .map(|pb| pb.approach_node)
                 .collect();
             self.reroute_blocked_traffic(now_s, &reserved);
+            let standoffs = self.inject_shield_standoffs();
             let broken = self.traffic.break_deadlocks(&self.engine.world, &reserved);
+            for i in standoffs {
+                self.traffic.waiting_on[i] = ForkliftId::INVALID;
+            }
             for &fid in &broken {
                 self.evade(fid.index(), now_s, &reserved);
             }
@@ -587,6 +594,27 @@ impl WarehouseSimulation {
         self.ship_ready();
         self.compute_pilot_commands();
         self.engine.step_physics(&self.cmd_scratch);
+        for i in 0..self.shield_held_since.len() {
+            if self.engine.stopped_by(i).is_none() {
+                self.shield_held_since[i] = self.engine.tick;
+            }
+        }
+    }
+
+    fn inject_shield_standoffs(&mut self) -> Vec<usize> {
+        let limit = (SHIELD_STANDOFF_S / self.engine.config.dt) as u64;
+        let mut injected = Vec::new();
+        for i in 0..self.shield_held_since.len() {
+            let held = self.engine.tick.saturating_sub(self.shield_held_since[i]);
+            if held >= limit
+                && !self.traffic.waiting_on[i].is_valid()
+                && let Some(blocker) = self.engine.stopped_by(i)
+            {
+                self.traffic.waiting_on[i] = blocker;
+                injected.push(i);
+            }
+        }
+        injected
     }
 
     fn reroute_blocked_traffic(&mut self, now_s: f32, reserved: &[NodeId]) {

@@ -269,6 +269,12 @@ pub struct TrafficPolicySpec {
     pub ast_safety_clearance_m: f32,
     pub ast_tight_warning_margin_m: f32,
     pub max_dead_end_length_m: f32,
+    #[serde(default = "default_two_lane_min_width")]
+    pub two_lane_min_width_m: f32,
+}
+
+fn default_two_lane_min_width() -> f32 {
+    5.0
 }
 
 impl Default for TrafficPolicySpec {
@@ -281,6 +287,7 @@ impl Default for TrafficPolicySpec {
             ast_safety_clearance_m: 0.20,
             ast_tight_warning_margin_m: 0.30,
             max_dead_end_length_m: 25.0,
+            two_lane_min_width_m: default_two_lane_min_width(),
         }
     }
 }

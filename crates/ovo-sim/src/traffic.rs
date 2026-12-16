@@ -140,11 +140,20 @@ impl SippScratch {
     }
 }
 
-pub(crate) fn planner_allows(e: &GraphEdge, start_aisle: AisleId, target_aisle: AisleId) -> bool {
-    e.kind != EdgeKind::RackAisle
-        || !e.aisle_id.is_valid()
-        || e.aisle_id == target_aisle
-        || e.aisle_id == start_aisle
+pub(crate) fn planner_allows(
+    graph: &TopologyGraph,
+    e: &GraphEdge,
+    start_aisle: AisleId,
+    goal: NodeId,
+) -> bool {
+    let to = graph.nodes[e.to.index()].kind;
+    let target_aisle = graph.nodes[goal.index()].aisle_id;
+    let stall = matches!(to, NodeKind::ParkingApproach | NodeKind::ChargerApproach);
+    (!stall || e.to == goal)
+        && (e.kind != EdgeKind::RackAisle
+            || !e.aisle_id.is_valid()
+            || e.aisle_id == target_aisle
+            || e.aisle_id == start_aisle)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -171,7 +180,6 @@ impl ReachCache {
             return known;
         }
         let start_aisle = graph.nodes[start.index()].aisle_id;
-        let goal_aisle = graph.nodes[goal.index()].aisle_id;
         self.seen.clear();
         self.seen.resize(graph.nodes.len(), false);
         self.stack.clear();
@@ -183,7 +191,7 @@ impl ReachCache {
                 let e = &graph.edges[eid.index()];
                 if traffic.edge_blocked[eid.index()]
                     || self.seen[e.to.index()]
-                    || !planner_allows(e, start_aisle, goal_aisle)
+                    || !planner_allows(graph, e, start_aisle, goal)
                 {
                     continue;
                 }
@@ -887,7 +895,7 @@ impl TrafficCoordinator {
                     continue;
                 }
                 let e = &graph.edges[eid.index()];
-                if !planner_allows(e, start_aisle, target_aisle) {
+                if !planner_allows(graph, e, start_aisle, goal) {
                     continue;
                 }
                 let v = e.to;
@@ -1438,7 +1446,7 @@ fn node_shape(graph: &TopologyGraph, node: NodeId, fp: &Footprint) -> Shape {
         ))
     } else if matches!(n.kind, NodeKind::DockApproach | NodeKind::StagingApproach) {
         Shape::Disc(n.pos, fp.radius_m + fp.front_m + 0.5)
-    } else if node_turns(graph, node) {
+    } else if n.kind != NodeKind::Lane && node_turns(graph, node) {
         Shape::Disc(n.pos, fp.radius_m)
     } else {
         Shape::Disc(n.pos, fp.lane_half_width_m)
@@ -1505,6 +1513,18 @@ fn build_resources(graph: &TopologyGraph, fp: &Footprint) -> Vec<Resource> {
             )),
             ends: [e.from, e.to],
         });
+        let dir = d.normalized();
+        for end in [e.from, e.to] {
+            let n = &graph.nodes[end.index()];
+            let along = Vec2::new(n.yaw_hint.cos(), n.yaw_hint.sin());
+            if n.kind == NodeKind::Lane && dir.dot(along).abs() < 0.999 {
+                items.push(Resource {
+                    group: e.conflict_group,
+                    shape: Shape::Disc(n.pos, fp.radius_m),
+                    ends: [e.from, e.to],
+                });
+            }
+        }
     }
     items
 }

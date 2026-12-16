@@ -3,6 +3,7 @@ pub mod error;
 pub mod generator;
 pub mod geom;
 pub mod ids;
+mod lanes;
 pub mod sdf;
 pub mod spec;
 pub mod topology;

@@ -104,8 +104,9 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
     let north_road = d - 6.4;
     let storage_y0 = dock_apron;
     let storage_y1 = if extra_row { d - 22.4 } else { d - 10.0 };
-    let storage_x0 = 8.0;
-    let storage_x1 = w - 8.0;
+    let side_road = 7.5;
+    let storage_x0 = side_road + 3.0;
+    let storage_x1 = w - storage_x0;
 
     let rack = default_rack_spec(cfg.levels);
     let row_pitch = cfg.aisle_width_m + 2.0 * rack.rack_depth_m + rack.flue_gap_m;
@@ -187,30 +188,30 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
                 },
                 north_road,
             ],
-            width_m: 5.5,
+            width_m: 4.5,
             speed_limit_mps: 4.5,
             bidirectional: true,
         },
         HighwaySpec {
             id: "HW-WEST".to_string(),
-            start: [6.0, dock_apron - 3.5],
-            end: [6.0, north_road],
-            width_m: 4.0,
+            start: [side_road, dock_apron - 3.5],
+            end: [side_road, north_road],
+            width_m: 5.0,
             speed_limit_mps: 4.5,
             bidirectional: true,
         },
         HighwaySpec {
             id: "HW-EAST".to_string(),
-            start: [w - 6.0, dock_apron - 3.5],
+            start: [w - side_road, dock_apron - 3.5],
             end: [
-                w - 6.0,
+                w - side_road,
                 if cfg.g_shaped {
                     d * 0.65 - 5.0
                 } else {
                     north_road
                 },
             ],
-            width_m: 4.0,
+            width_m: 5.0,
             speed_limit_mps: 4.5,
             bidirectional: true,
         },
@@ -221,7 +222,7 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
             id: "HW-PARKING".to_string(),
             start: [storage_x0, north_road - 12.4],
             end: [north_width + 12.0, north_road - 12.4],
-            width_m: 5.5,
+            width_m: 4.5,
             speed_limit_mps: 3.0,
             bidirectional: true,
         });
