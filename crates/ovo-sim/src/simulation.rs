@@ -37,6 +37,7 @@ pub struct WarehouseSimulation {
     hold_until_s: Vec<f32>,
     slot_scratch: Vec<SlotCandidateFeatures>,
     dispatch_scratch: Vec<DispatchCandidateFeatures>,
+    busy_pickups: Vec<bool>,
 }
 
 impl WarehouseSimulation {
@@ -57,6 +58,7 @@ impl WarehouseSimulation {
             hold_until_s: vec![0.0; n],
             slot_scratch: Vec::with_capacity(64),
             dispatch_scratch: Vec::with_capacity(64),
+            busy_pickups: vec![false; world.topology.aisles.len()],
         };
         for i in 0..n {
             sim.refresh_occupancy(i);
@@ -185,6 +187,18 @@ impl WarehouseSimulation {
         let n = self.engine.forklifts.len();
         let tick = self.engine.tick;
 
+        self.busy_pickups.fill(false);
+        for id in &self.wms.active_task_by_forklift {
+            if let Some(t) = self.wms.tasks.get(id.index())
+                && t.source_slot.is_valid()
+                && matches!(t.status, TaskStatus::Assigned | TaskStatus::PickingUp)
+            {
+                let aisle = self.engine.world.slots.aisle_id[t.source_slot.index()];
+                if aisle.is_valid() {
+                    self.busy_pickups[aisle.index()] = true;
+                }
+            }
+        }
         for i in 0..n {
             let fid = ForkliftId::new(i as u32);
             self.refresh_occupancy(i);
@@ -211,7 +225,7 @@ impl WarehouseSimulation {
                     &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
                 let soc = self.engine.forklifts.soc(&self.engine.world, i);
 
-                self.wms.build_dispatch_candidates(
+                self.wms.build_dispatch_candidates_for_aisles(
                     &self.engine.world,
                     pos,
                     spec,
@@ -219,6 +233,7 @@ impl WarehouseSimulation {
                     soc,
                     tick,
                     &self.traffic.aisle_congestion,
+                    &self.busy_pickups,
                     32,
                     &mut self.dispatch_scratch,
                 );
@@ -234,6 +249,10 @@ impl WarehouseSimulation {
                     DispatchAction::AssignTask(tid) => {
                         if self.wms.assign_task(fid, tid, tick) {
                             let src = self.wms.tasks[tid.index()].source_slot;
+                            let aisle = self.engine.world.slots.aisle_id[src.index()];
+                            if aisle.is_valid() {
+                                self.busy_pickups[aisle.index()] = true;
+                            }
                             self.engine.forklifts.target_slot[i] = src;
                             self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
                             let goal = self.engine.world.slots.approach_node[src.index()];

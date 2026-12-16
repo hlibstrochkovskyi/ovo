@@ -821,6 +821,34 @@ impl WmsState {
         max_k: usize,
         out: &mut Vec<DispatchCandidateFeatures>,
     ) {
+        self.build_dispatch_candidates_for_aisles(
+            world,
+            agent_pos,
+            vehicle,
+            pallets,
+            soc,
+            tick,
+            aisle_congestion,
+            &[],
+            max_k,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_dispatch_candidates_for_aisles(
+        &self,
+        world: &CompiledWorld,
+        agent_pos: Vec2,
+        vehicle: &VehicleSpec,
+        pallets: &PalletStore,
+        soc: f32,
+        tick: u64,
+        aisle_congestion: &[f32],
+        busy_pickups: &[bool],
+        max_k: usize,
+        out: &mut Vec<DispatchCandidateFeatures>,
+    ) {
         out.clear();
 
         if soc <= self.opportunity_charge_soc {
@@ -868,6 +896,10 @@ impl WmsState {
             }
             let t = &self.tasks[tid.index()];
             if !t.can_assign_to(world, vehicle, pallets) {
+                continue;
+            }
+            let pickup = world.slots.aisle_id[t.source_slot.index()];
+            if busy_pickups.get(pickup.index()) == Some(&true) {
                 continue;
             }
             let src_pos = world.slots.position(t.source_slot);

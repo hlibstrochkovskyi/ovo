@@ -75,6 +75,8 @@ pub fn filter_command(
     let docking = matches!(
         forklifts.dock_phase[agent_idx],
         DockPhase::InsertForks
+            | DockPhase::LiftAndTilt
+            | DockPhase::DropLowerAndLevel
             | DockPhase::ExtractReverse
             | DockPhase::DropPosition
             | DockPhase::RetractReverse

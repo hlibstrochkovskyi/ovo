@@ -232,7 +232,7 @@ fn shared_aprons_serve_oldest_requests_and_release_independent_docks() {
 }
 
 #[test]
-fn hub_finishes_a_burst_and_leaves_the_north_road_clear() {
+fn hub_stores_a_burst_clears_the_north_road_and_ships_a_wave() {
     use ovo_schema::ids::ForkliftId;
     use ovo_sim::state::status_flags;
     let mut sim = hub();
@@ -283,4 +283,51 @@ fn hub_finishes_a_burst_and_leaves_the_north_road_clear() {
         }
     }
     assert!(charging > 0);
+    while sim.engine.tick < 36000 {
+        sim.step();
+    }
+    let mut shipments = Vec::new();
+    for i in 0..6 {
+        let request = WmsCommand::Retrieve {
+            command_id: 100 + i as u64,
+            sku_id: i + 1,
+            pallet_id: None,
+            target_dock_id: format!("OUT-{i:02}"),
+            sequence_index: i,
+            deadline_tick: 56000,
+        };
+        let ovo_sim::wms::CommandAck::Accepted(tid) = sim.submit_command(&request) else {
+            panic!("shipment {i} rejected")
+        };
+        shipments.push(tid);
+    }
+    for _ in 0..20000 {
+        if sim.wms.completed_orders == 6 {
+            break;
+        }
+        sim.step();
+    }
+    assert_eq!(sim.wms.completed_orders, 6);
+    assert_eq!(sim.engine.total_collisions, 0);
+    assert_eq!(
+        sim.wms.slot_index.free_rack_count() + 18,
+        sim.engine.world.slots.rack_slot_ids.len()
+    );
+    for tid in shipments {
+        let task = &sim.wms.tasks[tid.index()];
+        let pallet = sim.engine.pallets.get(task.pallet_id).unwrap();
+        assert_eq!(pallet.location, PalletLocation::Shipped);
+        assert!(
+            !pallet.holder_slot.is_valid()
+                && !pallet.holder_forklift.is_valid()
+                && !pallet.reserved_by_task.is_valid()
+        );
+        for slot in [task.source_slot, task.target_slot] {
+            assert_eq!(
+                sim.engine.slots.occupancy[slot.index()],
+                SlotOccupancy::Empty
+            );
+            assert!(!sim.engine.slots.pallet_id[slot.index()].is_valid());
+        }
+    }
 }
