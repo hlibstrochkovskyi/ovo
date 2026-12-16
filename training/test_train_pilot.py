@@ -29,6 +29,24 @@ class TrainingTests(unittest.TestCase):
         np.testing.assert_allclose(rust, net.predict(x), atol=1e-4)
         np.testing.assert_allclose(Mlp.from_export(model).predict(x), net.predict(x), atol=1e-4)
 
+    def test_backprop_matches_finite_differences(self):
+        rng = np.random.default_rng(4)
+        x = rng.normal(0, 1, (8, 5))
+        target = rng.normal(0, 1, (8, 3))
+        for linear in (False, True):
+            net = Mlp([5, 7, 3], seed=5, linear_output=linear)
+            loss = lambda out: (float(np.sum((out - target) ** 2)), 2 * (out - target))  # noqa: E731
+            captured = []
+            net._adam_update = lambda grads, lr: captured.append(grads)
+            net.step(x, loss, 0.0)
+            analytic = captured[0][0][2, 3]
+            eps = 1e-6
+            net.weights[0][2, 3] += eps
+            up = loss(net.predict(x))[0]
+            net.weights[0][2, 3] -= 2 * eps
+            down = loss(net.predict(x))[0]
+            self.assertAlmostEqual(analytic, (up - down) / (2 * eps), places=5)
+
     def test_perception_noise_leaves_driving_inputs(self):
         x = np.zeros((1000, 52))
         out = perception_noise(1.0)(x.copy(), np.random.default_rng(0))
@@ -55,6 +73,28 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(json.loads(model)["version"], 3)
             result = json.loads(ovo.evaluate_pilot_json(model, 4, 9, 0))
             self.assertGreater(result["policy_steps"], 0)
+
+            ppo_out = Path(out, "ppo")
+            subprocess.run([
+                sys.executable, str(Path(__file__).with_name("finetune_ppo.py")),
+                "--init", str(Path(out, "pilot_v3.json")), "--out", str(ppo_out),
+                "--iterations", "3", "--checkpoint-every", "2", "--envs", "8", "--horizon", "32",
+                "--minibatch", "64", "--eval-episodes", "4", "--eval-stages", "0",
+            ], check=True, capture_output=True)
+            progress = json.loads(Path(ppo_out, "progress.json").read_text())
+            self.assertEqual([h.get("version") for h in progress["history"]], [3, None, 4, 5])
+            self.assertIn(progress["best_version"], [3, 4, 5])
+            self.assertEqual(Path(ppo_out, "pilot_best.json").exists(), progress["best_version"] != 3)
+            self.assertEqual(sorted(p.name for p in ppo_out.glob("pilot_v*.json")),
+                             ["pilot_v4.json", "pilot_v5.json"])
+            tuned = Path(ppo_out, "pilot_v5.json").read_text()
+            self.assertEqual(json.loads(tuned)["version"], 5)
+            self.assertIn("successes", json.loads(ovo.evaluate_pilot_json(tuned, 2, 9, 1)))
+            with self.assertRaises(subprocess.CalledProcessError):
+                subprocess.run([
+                    sys.executable, str(Path(__file__).with_name("finetune_ppo.py")),
+                    "--init", str(Path(out, "pilot_v3.json")), "--out", str(ppo_out), "--stages", "2",
+                ], check=True, capture_output=True)
 
 
 if __name__ == "__main__":
