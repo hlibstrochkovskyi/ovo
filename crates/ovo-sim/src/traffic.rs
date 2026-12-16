@@ -473,7 +473,6 @@ impl TrafficCoordinator {
         agent: ForkliftId,
         node: NodeId,
     ) -> bool {
-        // An escape can target an unclaimed bay beyond the current lock horizon.
         self.lock_blocker(agent, graph.nodes[node.index()].conflict_group)
             .is_none()
             && !self
@@ -660,7 +659,6 @@ impl TrafficCoordinator {
         speed: f32,
         dwell: f32,
     ) -> Option<RoutePlan> {
-        // Keep the original route and locks intact unless a clear alternative exists.
         let mut plan = self.find_route(
             graph,
             agent,

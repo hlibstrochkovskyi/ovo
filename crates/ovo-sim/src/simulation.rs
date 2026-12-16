@@ -371,7 +371,6 @@ impl WarehouseSimulation {
                 let plan = self.traffic.routes[i].as_ref().unwrap();
                 if let Some(next_node) = plan.next_base_node() {
                     let node = &self.engine.world.topology.nodes[next_node.index()];
-                    // An evader must finish backing into the bay before its route is released.
                     let tolerance = if matches!(
                         node.kind,
                         NodeKind::ParkingApproach | NodeKind::ChargerApproach
