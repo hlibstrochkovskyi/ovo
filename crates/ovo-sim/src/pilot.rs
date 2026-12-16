@@ -98,20 +98,30 @@ pub fn follow_corridor(
     }
 
     let next = &world.topology.nodes[route.nodes[route.cursor + 1].index()];
-    if next.kind == NodeKind::ParkingApproach && next.has_yaw_hint {
+    let cur_n = &world.topology.nodes[route.nodes[route.cursor].index()];
+    if matches!(
+        next.kind,
+        NodeKind::ParkingApproach | NodeKind::ChargerApproach
+    ) && next.has_yaw_hint
+    {
         let bay = Pose2D::new(next.pos.x, next.pos.y, next.yaw_hint);
-        return park_in_bay(spec, pose, bay, current_steer);
+        if bay.to_local(cur_n.pos).x > 0.0 {
+            return park_in_bay(spec, pose, bay, current_steer);
+        }
     }
 
     let base_end = world.topology.nodes[route.nodes[max_idx].index()].pos;
     let dist_to_stop = pose.position().distance(base_end);
 
-    let cur_n = &world.topology.nodes[route.nodes[route.cursor].index()];
-    if cur_n.kind == NodeKind::ParkingApproach && cur_n.has_yaw_hint {
+    if matches!(
+        cur_n.kind,
+        NodeKind::ParkingApproach | NodeKind::ChargerApproach
+    ) && cur_n.has_yaw_hint
+    {
         let (s, c) = sincos_f32(cur_n.yaw_hint);
         let stall_dir = Vec2::new(c, s);
         let along = (pose.position() - cur_n.pos).dot(stall_dir);
-        if along < 1.8 {
+        if (next.pos - cur_n.pos).dot(stall_dir) > 0.0 && along < 1.8 {
             return (1.6, 0.0);
         }
     }

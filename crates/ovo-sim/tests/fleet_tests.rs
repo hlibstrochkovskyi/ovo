@@ -540,3 +540,44 @@ fn standing_forklift_blocks_paths_through_its_junction() {
     assert_eq!(plan.base_len, plan.nodes.len());
     assert!(!traffic.waiting_on[mover.index()].is_valid());
 }
+
+#[test]
+fn large_generated_fleets_spawn_in_dedicated_bays_off_the_road() {
+    for cfg in [
+        MegaWarehouseConfig::hub(),
+        MegaWarehouseConfig::default(),
+        MegaWarehouseConfig {
+            width_m: 140.0,
+            depth_m: 90.0,
+            forklift_count: 200,
+            charger_count: 24,
+            inbound_docks: 8,
+            outbound_docks: 8,
+            ..Default::default()
+        },
+        MegaWarehouseConfig {
+            width_m: 140.0,
+            depth_m: 100.0,
+            forklift_count: 60,
+            g_shaped: true,
+            ..Default::default()
+        },
+    ] {
+        let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+        let sim = WarehouseSimulation::new(world.clone(), Default::default());
+        assert_eq!(world.parking_bays.len(), world.fleet_spawns.len());
+        for (i, bay) in world.parking_bays.iter().enumerate() {
+            assert_eq!(
+                world.fleet_spawns[i].spawn_pose.position(),
+                bay.pose.position()
+            );
+            let fid = ovo_schema::ids::ForkliftId::new(i as u32);
+            assert_eq!(
+                sim.traffic.occupied_groups(fid),
+                &[world.topology.nodes[bay.approach_node.index()].conflict_group],
+                "fleet {} bay {i}",
+                cfg.forklift_count
+            );
+        }
+    }
+}

@@ -198,3 +198,89 @@ fn service_interval_uses_simulation_time_even_when_storage_finishes_early() {
     sim.step();
     assert_eq!(sim.inbound_receipt(2).unwrap().admitted_tick, Some(4000));
 }
+
+fn hub() -> WarehouseSimulation {
+    WarehouseSimulation::new(
+        Arc::new(compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap()),
+        SimConfig {
+            parallel: false,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn shared_aprons_serve_oldest_requests_and_release_independent_docks() {
+    let mut sim = hub();
+    for (id, dock) in [(12, "IN-01"), (3, "IN-00"), (1, "IN-02"), (5, "IN-03")] {
+        sim.enqueue_inbound(&put(&sim, id, dock)).unwrap();
+    }
+    sim.step();
+    assert_eq!(sim.inbound_waiting(), 2);
+    for id in [12, 5] {
+        assert_eq!(
+            sim.inbound_receipt(id).unwrap().status,
+            InboundStatus::Admitted
+        );
+    }
+    for id in [1, 3] {
+        assert_eq!(
+            sim.inbound_receipt(id).unwrap().status,
+            InboundStatus::Queued
+        );
+    }
+}
+
+#[test]
+fn hub_finishes_a_burst_and_leaves_the_north_road_clear() {
+    use ovo_schema::ids::ForkliftId;
+    use ovo_sim::state::status_flags;
+    let mut sim = hub();
+    for id in 1..=24 {
+        sim.enqueue_inbound(&put(&sim, id, &format!("IN-{:02}", (id - 1) % 6)))
+            .unwrap();
+    }
+    for _ in 0..40000 {
+        sim.step();
+        if sim.wms.completed_putaways == 24
+            && sim
+                .wms
+                .active_task_by_forklift
+                .iter()
+                .enumerate()
+                .all(|(i, task)| {
+                    !task.is_valid()
+                        || sim.engine.forklifts.status_flags[i] & status_flags::CHARGING != 0
+                })
+        {
+            break;
+        }
+    }
+    assert_eq!(sim.wms.completed_putaways, 24);
+    assert_eq!(sim.engine.total_collisions, 0);
+    assert!(
+        sim.inbound_docks()
+            .iter()
+            .all(|q| q.completed == 4 && q.active_command.is_none())
+    );
+    let mut charging = 0;
+    for (i, &tid) in sim.wms.active_task_by_forklift.iter().enumerate() {
+        let fid = ForkliftId::new(i as u32);
+        if tid.is_valid() {
+            assert_ne!(
+                sim.engine.forklifts.status_flags[i] & status_flags::CHARGING,
+                0,
+                "agent {i}"
+            );
+            let charger = &sim.engine.world.chargers[sim.wms.tasks[tid.index()].charger_id.index()];
+            let pose = sim.engine.forklifts.pose(i);
+            assert!(ovo_schema::geom::angle_diff(pose.yaw, charger.pose.yaw).abs() < 0.1);
+            assert_eq!(
+                sim.traffic.occupied_groups(fid),
+                &[sim.engine.world.topology.nodes[charger.approach_node.index()].conflict_group]
+            );
+            charging += 1;
+        }
+    }
+    assert!(charging > 0);
+}

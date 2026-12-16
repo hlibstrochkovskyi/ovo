@@ -56,6 +56,7 @@ struct Request {
     command: WmsCommand,
     dock: DockId,
     tick: u64,
+    sequence: usize,
     state: RequestState,
 }
 
@@ -70,6 +71,7 @@ enum RequestState {
 #[derive(Default)]
 struct Dock {
     waiting: VecDeque<u64>,
+    overlaps: Vec<usize>,
     active: Option<(u64, TaskId)>,
     ready_tick: u64,
     completed: u64,
@@ -79,14 +81,31 @@ pub(super) struct Inbound {
     docks: Vec<Dock>,
     requests: FxHashMap<u64, Request>,
     waiting: usize,
+    ready: Vec<(usize, usize)>,
 }
 
 impl Inbound {
-    pub(super) fn new(world: &CompiledWorld) -> Self {
+    pub(super) fn new(world: &CompiledWorld, traffic: &crate::traffic::TrafficCoordinator) -> Self {
+        let groups: Vec<_> = world
+            .docks
+            .iter()
+            .map(|d| world.topology.nodes[d.approach_node.index()].conflict_group)
+            .collect();
+        let mut docks: Vec<_> = world.docks.iter().map(|_| Dock::default()).collect();
+        for (di, &group) in groups.iter().enumerate() {
+            for (other, &g) in groups.iter().enumerate() {
+                if other != di
+                    && (group == g || traffic.group_conflicts[group.index()].contains(&g))
+                {
+                    docks[di].overlaps.push(other);
+                }
+            }
+        }
         Self {
-            docks: world.docks.iter().map(|_| Dock::default()).collect(),
+            docks,
             requests: FxHashMap::default(),
             waiting: 0,
+            ready: Vec::with_capacity(groups.len()),
         }
     }
 }
@@ -137,6 +156,7 @@ impl WarehouseSimulation {
                 command: command.clone(),
                 dock,
                 tick: self.engine.tick,
+                sequence: self.inbound.requests.len(),
                 state: RequestState::Queued,
             },
         );
@@ -225,13 +245,29 @@ impl WarehouseSimulation {
             return;
         }
         let tick = self.engine.tick;
-        for (di, queue) in self.inbound.docks.iter_mut().enumerate() {
-            if queue.active.is_some() || queue.ready_tick > tick {
+        self.inbound.ready.clear();
+        for (di, queue) in self.inbound.docks.iter().enumerate() {
+            if queue.active.is_none()
+                && queue.ready_tick <= tick
+                && let Some(id) = queue.waiting.front()
+            {
+                self.inbound
+                    .ready
+                    .push((self.inbound.requests[id].sequence, di));
+            }
+        }
+        self.inbound.ready.sort_unstable();
+        for &(_, di) in &self.inbound.ready {
+            let queue = &self.inbound.docks[di];
+            let id = queue.waiting[0];
+            if queue
+                .overlaps
+                .iter()
+                .any(|&j| self.inbound.docks[j].active.is_some())
+            {
                 continue;
             }
-            let Some(&id) = queue.waiting.front() else {
-                continue;
-            };
+            let queue = &mut self.inbound.docks[di];
             let request = self.inbound.requests.get_mut(&id).unwrap();
             let ack = self.wms.try_admit(
                 &self.engine.world,

@@ -5,17 +5,7 @@ use std::time::Duration;
 
 #[tokio::main]
 async fn main() {
-    let spec = mega_warehouse_spec(&MegaWarehouseConfig {
-        width_m: 120.0,
-        depth_m: 80.0,
-        aisle_width_m: 4.1,
-        levels: 4,
-        forklift_count: 64,
-        inbound_docks: 6,
-        outbound_docks: 6,
-        charger_count: 16,
-        ..MegaWarehouseConfig::default()
-    });
+    let spec = mega_warehouse_spec(&MegaWarehouseConfig::hub());
     let state = AppState::new(&spec, SimConfig::default()).expect("failed to compile layout");
 
     let bg_state = state.clone();

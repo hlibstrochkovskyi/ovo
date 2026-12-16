@@ -163,12 +163,13 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
         &mut alloc_cg,
     );
 
-    for parking in &spec.parking_bays {
-        split_parking_access(
-            &mut topology,
-            Vec2::from_array(parking.position),
-            &mut alloc_cg,
-        );
+    for pos in spec
+        .parking_bays
+        .iter()
+        .map(|b| b.position)
+        .chain(spec.chargers.iter().map(|c| c.position))
+    {
+        split_highway_at(&mut topology, Vec2::from_array(pos), None, &mut alloc_cg);
     }
 
     let half_width = connector_half_width(spec);
@@ -1235,14 +1236,6 @@ fn slot_pitch(rack: &RackSpec, spec: &LayoutSpec) -> f32 {
         .fold(0.0, f32::max);
     let gap = (usable - count * widest) / (count + 1.0);
     (widest + gap).min(usable / count)
-}
-
-fn split_parking_access(
-    graph: &mut TopologyGraph,
-    pos: Vec2,
-    alloc_cg: &mut impl FnMut() -> ConflictGroupId,
-) {
-    split_highway_at(graph, pos, None, alloc_cg);
 }
 
 fn split_highway_at(

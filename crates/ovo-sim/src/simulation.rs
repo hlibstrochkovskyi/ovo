@@ -24,7 +24,6 @@ use std::sync::Arc;
 pub mod inbound;
 
 const PARKING_TOLERANCE_M: f32 = 0.1;
-const CHARGER_TOLERANCE_M: f32 = 0.2;
 
 pub struct WarehouseSimulation {
     pub engine: SimEngine,
@@ -49,11 +48,11 @@ impl WarehouseSimulation {
         let mut sim = Self {
             engine,
             wms,
+            inbound: inbound::Inbound::new(&world, &traffic),
             traffic,
             dispatcher: Box::new(HeuristicDispatcher),
             slotter: Box::new(AbcCongestionSlotter),
             pilot: Box::new(DeterministicPilot),
-            inbound: inbound::Inbound::new(&world),
             cmd_scratch: vec![ControlCmd::default(); n],
             hold_until_s: vec![0.0; n],
             slot_scratch: Vec::with_capacity(64),
@@ -329,7 +328,10 @@ impl WarehouseSimulation {
                 if let Some(next_node) = plan.next_base_node() {
                     let node = &self.engine.world.topology.nodes[next_node.index()];
                     // An evader must finish backing into the bay before its route is released.
-                    let tolerance = if node.kind == NodeKind::ParkingApproach {
+                    let tolerance = if matches!(
+                        node.kind,
+                        NodeKind::ParkingApproach | NodeKind::ChargerApproach
+                    ) {
                         PARKING_TOLERANCE_M
                     } else {
                         1.1
@@ -367,7 +369,7 @@ impl WarehouseSimulation {
             if task.kind == TaskKind::Charge {
                 let charger = &self.engine.world.chargers[task.charger_id.index()];
                 if reached(charger.approach_node)
-                    && pose.position().distance(charger.pose.position()) < CHARGER_TOLERANCE_M
+                    && pose.position().distance(charger.pose.position()) < PARKING_TOLERANCE_M
                 {
                     self.engine.forklifts.status_flags[i] |= status_flags::CHARGING;
                     self.release_route_keep_footprint(i);
