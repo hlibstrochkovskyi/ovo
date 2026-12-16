@@ -218,6 +218,34 @@ impl SlotFreeIndex {
         max_k: usize,
         out: &mut Vec<SlotCandidateFeatures>,
     ) {
+        self.sample_eligible(
+            world,
+            slots,
+            source_pos,
+            outbound_centroid,
+            velocity,
+            mass_kg,
+            aisle_congestion,
+            max_k,
+            out,
+            |_| true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_eligible(
+        &mut self,
+        world: &CompiledWorld,
+        slots: &SlotStateSoA,
+        source_pos: Vec2,
+        outbound_centroid: Vec2,
+        velocity: VelocityClass,
+        mass_kg: f32,
+        aisle_congestion: &[f32],
+        max_k: usize,
+        out: &mut Vec<SlotCandidateFeatures>,
+        eligible: impl Fn(SlotId) -> bool,
+    ) {
         out.clear();
         let per_band = (max_k / 3).max(4);
         let preferred_band = match velocity {
@@ -257,6 +285,7 @@ impl SlotFreeIndex {
                 if slots.occupancy[si] == SlotOccupancy::Empty
                     && world.slots.max_weight_kg[si] >= mass_kg
                     && slots.is_accessible(world, sid)
+                    && eligible(sid)
                 {
                     let sp = world.slots.position(sid);
                     let aisle = world.slots.aisle_id[si];
@@ -375,6 +404,34 @@ impl WmsState {
         tick: u64,
         candidate_scratch: &mut Vec<SlotCandidateFeatures>,
     ) -> CommandAck {
+        let ack = self.try_admit(
+            world,
+            slots,
+            pallets,
+            slotter,
+            aisle_congestion,
+            cmd,
+            tick,
+            candidate_scratch,
+        );
+        if ack == CommandAck::QueuedPendingVacancy {
+            self.waiting_for_vacancy.push_back(cmd.clone());
+        }
+        ack
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_admit(
+        &mut self,
+        world: &CompiledWorld,
+        slots: &mut SlotStateSoA,
+        pallets: &mut PalletStore,
+        slotter: &dyn Slotter,
+        aisle_congestion: &[f32],
+        cmd: &WmsCommand,
+        tick: u64,
+        candidate_scratch: &mut Vec<SlotCandidateFeatures>,
+    ) -> CommandAck {
         let cursors = self.slot_index.band_cursors;
         let ack = self.try_submit(
             world,
@@ -389,10 +446,54 @@ impl WmsState {
         if !matches!(ack, CommandAck::Accepted(_)) {
             self.slot_index.band_cursors = cursors;
         }
-        if ack == CommandAck::QueuedPendingVacancy {
-            self.waiting_for_vacancy.push_back(cmd.clone());
-        }
         ack
+    }
+
+    pub(crate) fn check_putaway(
+        &self,
+        world: &CompiledWorld,
+        cmd: &WmsCommand,
+    ) -> Result<(DockId, usize, Option<SlotId>), CommandAck> {
+        let WmsCommand::Putaway {
+            source_dock_id,
+            pallet_spec_id,
+            mass_kg,
+            target_address,
+            ..
+        } = cmd
+        else {
+            return Err(CommandAck::RejectedOutOfSpec);
+        };
+        let dock = *self
+            .dock_by_name
+            .get(source_dock_id)
+            .ok_or(CommandAck::RejectedInvalidAddress)?;
+        if !matches!(
+            world.docks[dock.index()].kind,
+            DockKind::Inbound | DockKind::AutoConveyorIn
+        ) {
+            return Err(CommandAck::RejectedInvalidAddress);
+        }
+        let arch = world
+            .pallets
+            .iter()
+            .position(|p| &p.id == pallet_spec_id)
+            .ok_or(CommandAck::RejectedOutOfSpec)?;
+        let pallet = &world.pallets[arch];
+        if !mass_kg.is_finite() || *mass_kg <= 0.0 || *mass_kg > pallet.max_mass_kg {
+            return Err(CommandAck::RejectedOutOfSpec);
+        }
+        let target = if let Some(addr) = target_address {
+            let slot = world
+                .slots
+                .lookup_address(addr)
+                .ok_or(CommandAck::RejectedInvalidAddress)?;
+            validate_storage_spec(world, slot, pallet, *mass_kg)?;
+            Some(slot)
+        } else {
+            None
+        };
+        Ok((dock, arch, target))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -410,39 +511,24 @@ impl WmsState {
         match cmd {
             WmsCommand::Putaway {
                 sku_id,
-                pallet_spec_id,
                 mass_kg,
                 velocity_class,
-                source_dock_id,
-                target_address,
                 ..
             } => {
-                let Some(&dock_id) = self.dock_by_name.get(source_dock_id) else {
-                    return CommandAck::RejectedInvalidAddress;
+                let (dock_id, arch_idx, target) = match self.check_putaway(world, cmd) {
+                    Ok(data) => data,
+                    Err(ack) => return ack,
                 };
                 let dock = &world.docks[dock_id.index()];
-                if !matches!(dock.kind, DockKind::Inbound | DockKind::AutoConveyorIn) {
-                    return CommandAck::RejectedInvalidAddress;
-                }
-                let src_slot = self.find_free_dock_slot(dock.slot_start, dock.slot_count, slots);
-                let Some(src_slot) = src_slot else {
+                let Some(src_slot) =
+                    self.find_free_dock_slot(dock.slot_start, dock.slot_count, slots)
+                else {
                     return CommandAck::RejectedUnavailable;
                 };
-                let Some(arch_idx) = world.pallets.iter().position(|p| &p.id == pallet_spec_id)
-                else {
-                    return CommandAck::RejectedOutOfSpec;
-                };
                 let pallet = &world.pallets[arch_idx];
-                if !mass_kg.is_finite() || *mass_kg <= 0.0 || *mass_kg > pallet.max_mass_kg {
-                    return CommandAck::RejectedOutOfSpec;
-                }
-
-                let target_slot = if let Some(addr) = target_address {
-                    let Some(sid) = world.slots.lookup_address(addr) else {
-                        return CommandAck::RejectedInvalidAddress;
-                    };
-                    if let Err(ack) = validate_storage(world, slots, sid, pallet, *mass_kg) {
-                        return ack;
+                let target_slot = if let Some(sid) = target {
+                    if !slots.can_store(world, sid) {
+                        return CommandAck::RejectedUnavailable;
                     }
                     if slots.occupancy[sid.index()] != SlotOccupancy::Empty {
                         return CommandAck::QueuedPendingVacancy;
@@ -450,7 +536,7 @@ impl WmsState {
                     sid
                 } else {
                     let src_pos = world.slots.position(src_slot);
-                    self.slot_index.sample_candidates(
+                    self.slot_index.sample_eligible(
                         world,
                         slots,
                         src_pos,
@@ -460,6 +546,7 @@ impl WmsState {
                         aisle_congestion,
                         32,
                         candidate_scratch,
+                        |sid| validate_storage(world, slots, sid, pallet, *mass_kg).is_ok(),
                     );
                     let Some(dec) = slotter.select_slot(
                         world,
@@ -638,7 +725,7 @@ impl WmsState {
                     }
                     sid
                 } else {
-                    self.slot_index.sample_candidates(
+                    self.slot_index.sample_eligible(
                         world,
                         slots,
                         world.slots.position(src_slot),
@@ -648,6 +735,7 @@ impl WmsState {
                         aisle_congestion,
                         32,
                         candidate_scratch,
+                        |sid| validate_storage(world, slots, sid, pallet, rec.mass_kg).is_ok(),
                     );
                     let Some(dec) = slotter.select_slot(
                         world,
@@ -1239,6 +1327,19 @@ fn validate_storage(
     pallet: &ovo_schema::spec::PalletSpec,
     mass: f32,
 ) -> Result<(), CommandAck> {
+    validate_storage_spec(world, slot, pallet, mass)?;
+    if !slots.can_store(world, slot) {
+        return Err(CommandAck::RejectedUnavailable);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_storage_spec(
+    world: &CompiledWorld,
+    slot: SlotId,
+    pallet: &ovo_schema::spec::PalletSpec,
+    mass: f32,
+) -> Result<(), CommandAck> {
     let i = slot.index();
     if !matches!(
         world.slots.access_kind[i],
@@ -1255,9 +1356,6 @@ fn validate_storage(
         })
     {
         return Err(CommandAck::RejectedOutOfSpec);
-    }
-    if !slots.can_store(world, slot) {
-        return Err(CommandAck::RejectedUnavailable);
     }
     Ok(())
 }

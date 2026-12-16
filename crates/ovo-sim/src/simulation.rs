@@ -21,6 +21,8 @@ use ovo_schema::world::CompiledWorld;
 use rayon::prelude::*;
 use std::sync::Arc;
 
+pub mod inbound;
+
 const PARKING_TOLERANCE_M: f32 = 0.1;
 const CHARGER_TOLERANCE_M: f32 = 0.2;
 
@@ -31,6 +33,7 @@ pub struct WarehouseSimulation {
     pub dispatcher: Box<dyn Dispatcher>,
     pub slotter: Box<dyn Slotter>,
     pub pilot: Box<dyn MotionPilot>,
+    inbound: inbound::Inbound,
     cmd_scratch: Vec<ControlCmd>,
     hold_until_s: Vec<f32>,
     slot_scratch: Vec<SlotCandidateFeatures>,
@@ -50,6 +53,7 @@ impl WarehouseSimulation {
             dispatcher: Box::new(HeuristicDispatcher),
             slotter: Box::new(AbcCongestionSlotter),
             pilot: Box::new(DeterministicPilot),
+            inbound: inbound::Inbound::new(&world),
             cmd_scratch: vec![ControlCmd::default(); n],
             hold_until_s: vec![0.0; n],
             slot_scratch: Vec::with_capacity(64),
@@ -151,6 +155,7 @@ impl WarehouseSimulation {
                 self.wms.waiting_for_vacancy.push_back(command);
             }
         }
+        self.admit_inbound();
         self.step_dispatch_and_routing(now_s);
         self.step_docking_transitions(now_s);
         self.compute_pilot_commands();
@@ -505,6 +510,9 @@ impl WarehouseSimulation {
                                 fid,
                                 tick,
                             ) {
+                                if task.kind == TaskKind::Putaway {
+                                    self.finish_inbound(tid);
+                                }
                                 self.release_route_keep_footprint(i);
                             } else {
                                 self.engine.forklifts.dock_phase[i] = DockPhase::LowerToTravel;

@@ -22,6 +22,8 @@ pub struct KpiSnapshot {
     pub safety_shield_triggers: u64,
     pub deadlocks_broken: u64,
     pub total_collisions: u64,
+    #[serde(default)]
+    pub queued_inbound: usize,
     pub pending_tasks: u32,
     pub free_rack_slots: u32,
 }
@@ -93,6 +95,7 @@ impl KpiSnapshot {
             safety_shield_triggers: sim.engine.total_shield_interventions,
             deadlocks_broken: sim.traffic.deadlocks_broken,
             total_collisions: sim.engine.total_collisions,
+            queued_inbound: sim.inbound_waiting(),
             pending_tasks: sim.wms.pending_task_ids.len() as u32,
             free_rack_slots: sim.wms.slot_index.free_rack_count() as u32,
         }
