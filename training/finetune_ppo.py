@@ -1,16 +1,3 @@
-"""Reinforcement fine-tuning of a cloned driving-school pilot with PPO.
-
-Cloning can only approach the expert, and the expert itself hits the rack on
-part of the angled starts. PPO starts from a cloned checkpoint (the mean of a
-Gaussian policy) and optimizes the micro environment's reward directly. Versions
-continue the numbering of the initial checkpoint, so the progress reads as one
-line from v1 (cloning) through DAgger to the PPO versions.
-
-PPO trains on the stages where the network drives the whole episode (straight
-and angled insertion). Evaluation covers every stage, where the expert performs
-the approach and the network the insertion, as in the warehouse.
-"""
-
 import argparse
 import json
 from pathlib import Path
@@ -58,7 +45,6 @@ class Rollouts:
         return self.expert
 
     def step(self, actions):
-        """Advance every environment; returns final observations of truncated episodes and outcomes."""
         finals = {}
         outcomes = []
         for env, (a, b) in zip(self.envs, self.bounds):
@@ -76,12 +62,11 @@ class Rollouts:
 
 
 def score(summary):
-    """Mean success minus mean collision rate across the evaluated stages."""
     return float(np.mean([s["success_rate"] - s["collision_rate"] for s in summary.values()]))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description="Fine-tune a cloned pilot checkpoint with PPO.")
     parser.add_argument("--init", type=Path, required=True, help="cloned checkpoint from train_pilot.py")
     parser.add_argument("--out", type=Path, default=Path("training/runs/pilot_ppo"))
     parser.add_argument("--stages", type=int, nargs="+", default=[0, 1])

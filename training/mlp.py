@@ -1,11 +1,3 @@
-"""Small numpy MLP that exports to the simulator's `MlpModel` JSON format.
-
-Hidden layers and the output use tanh, so pilot actions stay in [-1, 1] exactly
-as the Rust `NeuralPilot` expects. Input standardization is learned from data and
-folded into the first dense layer on export, so the simulator needs no extra
-preprocessing.
-"""
-
 import numpy as np
 
 
@@ -47,7 +39,6 @@ class Mlp:
         return self._forward(np.asarray(x, dtype=np.float64))[-1]
 
     def step(self, x, loss_grad, lr, max_grad_norm=None):
-        """One Adam step; `loss_grad(out)` returns the loss and dloss/dout."""
         acts = self._forward(x)
         loss, grad = loss_grad(acts[-1])
         last = len(self.weights) - 1

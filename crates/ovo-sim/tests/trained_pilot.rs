@@ -9,9 +9,6 @@ use std::sync::Arc;
 
 const PILOT: &[u8] = include_bytes!("../../../models/driving_school_pilot.json");
 
-/// The shipped driving-school checkpoint was trained only in the school arena.
-/// It must still pick pallets up at warehouse inbound docks, whose open floor
-/// looks nothing like the school's rack aisles, and set them down in racks.
 #[test]
 fn shipped_school_pilot_completes_warehouse_putaways() {
     let model = MlpModel::from_bytes(PILOT).unwrap();

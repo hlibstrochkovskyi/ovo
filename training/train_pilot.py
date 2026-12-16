@@ -1,17 +1,3 @@
-"""Driving-school training for the fork-insertion pilot.
-
-1. Behavior cloning: record successful expert episodes in the headless micro
-   environment and fit an MLP to the expert's InsertForks actions.
-2. DAgger: let the network drive, label every state it reaches with the expert
-   action, aggregate, and refit. This removes the drift that plain cloning
-   accumulates once the network leaves the expert's own trajectories.
-3. Each round is a versioned checkpoint in the simulator's MlpModel JSON format,
-   evaluated in the Rust simulator on held-out seeds for every curriculum stage.
-
-Load a checkpoint into a running simulation with the server's
-`swap_pilot_neural` input, or `ovo-server --pilot-model FILE`.
-"""
-
 import argparse
 import json
 from pathlib import Path
@@ -23,7 +9,6 @@ from mlp import Mlp
 from ovo_env import evaluate, ovo
 
 INSERT_PHASE = 2 / 8
-# Static clearance at the chassis corners and fork tips, then the 32 lidar rays.
 SDF = slice(14, 20)
 LIDAR = slice(20, 52)
 STAGE_NAMES = ["straight", "angled", "right_angle", "tight_random"]
@@ -34,13 +19,6 @@ def insert_mask(obs):
 
 
 def perception_noise(p):
-    """Replace clearance and lidar inputs with uniform values over their range.
-
-    The expert inserts the forks from goal pose, heading and steering alone, so
-    clearance and lidar only correlate with its actions through the layout it
-    trained in. Without randomizing them, the network reads open floor around a
-    dock pallet as "stop" and never reaches the pallet in a real warehouse.
-    """
     def augment(x, rng):
         rows = rng.random(len(x)) < p
         n = int(rows.sum())
@@ -109,7 +87,7 @@ def format_row(label, summary):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description="Train the fork-insertion pilot with behavior cloning and DAgger.")
     parser.add_argument("--out", type=Path, default=Path("training/runs/pilot"))
     parser.add_argument("--stages", type=int, nargs="+", default=[0, 1, 2, 3])
     parser.add_argument("--rounds", type=int, default=20, help="model versions to train (v1 is pure cloning)")

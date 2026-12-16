@@ -1,8 +1,3 @@
-//! Compare a trained driving-school pilot with the deterministic pilot on
-//! single-forklift putaways in a full warehouse.
-//!
-//! cargo run --release -p ovo-sim --example neural_probe -- MODEL.json [stride]
-//! Set WATCH=1 to print every InsertForks tick of the first failing slot.
 use ovo_schema::compiler::compile_layout;
 use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
 use ovo_schema::spec::{VelocityClass, WmsCommand};
