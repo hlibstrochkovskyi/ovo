@@ -316,7 +316,7 @@ impl TrafficCoordinator {
         self.stop_waiting(agent);
     }
 
-    fn stop_waiting(&mut self, agent: ForkliftId) {
+    pub(crate) fn stop_waiting(&mut self, agent: ForkliftId) {
         if let Some(w) = self.waiting_on.get_mut(agent.index()) {
             *w = ForkliftId::INVALID;
         }

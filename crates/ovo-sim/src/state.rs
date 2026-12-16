@@ -283,6 +283,11 @@ impl ForkliftStateSoA {
     }
 
     #[inline]
+    pub fn is_faulted(&self, i: usize, tick: u64) -> bool {
+        self.fault_until_tick[i] > tick || self.status_flags[i] & status_flags::FAULTED != 0
+    }
+
+    #[inline]
     pub fn soc(&self, world: &CompiledWorld, i: usize) -> f32 {
         let cap = world.vehicles[self.archetype_idx[i] as usize]
             .battery_capacity_wh

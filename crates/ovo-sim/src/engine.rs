@@ -136,8 +136,7 @@ impl SimEngine {
             let forklifts = view.forklifts;
             let world = view.world;
             let pallets = view.pallets;
-            let faulted = forklifts.fault_until_tick[i] > tick
-                || (forklifts.status_flags[i] & status_flags::FAULTED) != 0;
+            let faulted = forklifts.is_faulted(i, tick);
             let charging = (forklifts.status_flags[i] & status_flags::CHARGING) != 0;
             let spec = &world.vehicles[forklifts.archetype_idx[i] as usize];
             let load_mass = pallets
@@ -285,10 +284,26 @@ impl SimEngine {
                 self.forklifts.battery_wh[i] += supplied;
                 self.forklifts.energy_supplied_wh[i] += supplied;
             }
+            if self.forklifts.fault_until_tick[i] == tick + 1 {
+                self.clear_fault(fid, tick + 1);
+            }
         }
 
         self.spatial.rebuild(&self.forklifts.x, &self.forklifts.y);
         self.tick += 1;
+    }
+
+    pub(crate) fn clear_fault(&mut self, agent: ForkliftId, tick: u64) {
+        self.forklifts.fault_until_tick[agent.index()] = 0;
+        self.forklifts.status_flags[agent.index()] &= !status_flags::FAULTED;
+        self.traces.push(DecisionTrace::simple(
+            tick,
+            agent,
+            DecisionLayer::Physics,
+            TraceSeverity::Info,
+            reason::FAULT_CLEARED,
+            0,
+        ));
     }
 
     pub fn stopped_by(&self, i: usize) -> Option<ForkliftId> {
@@ -352,7 +367,10 @@ impl SimEngine {
     }
 
     pub fn try_pick_pallet(&mut self, agent_idx: usize, slot: SlotId) -> EngagementOutcome {
-        if agent_idx >= self.forklifts.len() || slot.index() >= self.slots.occupancy.len() {
+        if agent_idx >= self.forklifts.len()
+            || self.forklifts.is_faulted(agent_idx, self.tick)
+            || slot.index() >= self.slots.occupancy.len()
+        {
             return EngagementOutcome::InvalidSlotOrState;
         }
         if self.forklifts.carried_pallet[agent_idx].is_valid() {
@@ -417,7 +435,10 @@ impl SimEngine {
     }
 
     pub fn try_drop_pallet(&mut self, agent_idx: usize, slot: SlotId) -> EngagementOutcome {
-        if agent_idx >= self.forklifts.len() || slot.index() >= self.slots.occupancy.len() {
+        if agent_idx >= self.forklifts.len()
+            || self.forklifts.is_faulted(agent_idx, self.tick)
+            || slot.index() >= self.slots.occupancy.len()
+        {
             return EngagementOutcome::InvalidSlotOrState;
         }
         let pid = self.forklifts.carried_pallet[agent_idx];

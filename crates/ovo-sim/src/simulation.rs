@@ -120,6 +120,52 @@ impl WarehouseSimulation {
         self.engine.config.shield.enabled = enabled;
     }
 
+    pub fn fault_forklift(
+        &mut self,
+        agent: ForkliftId,
+        duration_ticks: u32,
+    ) -> Result<(), &'static str> {
+        let i = agent.index();
+        let tick = self.engine.tick;
+        if i >= self.engine.forklifts.len() {
+            return Err("unknown forklift");
+        }
+        if duration_ticks == 0 {
+            return Err("fault duration must be positive");
+        }
+        let until = tick
+            .checked_add(u64::from(duration_ticks))
+            .ok_or("fault deadline overflow")?;
+        if self.engine.forklifts.is_faulted(i, tick) {
+            return Err("forklift is already faulted");
+        }
+        self.engine.forklifts.fault_until_tick[i] = until;
+        self.engine.forklifts.status_flags[i] |= status_flags::FAULTED;
+        self.traffic.stop_waiting(agent);
+        self.hold_until_s[i] = 0.0;
+        self.engine.traces.push(DecisionTrace::simple(
+            tick,
+            agent,
+            DecisionLayer::Physics,
+            TraceSeverity::Info,
+            reason::FAULT_STARTED,
+            duration_ticks,
+        ));
+        Ok(())
+    }
+
+    pub fn repair_forklift(&mut self, agent: ForkliftId) -> Result<(), &'static str> {
+        let i = agent.index();
+        if i >= self.engine.forklifts.len() {
+            return Err("unknown forklift");
+        }
+        if !self.engine.forklifts.is_faulted(i, self.engine.tick) {
+            return Err("forklift is not faulted");
+        }
+        self.engine.clear_fault(agent, self.engine.tick);
+        Ok(())
+    }
+
     pub fn submit_command(&mut self, cmd: &WmsCommand) -> CommandAck {
         let ack = self.wms.submit_command(
             &self.engine.world,
@@ -199,6 +245,10 @@ impl WarehouseSimulation {
             let charging =
                 self.engine.forklifts.status_flags[blocker.index()] & status_flags::CHARGING != 0;
             if (charging
+                || self
+                    .engine
+                    .forklifts
+                    .is_faulted(blocker.index(), self.engine.tick)
                 || self.traffic.repeated_yield(agent)
                 || self.traffic.repeated_yield(blocker))
                 && let Some((_, speed, _)) = self.task_goal(i)
@@ -228,6 +278,12 @@ impl WarehouseSimulation {
         for i in 0..n {
             let fid = ForkliftId::new(i as u32);
             self.refresh_occupancy(i);
+            if self.engine.forklifts.is_faulted(i, tick) {
+                if self.engine.forklifts.v_rear[i] == 0.0 && self.traffic.routes[i].is_some() {
+                    self.release_route_keep_footprint(i);
+                }
+                continue;
+            }
             if (self.engine.forklifts.status_flags[i] & status_flags::CHARGING) != 0 {
                 let soc = self.engine.forklifts.soc(&self.engine.world, i);
                 if soc >= self.wms.charge_release_soc {
@@ -398,7 +454,7 @@ impl WarehouseSimulation {
 
         for i in 0..n {
             let tid = self.wms.active_task_by_forklift[i];
-            if !tid.is_valid() {
+            if !tid.is_valid() || self.engine.forklifts.is_faulted(i, tick) {
                 continue;
             }
             let fid = ForkliftId::new(i as u32);

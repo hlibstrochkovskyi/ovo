@@ -61,7 +61,7 @@ impl KpiSnapshot {
             if (fl & status_flags::CHARGING) != 0 {
                 charging += 1;
             }
-            if (fl & status_flags::FAULTED) != 0 {
+            if sim.engine.forklifts.is_faulted(i, sim.engine.tick) {
                 faulted += 1;
             }
         }

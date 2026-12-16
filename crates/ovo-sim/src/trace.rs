@@ -35,6 +35,8 @@ pub mod reason {
     pub const COLLISION_FORKLIFT: u16 = 203;
     pub const COLLISION_BEAM_OVERHEAD: u16 = 204;
     pub const DOCK_ALIGNMENT_ERROR: u16 = 205;
+    pub const FAULT_STARTED: u16 = 206;
+    pub const FAULT_CLEARED: u16 = 207;
     pub const PALLET_PICKED: u16 = 300;
     pub const PALLET_PLACED: u16 = 301;
     pub const TPG_WAIT_LOCK: u16 = 400;
