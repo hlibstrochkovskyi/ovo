@@ -15,6 +15,15 @@ pub struct TimedInput {
     pub(super) input: Input,
 }
 
+impl TimedInput {
+    pub fn swap_pilot_neural(tick: u64, model: ovo_sim::nn::MlpModel) -> Self {
+        Self {
+            tick,
+            input: Input::SwapPilotNeural { model },
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Recording {
     version: u32,

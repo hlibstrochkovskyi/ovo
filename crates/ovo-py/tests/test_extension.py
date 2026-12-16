@@ -83,6 +83,61 @@ class ExtensionTests(unittest.TestCase):
         metrics = json.loads(ovo.run_surrogate_shift_json(hours=0.01, forklift_count=4))
         self.assertIn("completed_orders", metrics)
 
+    def test_expert_labels_follow_the_live_state(self):
+        expert = np.empty((4, 2), dtype=np.float32)
+        self.env.reset_into(self.obs)
+        successes = 0
+        for _ in range(100):
+            self.env.expert_into(expert)
+            self.assertTrue((np.abs(expert) <= 1).all())
+            self.env.step_into(expert, self.obs, self.rewards, self.done, self.truncated)
+            successes += sum(success for _, success, _ in self.env.episode_ends())
+        self.assertGreaterEqual(successes, 4)
+        _, recorded, _ = ovo.PyVecMicroEnv(4, seed=7).record_bc(1)
+        fresh = ovo.PyVecMicroEnv(4, seed=7)
+        fresh.reset_into(self.obs)
+        fresh.expert_into(expert)
+        np.testing.assert_array_equal(expert, recorded)
+        for bad in [np.empty((3, 2), np.float32), np.empty((4, 2), np.float64), np.asfortranarray(expert)]:
+            with self.assertRaises((ValueError, TypeError)):
+                self.env.expert_into(bad)
+
+    def test_mlp_forward_and_pilot_evaluation(self):
+        rng = np.random.default_rng(3)
+        sizes = [self.env.obs_dim, 16, 2]
+        layers = []
+        for i, o in zip(sizes[:-1], sizes[1:]):
+            layers.append({
+                "in_dim": i, "out_dim": o, "activation": "tanh",
+                "weights": rng.normal(0, 0.3, i * o).astype(np.float32).tolist(),
+                "bias": rng.normal(0, 0.1, o).astype(np.float32).tolist(),
+                "layer_norm_gamma": None, "layer_norm_beta": None,
+            })
+        model = {"name": "probe", "version": 1, "layers": layers}
+        x = rng.normal(0, 1, (32, self.env.obs_dim)).astype(np.float32)
+        h = x.astype(np.float64)
+        for layer in layers:
+            w = np.asarray(layer["weights"], np.float32).reshape(layer["out_dim"], layer["in_dim"])
+            h = np.tanh(h @ w.T + np.asarray(layer["bias"], np.float32))
+        np.testing.assert_allclose(ovo.mlp_forward(json.dumps(model), x), h, atol=1e-5)
+        with self.assertRaises(ValueError):
+            ovo.mlp_forward(json.dumps(model), x[:, :10])
+
+        expert = json.loads(ovo.evaluate_pilot_json(None, 16, 5, 0))
+        self.assertEqual(expert["successes"], 16)
+        self.assertEqual(expert["policy_steps"], 0)
+        for layer in layers:
+            layer["weights"] = [0.0] * len(layer["weights"])
+            layer["bias"] = [0.0] * len(layer["bias"])
+        parked = json.loads(ovo.evaluate_pilot_json(json.dumps(model), 4, 5, 0))
+        self.assertEqual(parked["timeouts"], 4)
+        self.assertEqual(parked["policy_steps"], 4 * 240)
+        model["layers"] = layers[:1]
+        with self.assertRaises(ValueError):
+            ovo.evaluate_pilot_json(json.dumps(model), 4, 5, 0)
+        with self.assertRaises(ValueError):
+            ovo.evaluate_pilot_json(None, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

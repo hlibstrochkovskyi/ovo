@@ -3,6 +3,7 @@ use ovo_schema::generator::{MegaWarehouseConfig, driving_school_spec, mega_wareh
 use ovo_schema::spec::LayoutSpec;
 use ovo_server::{AppState, Recording, TimedInput, build_router};
 use ovo_sim::engine::SimConfig;
+use ovo_sim::nn::MlpModel;
 use ovo_sim::surrogate::SurrogateEngine;
 use ovo_sim::wms::{AbcCongestionSlotter, HeuristicDispatcher};
 use std::collections::BTreeMap;
@@ -18,8 +19,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const HELP: &str = r#"OVO warehouse simulator
 
-ovo-server [serve] [--port 8787] [--demo 24] [--recording FILE]
-ovo-server run [--ticks N] [--demo N | --events FILE] [--save FILE] [--recording FILE]
+ovo-server [serve] [--port 8787] [--demo 24] [--recording FILE] [--pilot-model FILE]
+ovo-server run [--ticks N] [--demo N | --events FILE] [--save FILE] [--recording FILE] [--pilot-model FILE]
 ovo-server shift [--hours 8] [--rate 300] [--fill 0.45] [--skus 500] [--seed 42]
 ovo-server layout [--format json|yaml]
 ovo-server validate
@@ -30,6 +31,8 @@ Use --demo to queue inbound pallets across the available inbound docks.
 Run advances the physical simulation by N ticks. Events use absolute ticks in order.
 Shift runs the event-based simulation. Rate is demand arrivals per hour.
 Layout writes the selected layout to stdout. Validate prints its engineering report.
+Pilot model loads a trained driving-school checkpoint (training/train_pilot.py) as
+the fork-insertion pilot at the start position; the swap is part of the recording.
 Save writes a new recording file. Resume a recording at its saved position with --recording.
 Export the live session with GET /api/sim/recording and inspect it with GET /api/sim/status.
 
@@ -197,7 +200,15 @@ async fn execute() -> Result<()> {
         AppState::new(&layout, SimConfig::default())?
     };
     let start = state.report().await.kpi.tick;
-    let events = if command == "run"
+    let pilot = options
+        .take("--pilot-model")
+        .map(|path| -> Result<_> {
+            let model = MlpModel::from_bytes(&fs::read(&path)?)
+                .map_err(|e| format!("invalid pilot model {path}: {e}"))?;
+            Ok(TimedInput::swap_pilot_neural(start, model))
+        })
+        .transpose()?;
+    let mut events = if command == "run"
         && let Some(path) = options.take("--events")
     {
         serde_json::from_slice::<Vec<TimedInput>>(&fs::read(path)?)?
@@ -205,6 +216,7 @@ async fn execute() -> Result<()> {
         let n = options.number("--demo", 0_usize)?;
         state.demo_inputs(n).await?
     };
+    events.splice(0..0, pilot);
     if command == "serve" {
         let port = options.number("--port", 8787_u16)?;
         options.finish()?;

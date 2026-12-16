@@ -4,7 +4,8 @@ use numpy::{
 use ovo_schema::compiler::compile_layout;
 use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
 use ovo_sim::micro_env::{CurriculumStage, VecMicroEnv};
-use ovo_sim::nn::MICRO_OBS_DIM;
+use ovo_sim::nn::{MICRO_OBS_DIM, MlpModel};
+use ovo_sim::state::DockPhase;
 use ovo_sim::surrogate::SurrogateEngine;
 use ovo_sim::wms::{AbcCongestionSlotter, HeuristicDispatcher};
 use pyo3::exceptions::PyValueError;
@@ -130,6 +131,28 @@ impl PyVecMicroEnv {
             .map_err(PyValueError::new_err)
     }
 
+    fn expert_into(&self, actions_out: &Bound<'_, PyArray2<f32>>) -> PyResult<()> {
+        if actions_out.shape() != [self.inner.num_envs(), 2]
+            || !actions_out.is_c_contiguous()
+            || !actions_out.data().is_aligned()
+        {
+            return Err(PyValueError::new_err(
+                "expected aligned C-contiguous action matrix",
+            ));
+        }
+        let mut out = actions_out.try_readwrite().map_err(borrow_error)?;
+        for (dst, arena) in out
+            .as_slice_mut()?
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&self.inner.arenas)
+        {
+            *dst = arena.expert_action();
+        }
+        Ok(())
+    }
+
     fn episode_ends(&self) -> Vec<(usize, bool, Vec<f32>)> {
         self.inner
             .arenas
@@ -225,9 +248,112 @@ fn run_surrogate_shift_json(
     })
 }
 
+#[pyfunction]
+fn mlp_forward<'py>(
+    py: Python<'py>,
+    model_json: &str,
+    inputs: &Bound<'py, PyArray2<f32>>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let model = MlpModel::from_bytes(model_json.as_bytes())
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let [rows, cols] = inputs.shape() else {
+        unreachable!()
+    };
+    let (rows, cols) = (*rows, *cols);
+    let out_dim = model.output_dim();
+    model
+        .check_shape(cols, out_dim, 256)
+        .map_err(PyValueError::new_err)?;
+    let inputs = inputs.try_readonly().map_err(borrow_error)?;
+    let inputs = inputs.as_array();
+    let mut out = Array2::<f32>::zeros((rows, out_dim));
+    let mut row = vec![0.0f32; cols];
+    for (r, mut dst) in out.rows_mut().into_iter().enumerate() {
+        row.iter_mut().zip(inputs.row(r)).for_each(|(d, s)| *d = *s);
+        model
+            .forward_stack::<256>(&row, dst.as_slice_mut().unwrap())
+            .map_err(PyValueError::new_err)?;
+    }
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(signature = (model_json=None, episodes=128, seed=42, stage=0, aisle_width_m=4.2, shield=false))]
+fn evaluate_pilot_json(
+    py: Python<'_>,
+    model_json: Option<&str>,
+    episodes: u32,
+    seed: u64,
+    stage: u8,
+    aisle_width_m: f32,
+    shield: bool,
+) -> PyResult<String> {
+    if episodes == 0 {
+        return Err(PyValueError::new_err("episodes must be positive"));
+    }
+    let stage = stage_from_id(stage)?;
+    let model = model_json
+        .map(|data| MlpModel::from_bytes(data.as_bytes()))
+        .transpose()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    if let Some(model) = &model {
+        model
+            .check_shape(MICRO_OBS_DIM, 2, 256)
+            .map_err(PyValueError::new_err)?;
+    }
+    py.allow_threads(move || {
+        let mut env = VecMicroEnv::new(1, seed, stage, aisle_width_m, shield)
+            .map_err(PyValueError::new_err)?;
+        let arena = &mut env.arenas[0];
+        let mut obs = arena.observe();
+        let mut steps = 0u64;
+        let mut successes = 0u32;
+        let mut collisions = 0u32;
+        let mut timeouts = 0u32;
+        let mut total_reward = 0.0;
+        let mut policy_steps = 0u64;
+        for _ in 0..episodes {
+            loop {
+                let action = if let Some(model) = &model
+                    && arena.engine.forklifts.dock_phase[0] == DockPhase::InsertForks
+                {
+                    let mut action = [0.0; 2];
+                    model
+                        .forward_stack::<256>(&obs, &mut action)
+                        .map_err(PyValueError::new_err)?;
+                    policy_steps += 1;
+                    action
+                } else {
+                    arena.expert_action()
+                };
+                let (next, reward, terminated, truncated) = arena.step_action(action);
+                steps += 1;
+                obs = next;
+                total_reward += f64::from(reward);
+                if terminated || truncated {
+                    successes += u32::from(arena.last_success);
+                    timeouts += u32::from(truncated);
+                    collisions += u32::from(terminated && !arena.last_success);
+                    break;
+                }
+            }
+        }
+        let count = f64::from(episodes);
+        Ok(serde_json::json!({
+            "episodes":episodes, "stage":stage as u8, "seed":seed, "shield":shield,
+            "successes":successes, "collisions":collisions, "timeouts":timeouts,
+            "mean_reward":total_reward/count, "mean_steps":steps as f64/count,
+            "policy_steps":policy_steps,
+        })
+        .to_string())
+    })
+}
+
 #[pymodule]
 fn ovo_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVecMicroEnv>()?;
+    m.add_function(wrap_pyfunction!(evaluate_pilot_json, m)?)?;
+    m.add_function(wrap_pyfunction!(mlp_forward, m)?)?;
     m.add_function(wrap_pyfunction!(run_surrogate_shift_json, m)?)?;
     Ok(())
 }

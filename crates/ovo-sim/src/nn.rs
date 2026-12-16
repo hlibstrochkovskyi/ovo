@@ -185,6 +185,14 @@ impl MlpModel {
         })
     }
 
+    pub fn input_dim(&self) -> usize {
+        self.layers[0].in_dim
+    }
+
+    pub fn output_dim(&self) -> usize {
+        self.layers.last().unwrap().out_dim
+    }
+
     pub fn check_shape(
         &self,
         inputs: usize,

@@ -8,3 +8,4 @@ __pycache__/
 .DS_Store
 
 /crates/ovo-py/target
+/training/runs
