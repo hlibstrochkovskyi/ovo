@@ -1,0 +1,229 @@
+import { api, type Status, type Telemetry, type Trace, type World } from "./api";
+import { FLAGS } from "./fleet";
+
+const REASONS: Record<number, string> = {
+  100: "Shield: static clearance",
+  101: "Shield: headway to neighbor",
+  102: "Shield: counterweight swing",
+  103: "Invalid control",
+  104: "Shield: rack contact",
+  200: "Collision with structure",
+  201: "Collision with upright",
+  202: "Collision with neighbor pallet",
+  203: "Collision with forklift",
+  204: "Overhead beam contact",
+  205: "Dock alignment error",
+  300: "Pallet picked",
+  301: "Pallet placed",
+  400: "Waiting for corridor lock",
+  401: "Deadlock broken",
+  500: "Task assigned",
+  501: "Slot selected",
+  502: "Charger assigned",
+};
+
+const PILOTS: Record<string, string> = {
+  deterministic_rear_steer_pilot: "Algorithm",
+  neural_mlp_pilot: "RL network",
+};
+
+const SPEEDS = [1, 2, 4, 8, 16, 32, 64];
+
+function el<T extends HTMLElement = HTMLElement>(id: string) {
+  return document.getElementById(id) as T;
+}
+
+function escape(text: string) {
+  return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function words(value: string) {
+  return value.replace(/_/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
+}
+
+function clock(seconds: number) {
+  const s = Math.floor(seconds);
+  return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function traceRow(t: Trace) {
+  const name = REASONS[t.reason_code] ?? `${words(t.layer)} ${t.reason_code}`;
+  const candidates = t.candidates
+    .slice(0, t.candidate_count)
+    .map((c) => `<span>#${c.label_id} ${c.score.toFixed(2)}</span>`)
+    .join("");
+  return `<li class="sev-${t.severity.toLowerCase()}"><b>${t.tick}</b><span>${escape(name)}</span>${candidates ? `<div class="cands">${candidates}</div>` : ""}</li>`;
+}
+
+export interface PanelActions {
+  select: (id: number | null) => void;
+  toggleView: () => boolean;
+  toggleLidar: () => boolean;
+  focus: () => void;
+}
+
+export class Panel {
+  private status: Status | null = null;
+  private seeking = false;
+  private nextCommand = Date.now() % 1_000_000_000;
+
+  constructor(private readonly world: World, actions: PanelActions) {
+    el("world-name").textContent = world.name;
+    el("fleet-size").textContent = `${world.forklift_archetypes.length} forklifts · ${world.slots.x.length} slots`;
+    const speed = el<HTMLSelectElement>("speed");
+    speed.innerHTML = SPEEDS.map((s) => `<option value="${s}">${s}×</option>`).join("");
+    el("play").onclick = () => this.control({ action: this.status?.running ? "pause" : "resume" });
+    el("step").onclick = () => this.control({ action: "step", ticks: 20 });
+    speed.onchange = () => this.control({ action: "speed", ticks_per_step: Number(speed.value) });
+    const timeline = el<HTMLInputElement>("timeline");
+    timeline.oninput = () => {
+      this.seeking = true;
+      el("timeline-label").textContent = clock(Number(timeline.value) * 0.05);
+    };
+    timeline.onchange = async () => {
+      await this.control({ action: "seek", tick: Number(timeline.value) });
+      this.seeking = false;
+    };
+    el("view-mode").onclick = () => (el("view-mode").textContent = actions.toggleView() ? "3D view" : "2D map");
+    el("pilot-algorithm").onclick = () => this.control({ action: "swap_pilot_deterministic" });
+    el("pilot-rl").onclick = async () => this.control({ action: "swap_pilot_neural", model: await api.shippedPilot() });
+    el<HTMLInputElement>("pilot-file").onchange = async (e) => {
+      const file = (e.target as HTMLInputElement).files?.[0];
+      if (!file) return;
+      try {
+        await this.control({ action: "swap_pilot_neural", model: JSON.parse(await file.text()) });
+        this.toast(`Loaded ${file.name}`);
+      } catch (error) {
+        this.toast(`Checkpoint rejected: ${error instanceof Error ? error.message : error}`);
+      }
+      (e.target as HTMLInputElement).value = "";
+    };
+    el("shield").onclick = () => this.control({ action: "set_shield", enabled: !this.status?.shield_enabled });
+    for (const n of [6, 24]) el(`inbound-${n}`).onclick = () => this.inbound(n);
+    el("find").onsubmit = (e) => {
+      e.preventDefault();
+      const id = Number(el<HTMLInputElement>("find-id").value);
+      if (Number.isInteger(id) && id >= 0 && id < world.forklift_archetypes.length) actions.select(id);
+    };
+    el("agent-close").onclick = () => actions.select(null);
+    el("agent-focus").onclick = () => actions.focus();
+    el("agent-lidar").onclick = () => el("agent-lidar").classList.toggle("on", actions.toggleLidar());
+  }
+
+  focusAgent() {
+    el("agent-focus").click();
+  }
+
+  setConnected(on: boolean) {
+    el("link").classList.toggle("on", on);
+    el("link").title = on ? "Connected" : "Reconnecting";
+  }
+
+  showStatus(s: Status) {
+    this.status = s;
+    this.setConnected(true);
+    const k = s.kpi;
+    el("play").textContent = s.running ? "Pause" : "Run";
+    el("play").classList.toggle("on", s.running);
+    el<HTMLSelectElement>("speed").value = String(s.speed);
+    el("clock").textContent = clock(k.sim_time_s);
+    el("tick").textContent = `tick ${k.tick}`;
+    const timeline = el<HTMLInputElement>("timeline");
+    timeline.max = String(Math.max(1, s.latest_tick));
+    if (!this.seeking) {
+      timeline.value = String(k.tick);
+      el("timeline-label").textContent = `${clock(k.sim_time_s)} / ${clock(s.latest_tick * 0.05)}`;
+    }
+    el("pilot-algorithm").classList.toggle("on", s.pilot !== "neural_mlp_pilot");
+    el("pilot-rl").classList.toggle("on", s.pilot === "neural_mlp_pilot");
+    el("shield").classList.toggle("on", s.shield_enabled);
+    el("shield").textContent = s.shield_enabled ? "Safety shield on" : "Safety shield off";
+    const tiles: [string, string, string?][] = [
+      ["Putaways", String(k.completed_putaways)],
+      ["Orders", String(k.completed_orders), `${k.orders_per_hour.toFixed(0)}/h`],
+      ["Order cycle", k.avg_order_cycle_s ? `${k.avg_order_cycle_s.toFixed(0)} s` : "—", `${k.late_orders} late`],
+      ["Inbound queue", String(k.queued_inbound), `${k.pending_tasks} pending`],
+      ["Active tasks", String(s.active_tasks), `${k.awaiting_shipment} to ship`],
+      ["Loaded travel", `${(k.loaded_distance_ratio * 100).toFixed(0)}%`],
+      ["Avg battery", `${(k.avg_soc * 100).toFixed(0)}%`, `${k.charging_agents} charging`],
+      ["Energy", `${(k.total_energy_wh / 1000).toFixed(1)} kWh`],
+      ["Shield", String(k.safety_shield_triggers), "interventions"],
+      ["Deadlocks", String(k.deadlocks_broken), "broken"],
+      ["Collisions", String(k.total_collisions), k.faulted_agents ? `${k.faulted_agents} faulted` : undefined],
+      ["Free slots", String(k.free_rack_slots)],
+    ];
+    el("kpis").innerHTML = tiles
+      .map(([label, value, sub]) => `<div class="kpi${label === "Collisions" && k.total_collisions ? " bad" : ""}"><span>${label}</span><b>${value}</b>${sub ? `<i>${sub}</i>` : ""}</div>`)
+      .join("");
+  }
+
+  showAgent(t: Telemetry | null, id: number | null) {
+    const card = el("agent");
+    card.hidden = id === null;
+    if (id === null) return;
+    el("agent-title").textContent = `Forklift #${id}`;
+    if (!t) {
+      el("agent-body").innerHTML = `<p class="muted">Loading…</p>`;
+      return;
+    }
+    const chips = Object.entries(FLAGS)
+      .filter(([, bit]) => t.status_flags & bit)
+      .map(([name]) => `<span class="chip ${name}">${name}</span>`)
+      .join("");
+    const task = t.task
+      ? `${words(t.task.kind)} · ${words(t.task.status)}${t.task.source || t.task.target ? `<br><small>${escape(t.task.source ?? "—")} → ${escape(t.task.target ?? "—")}</small>` : ""}`
+      : `<span class="muted">idle</span>`;
+    const soc = Math.round(t.soc * 100);
+    el("agent-body").innerHTML = `
+      <dl>
+        <dt>Task</dt><dd>${task}</dd>
+        <dt>Phase</dt><dd>${words(t.dock_phase)}</dd>
+        <dt>Pilot</dt><dd>${PILOTS[t.pilot] ?? escape(t.pilot)}</dd>
+        <dt>Speed</dt><dd>${t.v_front.toFixed(2)} m/s · steer ${((t.steer * 180) / Math.PI).toFixed(0)}°</dd>
+        <dt>Mast</dt><dd>${t.mast_h.toFixed(2)} m</dd>
+        <dt>Battery</dt><dd><div class="meter"><div style="width:${soc}%"></div></div>${soc}%</dd>
+        ${t.waiting_on !== null ? `<dt>Waiting</dt><dd>for forklift #${t.waiting_on}</dd>` : ""}
+      </dl>
+      <div class="chips">${chips}</div>
+      <h4>Why — decision log</h4>
+      <ul class="traces">${t.recent_traces.slice().reverse().map(traceRow).join("") || `<li class="muted">No decisions yet</li>`}</ul>`;
+  }
+
+  private async control(body: object) {
+    try {
+      await api.control(body);
+      this.showStatus(await api.status());
+    } catch (error) {
+      this.toast(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private async inbound(count: number) {
+    const docks = this.world.docks.filter((d) => d.kind === "inbound");
+    if (!docks.length) return this.toast("This layout has no inbound docks");
+    let accepted = 0;
+    for (let i = 0; i < count; i++) {
+      const command = {
+        type: "putaway",
+        command_id: ++this.nextCommand,
+        sku_id: 1 + (this.nextCommand % 500),
+        pallet_spec_id: this.world.pallet.id,
+        mass_kg: 450,
+        velocity_class: ["a", "b", "c"][this.nextCommand % 3],
+        source_dock_id: docks[i % docks.length].id,
+      };
+      const response = await api.inbound(command);
+      if (response.ok) accepted++;
+      else if (response.status === 429) break;
+    }
+    this.toast(`${accepted} of ${count} inbound pallets queued`);
+  }
+
+  private toast(text: string) {
+    const toast = el("toast");
+    toast.textContent = text;
+    toast.classList.add("show");
+    clearTimeout(Number(toast.dataset.timer));
+    toast.dataset.timer = String(setTimeout(() => toast.classList.remove("show"), 3200));
+  }
+}

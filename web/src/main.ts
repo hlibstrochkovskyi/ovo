@@ -1,0 +1,206 @@
+import * as THREE from "three";
+import { MapControls } from "three/addons/controls/MapControls.js";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { api, decodeFrames, type Telemetry } from "./api";
+import { Fleet } from "./fleet";
+import { Panel } from "./panel";
+import { Warehouse } from "./warehouse";
+import "./style.css";
+
+THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+
+const world = await api.world();
+const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0e12);
+scene.add(new THREE.HemisphereLight(0xdfe8f5, 0x1a1d22, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+sun.position.set(0.4, -0.6, 1);
+scene.add(sun);
+
+const warehouse = new Warehouse(world);
+const fleet = new Fleet(world);
+scene.add(warehouse.group, fleet.group);
+
+const [min, max] = world.bounds;
+const center = new THREE.Vector3((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, 0);
+const extent = Math.max(max[0] - min[0], max[1] - min[1]);
+
+const perspective = new THREE.PerspectiveCamera(50, 1, 0.1, extent * 6);
+perspective.position.set(center.x - extent * 0.15, center.y - extent * 0.75, extent * 0.55);
+const orbit = new OrbitControls(perspective, canvas);
+orbit.target.copy(center);
+orbit.maxPolarAngle = Math.PI * 0.48;
+orbit.minDistance = 2;
+orbit.maxDistance = extent * 3;
+orbit.enableDamping = true;
+
+const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 200);
+ortho.up.set(0, 1, 0);
+ortho.position.set(center.x, center.y, 100);
+const map = new MapControls(ortho, canvas);
+map.target.set(center.x, center.y, 0);
+map.enableRotate = false;
+map.screenSpacePanning = true;
+map.enabled = false;
+
+let topDown = false;
+const camera = () => (topDown ? ortho : perspective);
+
+function resize() {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  renderer.setSize(w, h, false);
+  perspective.aspect = w / h;
+  perspective.updateProjectionMatrix();
+  const half = extent * 0.55;
+  ortho.left = (-half * w) / h;
+  ortho.right = (half * w) / h;
+  ortho.top = half;
+  ortho.bottom = -half;
+  ortho.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(canvas);
+resize();
+
+const overlay = new THREE.Group();
+scene.add(overlay);
+const routeLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x38bdf8 }));
+const lidarLines = new THREE.LineSegments(
+  new THREE.BufferGeometry(),
+  new THREE.LineBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.55 }),
+);
+const ring = new THREE.Mesh(
+  new THREE.RingGeometry(2.1, 2.4, 48),
+  new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 }),
+);
+overlay.add(routeLine, lidarLines, ring);
+overlay.visible = false;
+
+let selected: number | null = null;
+let telemetry: Telemetry | null = null;
+let showLidar = true;
+
+const panel = new Panel(world, {
+  select: (id) => select(id),
+  toggleView: () => {
+    topDown = !topDown;
+    orbit.enabled = !topDown;
+    map.enabled = topDown;
+    return topDown;
+  },
+  toggleLidar: () => (showLidar = !showLidar),
+  focus: function focus() {
+    if (selected === null) return;
+    if (fleet.tick === 0) {
+      setTimeout(focus, 200);
+      return;
+    }
+    const target = new THREE.Vector3(...fleet.positionOf(selected), 0);
+    const offset = perspective.position.clone().sub(orbit.target).setLength(14);
+    orbit.target.copy(target);
+    perspective.position.copy(target).add(offset);
+    map.target.set(target.x, target.y, 0);
+    ortho.position.set(target.x, target.y, 100);
+  },
+});
+
+function select(id: number | null) {
+  selected = id;
+  telemetry = null;
+  overlay.visible = id !== null;
+  panel.showAgent(null, id);
+}
+
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+let down = { x: 0, y: 0 };
+canvas.addEventListener("pointerdown", (e) => (down = { x: e.clientX, y: e.clientY }));
+canvas.addEventListener("pointerup", (e) => {
+  if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+  const rect = canvas.getBoundingClientRect();
+  pointer.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+  raycaster.setFromCamera(pointer, camera());
+  const hit = raycaster.intersectObject(fleet.chassis, false)[0];
+  select(hit?.instanceId ?? null);
+});
+
+function drawTelemetry(t: Telemetry) {
+  const f = t.forklift_id * 6;
+  const x = fleet.current[f];
+  const y = fleet.current[f + 1];
+  const yaw = fleet.current[f + 2];
+  routeLine.geometry.setFromPoints([new THREE.Vector3(x, y, 0.08), ...t.route_points.map(([px, py]) => new THREE.Vector3(px, py, 0.08))]);
+  const rays: THREE.Vector3[] = [];
+  if (showLidar) {
+    const n = t.lidar_ranges.length;
+    t.lidar_ranges.forEach((r, k) => {
+      const a = yaw + (k / n) * Math.PI * 2;
+      rays.push(new THREE.Vector3(x, y, 0.4), new THREE.Vector3(x + Math.cos(a) * r, y + Math.sin(a) * r, 0.4));
+    });
+  }
+  lidarLines.geometry.setFromPoints(rays);
+}
+
+function connect() {
+  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/frames`);
+  socket.binaryType = "arraybuffer";
+  socket.onmessage = (e) => fleet.push(decodeFrames(e.data as ArrayBuffer), performance.now());
+  socket.onopen = () => panel.setConnected(true);
+  socket.onclose = () => {
+    panel.setConnected(false);
+    setTimeout(connect, 1000);
+  };
+}
+connect();
+
+async function poll() {
+  try {
+    const [status, bits] = await Promise.all([api.status(), api.occupancy()]);
+    panel.showStatus(status);
+    warehouse.applyOccupancy(bits);
+  } catch {
+    panel.setConnected(false);
+  }
+  setTimeout(poll, 1000);
+}
+poll();
+
+async function pollAgent() {
+  if (selected !== null) {
+    try {
+      const id = selected;
+      const t = await api.telemetry(id);
+      if (selected === id) {
+        telemetry = t;
+        panel.showAgent(t, id);
+      }
+    } catch {
+      telemetry = null;
+    }
+  }
+  setTimeout(pollAgent, 250);
+}
+pollAgent();
+
+const params = new URLSearchParams(location.search);
+if (params.get("view") === "2d") document.getElementById("view-mode")!.click();
+const linked = Number(params.get("agent"));
+if (params.has("agent") && Number.isInteger(linked) && linked >= 0 && linked < fleet.count) {
+  select(linked);
+  panel.focusAgent();
+}
+
+renderer.setAnimationLoop(() => {
+  const now = performance.now();
+  fleet.update(now);
+  if (selected !== null) {
+    const f = selected * 6;
+    ring.position.set(fleet.current[f], fleet.current[f + 1], 0.03);
+    if (telemetry) drawTelemetry(telemetry);
+  }
+  (topDown ? map : orbit).update();
+  renderer.render(scene, camera());
+});

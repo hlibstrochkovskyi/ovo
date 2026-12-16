@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OVO Mission Control</title>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <header class="bar">
+      <div class="brand"><span id="link" class="link"></span><b>OVO</b><span id="world-name"></span><small id="fleet-size"></small></div>
+      <div class="transport">
+        <button id="play" class="primary">Run</button>
+        <button id="step" title="Advance one second">+1 s</button>
+        <select id="speed" title="Simulation speed"></select>
+        <div class="clock"><b id="clock">00:00:00</b><small id="tick">tick 0</small></div>
+        <button id="view-mode">2D map</button>
+      </div>
+    </header>
+    <aside class="side">
+      <section>
+        <h3>Shift</h3>
+        <div id="kpis" class="kpis"></div>
+      </section>
+      <section>
+        <h3>Brain</h3>
+        <div class="seg">
+          <button id="pilot-algorithm">Algorithm</button>
+          <button id="pilot-rl">RL network</button>
+        </div>
+        <label class="file">Load checkpoint…<input id="pilot-file" type="file" accept=".json,application/json" /></label>
+        <button id="shield" class="wide">Safety shield</button>
+      </section>
+      <section>
+        <h3>Inbound</h3>
+        <div class="seg">
+          <button id="inbound-6">+6 pallets</button>
+          <button id="inbound-24">+24 pallets</button>
+        </div>
+        <form id="find" class="find"><input id="find-id" type="number" min="0" placeholder="Forklift #" /><button>Find</button></form>
+      </section>
+      <section class="legend">
+        <span><i style="background:#34d399"></i>working</span>
+        <span><i style="background:#a78bfa"></i>yielding</span>
+        <span><i style="background:#ffb020"></i>shield</span>
+        <span><i style="background:#22d3ee"></i>charging</span>
+        <span><i style="background:#ff3b30"></i>fault</span>
+      </section>
+    </aside>
+    <article id="agent" class="agent" hidden>
+      <header><b id="agent-title"></b><div><button id="agent-focus">Focus</button><button id="agent-lidar" class="on">Lidar</button><button id="agent-close">×</button></div></header>
+      <div id="agent-body"></div>
+    </article>
+    <footer class="timeline"><input id="timeline" type="range" min="0" max="1" value="0" /><span id="timeline-label"></span></footer>
+    <div id="toast" class="toast"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
