@@ -27,43 +27,36 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+mod recording;
+pub use recording::{Recording, RunReport, TimedInput};
+
 pub struct AppState {
     session: Arc<RwLock<Session>>,
 }
 
 struct Session {
+    layout: LayoutSpec,
     sim: WarehouseSimulation,
     config: SimConfig,
     replay: ReplayRecorder,
     running: bool,
-    inputs: Vec<(u64, Input)>,
+    inputs: Vec<TimedInput>,
     latest_tick: u64,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Input {
-    #[serde(skip)]
-    Command(WmsCommand),
-    #[serde(skip)]
-    Enqueue(WmsCommand),
-    #[serde(skip)]
-    CancelInbound(u64),
-    SetShield {
-        enabled: bool,
-    },
+    Command { command: WmsCommand },
+    Enqueue { command: WmsCommand },
+    CancelInbound { command_id: u64 },
+    SetShield { enabled: bool },
     SwapPilotDeterministic,
-    SwapPilotNeural {
-        model: MlpModel,
-    },
+    SwapPilotNeural { model: MlpModel },
     SwapSlotterHeuristic,
-    SwapSlotterNeural {
-        model: MlpModel,
-    },
+    SwapSlotterNeural { model: MlpModel },
     SwapDispatcherHeuristic,
-    SwapDispatcherNeural {
-        model: MlpModel,
-    },
+    SwapDispatcherNeural { model: MlpModel },
 }
 
 enum Effect {
@@ -95,9 +88,11 @@ impl Input {
 
     fn apply(&self, sim: &mut WarehouseSimulation) -> Effect {
         match self {
-            Self::Command(cmd) => return Effect::Command(sim.submit_command(cmd)),
-            Self::Enqueue(cmd) => return Effect::Inbound(sim.enqueue_inbound(cmd)),
-            Self::CancelInbound(id) => return Effect::Inbound(sim.cancel_inbound(*id)),
+            Self::Command { command } => return Effect::Command(sim.submit_command(command)),
+            Self::Enqueue { command } => return Effect::Inbound(sim.enqueue_inbound(command)),
+            Self::CancelInbound { command_id } => {
+                return Effect::Inbound(sim.cancel_inbound(*command_id));
+            }
             Self::SetShield { enabled } => sim.set_shield_enabled(*enabled),
             Self::SwapPilotDeterministic => sim.swap_pilot(Box::new(DeterministicPilot)),
             Self::SwapPilotNeural { model } => {
@@ -127,12 +122,12 @@ impl Session {
         }
         if tick < self.latest_tick {
             self.inputs
-                .truncate(self.inputs.partition_point(|(t, _)| *t <= tick));
+                .truncate(self.inputs.partition_point(|e| e.tick <= tick));
             self.replay.keyframes.retain(|kf| kf.tick <= tick);
             self.replay.slot_journal.retain(|e| e.tick <= tick);
             self.latest_tick = tick;
         }
-        self.inputs.push((tick, input));
+        self.inputs.push(TimedInput { tick, input });
         effect
     }
 
@@ -140,9 +135,9 @@ impl Session {
         self.sim.step();
         let tick = self.sim.engine.tick;
         if tick <= self.latest_tick {
-            let start = self.inputs.partition_point(|(t, _)| *t < tick);
-            for (_, input) in self.inputs[start..].iter().take_while(|(t, _)| *t == tick) {
-                input.apply(&mut self.sim);
+            let start = self.inputs.partition_point(|e| e.tick < tick);
+            for event in self.inputs[start..].iter().take_while(|e| e.tick == tick) {
+                event.input.apply(&mut self.sim);
             }
         } else {
             self.replay.record_tick(tick, &self.sim.engine.forklifts);
@@ -157,8 +152,8 @@ impl Session {
         self.running = false;
         if tick < self.sim.engine.tick {
             self.sim = WarehouseSimulation::new(self.sim.engine.world.clone(), self.config);
-            for (_, input) in self.inputs.iter().take_while(|(t, _)| *t == 0) {
-                input.apply(&mut self.sim);
+            for event in self.inputs.iter().take_while(|e| e.tick == 0) {
+                event.input.apply(&mut self.sim);
             }
         }
         while self.sim.engine.tick < tick {
@@ -166,27 +161,36 @@ impl Session {
         }
         Ok(())
     }
+
+    fn new(layout: LayoutSpec, config: SimConfig) -> Result<Self, ovo_schema::error::SchemaError> {
+        let world = Arc::new(compile_layout(&layout)?);
+        let sim = WarehouseSimulation::new(world, config);
+        let mut replay = ReplayRecorder::new(200);
+        replay.record_tick(0, &sim.engine.forklifts);
+        Ok(Self {
+            layout,
+            sim,
+            config,
+            replay,
+            running: false,
+            inputs: Vec::new(),
+            latest_tick: 0,
+        })
+    }
 }
 
 impl AppState {
+    fn from_session(session: Session) -> Arc<Self> {
+        Arc::new(Self {
+            session: Arc::new(RwLock::new(session)),
+        })
+    }
+
     pub fn new(
         spec: &LayoutSpec,
         config: SimConfig,
     ) -> Result<Arc<Self>, ovo_schema::error::SchemaError> {
-        let world = Arc::new(compile_layout(spec)?);
-        let sim = WarehouseSimulation::new(world, config);
-        let mut replay = ReplayRecorder::new(200);
-        replay.record_tick(0, &sim.engine.forklifts);
-        Ok(Arc::new(Self {
-            session: Arc::new(RwLock::new(Session {
-                sim,
-                config,
-                replay,
-                running: false,
-                inputs: Vec::new(),
-                latest_tick: 0,
-            })),
-        }))
+        Ok(Self::from_session(Session::new(spec.clone(), config)?))
     }
 
     pub async fn advance_if_running(&self) {
@@ -202,6 +206,9 @@ impl AppState {
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/layout", get(recording::layout))
+        .route("/api/sim/recording", get(recording::export))
+        .route("/api/sim/status", get(recording::status))
         .route("/api/layout/validate", post(validate_layout))
         .route("/api/sim/kpi", get(get_kpi))
         .route("/api/sim/command", post(submit_wms_command))
@@ -278,7 +285,12 @@ async fn submit_wms_command(
     State(state): State<Arc<AppState>>,
     Json(cmd): Json<WmsCommand>,
 ) -> Json<AckResponse> {
-    let Effect::Command(ack) = state.session.write().await.submit(Input::Command(cmd)) else {
+    let Effect::Command(ack) = state
+        .session
+        .write()
+        .await
+        .submit(Input::Command { command: cmd })
+    else {
         unreachable!()
     };
     let (label, task_id) = match ack {
@@ -335,7 +347,7 @@ async fn enqueue_inbound(
         return Err(inbound_error(InboundError::NotPutaway));
     };
     let mut session = state.session.write().await;
-    let Effect::Inbound(result) = session.submit(Input::Enqueue(cmd)) else {
+    let Effect::Inbound(result) = session.submit(Input::Enqueue { command: cmd }) else {
         unreachable!()
     };
     result.map_err(inbound_error)?;
@@ -347,7 +359,7 @@ async fn cancel_inbound(
     Path(id): Path<u64>,
 ) -> InboundResponse {
     let mut session = state.session.write().await;
-    let Effect::Inbound(result) = session.submit(Input::CancelInbound(id)) else {
+    let Effect::Inbound(result) = session.submit(Input::CancelInbound { command_id: id }) else {
         unreachable!()
     };
     result.map_err(inbound_error)?;
@@ -382,6 +394,15 @@ async fn sim_control(
     Json(req): Json<ControlRequest>,
 ) -> Result<Json<ControlResponse>, (StatusCode, &'static str)> {
     if let ControlRequest::Input(input) = &req {
+        if matches!(
+            input,
+            Input::Command { .. } | Input::Enqueue { .. } | Input::CancelInbound { .. }
+        ) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "use the command or inbound endpoint",
+            ));
+        }
         input
             .validate()
             .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;

@@ -237,3 +237,84 @@ async fn inbound_replay_preserves_queue_order_cancellation_and_idempotent_retrie
     .await;
     assert_eq!(call(&app, INBOUND, Value::Null, ok).await[0]["waiting"], 2);
 }
+
+#[tokio::test]
+async fn portable_recording_keeps_the_cursor_future_and_command_order() {
+    let layout = driving_school_spec(4.2);
+    let state = AppState::new(&layout, SimConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    let events = serde_json::from_value(json!([
+        {"tick":0,"action":"enqueue","command":{"type":"putaway","command_id":3,"sku_id":3,"pallet_spec_id":"eur_1200x800","mass_kg":500,"velocity_class":"a","source_dock_id":"DS-IN"}},
+        {"tick":0,"action":"cancel_inbound","command_id":3},
+        {"tick":10,"action":"set_shield","enabled":false},
+        {"tick":40,"action":"command","command":{"type":"putaway","command_id":4,"sku_id":4,"pallet_spec_id":"eur_1200x800","mass_kg":500,"velocity_class":"a","source_dock_id":"DS-IN"}}
+    ])).unwrap();
+    let end = state.run_until(events, 2600).await.unwrap();
+    assert_eq!(end.kpi.completed_putaways, 1);
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"seek","tick":15}),
+        StatusCode::OK,
+    )
+    .await;
+    let current = call(&app, "/api/sim/status", Value::Null, StatusCode::OK).await;
+    assert_eq!(current["kpi"]["tick"], 15);
+    assert_eq!(current["latest_tick"], 2600);
+    assert_eq!(
+        call(&app, "/api/layout", Value::Null, StatusCode::OK).await,
+        serde_json::from_str::<Value>(&layout.to_json_pretty().unwrap()).unwrap()
+    );
+    let saved = call(&app, "/api/sim/recording", Value::Null, StatusCode::OK).await;
+    let restored = serde_json::from_value::<ovo_server::Recording>(saved.clone())
+        .unwrap()
+        .restore()
+        .unwrap();
+    let app = build_router(restored.clone());
+    assert_eq!(
+        call(&app, "/api/sim/status", Value::Null, StatusCode::OK).await,
+        current
+    );
+    let receipt = call(&app, "/api/sim/inbound/3", Value::Null, StatusCode::OK).await;
+    assert_eq!(receipt["status"], "cancelled");
+    assert_eq!(
+        serde_json::to_value(restored.run_until(vec![], 2600).await.unwrap()).unwrap(),
+        serde_json::to_value(end).unwrap()
+    );
+    for (field, invalid) in [
+        ("physics_hash", json!("bad")),
+        ("version", json!(99)),
+        ("tick", json!(2800)),
+    ] {
+        let mut bad = saved.clone();
+        bad[field] = invalid;
+        let rec = serde_json::from_value::<ovo_server::Recording>(bad).unwrap();
+        assert!(rec.restore().is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_scripts_fail_before_stepping_and_control_cannot_submit_orders() {
+    let state = AppState::new(&driving_school_spec(4.2), SimConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    for events in [
+        json!([{"tick":5,"action":"set_shield","enabled":true},{"tick":1,"action":"set_shield","enabled":true}]),
+        json!([{"tick":21,"action":"set_shield","enabled":true}]),
+    ] {
+        assert!(
+            state
+                .run_until(serde_json::from_value(events).unwrap(), 20)
+                .await
+                .is_err()
+        );
+    }
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"cancel_inbound","command_id":1}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(state.report().await.latest_tick, 0);
+    assert_eq!(state.report().await.input_count, 0);
+}
