@@ -387,6 +387,7 @@ async fn mission_control_reads_world_occupancy_agents_and_static_files() {
         StatusCode::OK,
     )
     .await;
+    assert_eq!(agent.get("stopped_by"), Some(&Value::Null));
     assert_eq!(agent["task"]["kind"], "Putaway");
     assert_eq!(agent["pilot"], "deterministic_rear_steer_pilot");
     assert!(agent["task"]["target"].is_string());

@@ -68,6 +68,8 @@ button.primary.on { background: #3a2a0f; border-color: #8a5a12; color: var(--war
 .agent[hidden] { display: none; }
 .agent > header { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .agent > header div { display: flex; gap: 4px; }
+#agent-blocker { margin: 10px 12px 0; width: calc(100% - 24px); text-align: left; color: var(--accent); }
+#agent-blocker:hover, #agent-blocker:focus-visible { border-color: var(--accent); }
 #agent-body { padding: 10px 12px; }
 .agent dl { display: grid; grid-template-columns: 64px 1fr; gap: 4px 10px; margin: 0; }
 .agent dt { color: var(--muted); }

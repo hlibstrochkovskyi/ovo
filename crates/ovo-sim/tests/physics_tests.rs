@@ -523,3 +523,40 @@ fn charging_uses_the_lower_of_station_and_vehicle_power_and_disconnects() {
         assert_eq!(sim.engine.total_collisions, 0);
     }
 }
+
+#[test]
+fn shield_trace_identifies_the_truck_that_blocks_a_move() {
+    use ovo_schema::geom::Pose2D;
+    use ovo_schema::ids::ForkliftId;
+    use ovo_sim::trace::reason;
+    let mut spec = driving_school_spec(4.2);
+    spec.fleet[0].count = 2;
+    spec.fleet[0].explicit_spawns = vec![
+        Pose2D::new(8.0, 8.0, 0.0),
+        Pose2D::new(11.25, 8.0, std::f32::consts::PI),
+    ];
+    let mut engine = SimEngine::new(
+        Arc::new(compile_layout(&spec).unwrap()),
+        SimConfig::default(),
+    );
+    let commands = [
+        ControlCmd {
+            target_v_rear: 2.0,
+            ..Default::default()
+        },
+        ControlCmd::default(),
+    ];
+    engine.step_physics(&commands);
+    let trace = engine.traces.traces_for_agent(ForkliftId::new(0), 1);
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0].reason_code, reason::SHIELD_DYNAMIC_HEADWAY);
+    assert_eq!(trace[0].chosen_id, 1);
+    for _ in 0..80 {
+        engine.step_physics(&commands);
+    }
+    assert_eq!(engine.stopped_by(0), Some(ForkliftId::new(1)));
+    assert_eq!(engine.stopped_by(1), None);
+    engine.step_physics(&[ControlCmd::default(); 2]);
+    assert_eq!(engine.stopped_by(0), None);
+    assert_eq!(engine.total_collisions, 0);
+}

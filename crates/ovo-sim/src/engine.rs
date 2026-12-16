@@ -67,6 +67,7 @@ struct AgentStepScratch {
     kin: KinematicStepOut,
     shield_intervened: bool,
     shield_reason: u16,
+    blocked_by: Option<ForkliftId>,
     collision: CollisionCheckResult,
 }
 
@@ -164,6 +165,7 @@ impl SimEngine {
                 safe_cmd,
                 intervened,
                 reason_code,
+                blocked_by,
                 ..
             } = filter_command(&cfg.shield, view, i, cur_state, raw_cmd, load_mass, cfg.dt);
 
@@ -183,6 +185,7 @@ impl SimEngine {
                 kin,
                 shield_intervened: intervened,
                 shield_reason: reason_code,
+                blocked_by,
                 collision,
             };
         };
@@ -218,7 +221,7 @@ impl SimEngine {
                     DecisionLayer::SafetyShield,
                     TraceSeverity::ShieldIntervention,
                     sc.shield_reason,
-                    0,
+                    sc.blocked_by.map_or(0, |id| id.0),
                 ));
             }
 
@@ -286,6 +289,11 @@ impl SimEngine {
 
         self.spatial.rebuild(&self.forklifts.x, &self.forklifts.y);
         self.tick += 1;
+    }
+
+    pub fn stopped_by(&self, i: usize) -> Option<ForkliftId> {
+        let blocker = self.scratch.get(i)?.blocked_by?;
+        (self.forklifts.v_rear[i] == 0.0).then_some(blocker)
     }
 
     fn resolve_simultaneous_moves(&mut self) {

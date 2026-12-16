@@ -3,6 +3,7 @@ use crate::kinematics::{ControlCmd, KinematicState, step_kinematics, stopping_di
 use crate::state::DockPhase;
 use crate::trace::reason;
 use ovo_schema::geom::{Obb2, Vec2};
+use ovo_schema::ids::ForkliftId;
 use ovo_schema::spec::{PalletSpec, VehicleSpec};
 use ovo_schema::world::CompiledWorld;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ pub struct ShieldOutcome {
     pub safe_cmd: ControlCmd,
     pub intervened: bool,
     pub reason_code: u16,
+    pub blocked_by: Option<ForkliftId>,
     pub min_clearance_m: f32,
 }
 
@@ -55,6 +57,7 @@ pub fn filter_command(
         return ShieldOutcome {
             safe_cmd: ControlCmd::stop(state),
             intervened: true,
+            blocked_by: None,
             reason_code: reason::INVALID_CONTROL,
             min_clearance_m: 0.0,
         };
@@ -63,6 +66,7 @@ pub fn filter_command(
         return ShieldOutcome {
             safe_cmd: proposed,
             intervened: false,
+            blocked_by: None,
             reason_code: reason::NONE,
             min_clearance_m: f32::INFINITY,
         };
@@ -91,7 +95,7 @@ pub fn filter_command(
         }
     };
 
-    let mut nearby = smallvec::SmallVec::<[(Obb2, Obb2, f32); 8]>::new();
+    let mut nearby = smallvec::SmallVec::<[(Obb2, Obb2, f32, ForkliftId); 8]>::new();
     let r_query = spec.max_bounding_radius_m(carried_spec)
         + stopping_distance_m(spec, state.v_rear.abs().max(proposed.target_v_rear.abs()))
         + 4.5;
@@ -109,6 +113,7 @@ pub fn filter_command(
             o_spec.chassis_obb(o_pose),
             forklift_front_obb(o_spec, o_pose, o_carried),
             forklifts.v_rear[oi].abs(),
+            ForkliftId::new(other_raw),
         ));
     });
 
@@ -127,7 +132,7 @@ pub fn filter_command(
         )
         .0 != CollisionKind::None
     };
-    let (ok, first_reason, first_clr) = evaluate_rollout(
+    let first = evaluate_rollout(
         cfg,
         world,
         spec,
@@ -140,14 +145,18 @@ pub fn filter_command(
         &nearby,
         &rack,
     );
-    if ok {
-        return ShieldOutcome {
-            safe_cmd: proposed,
-            intervened: false,
-            reason_code: reason::NONE,
-            min_clearance_m: first_clr,
-        };
-    }
+    let (first_reason, first_clr, blocked_by) = match first {
+        Err(blocked) => blocked,
+        Ok(clearance) => {
+            return ShieldOutcome {
+                safe_cmd: proposed,
+                intervened: false,
+                blocked_by: None,
+                reason_code: reason::NONE,
+                min_clearance_m: clearance,
+            };
+        }
+    };
 
     let fallbacks = [
         ControlCmd {
@@ -188,7 +197,7 @@ pub fn filter_command(
         {
             continue;
         }
-        let (safe, _, clr) = evaluate_rollout(
+        if let Ok(clr) = evaluate_rollout(
             cfg,
             world,
             spec,
@@ -200,12 +209,12 @@ pub fn filter_command(
             margin_for(&fb),
             &nearby,
             &rack,
-        );
-        if safe {
+        ) {
             return ShieldOutcome {
                 safe_cmd: fb,
                 intervened: true,
                 reason_code: first_reason,
+                blocked_by,
                 min_clearance_m: clr,
             };
         }
@@ -215,6 +224,7 @@ pub fn filter_command(
         safe_cmd: fallbacks[5],
         intervened: true,
         reason_code: first_reason,
+        blocked_by,
         min_clearance_m: first_clr,
     }
 }
@@ -230,9 +240,9 @@ fn evaluate_rollout(
     load_mass_kg: f32,
     dt: f32,
     static_margin: f32,
-    nearby: &[(Obb2, Obb2, f32)],
+    nearby: &[(Obb2, Obb2, f32, ForkliftId)],
     rack: &dyn Fn(Obb2, Obb2, f32, f32) -> bool,
-) -> (bool, u16, f32) {
+) -> Result<f32, (u16, f32, Option<ForkliftId>)> {
     let v_max = init_state.v_rear.abs() + spec.max_accel_mps2 * dt;
     let t_stop = (v_max / spec.max_decel_mps2.max(0.5)) + cfg.lookahead_extra_s;
     let steps = (cfg.rollout_steps.max(2) as usize)
@@ -243,7 +253,7 @@ fn evaluate_rollout(
     let own_speed = init_state.v_rear.abs().max(cmd.target_v_rear.abs());
     let inflated: smallvec::SmallVec<[(Obb2, Obb2); 8]> = nearby
         .iter()
-        .map(|&(oc, of, other_speed)| {
+        .map(|&(oc, of, other_speed, _)| {
             let closing = own_speed.max(other_speed).min(1.0);
             let margin =
                 cfg.docking_margin_m + (cfg.dynamic_margin_m - cfg.docking_margin_m) * closing;
@@ -281,30 +291,30 @@ fn evaluate_rollout(
             } else {
                 reason::SHIELD_STATIC_CLEARANCE
             };
-            return (false, code, min_clr);
+            return Err((code, min_clr, None));
         }
         if f_clr < static_margin {
-            return (false, reason::SHIELD_STATIC_CLEARANCE, min_clr);
+            return Err((reason::SHIELD_STATIC_CLEARANCE, min_clr, None));
         }
         if rack(chassis, front, cur.mast_h, static_margin) {
-            return (false, reason::SHIELD_RACK_CONTACT, min_clr);
+            return Err((reason::SHIELD_RACK_CONTACT, min_clr, None));
         }
 
-        for &(oc, of) in &inflated {
+        for (i, &(oc, of)) in inflated.iter().enumerate() {
             if chassis.intersects_obb(oc)
                 || chassis.intersects_obb(of)
                 || front.intersects_obb(oc)
                 || front.intersects_obb(of)
             {
-                return (false, reason::SHIELD_DYNAMIC_HEADWAY, 0.0);
+                return Err((reason::SHIELD_DYNAMIC_HEADWAY, 0.0, Some(nearby[i].3)));
             }
         }
-        if s > 0 && cur.v_rear.abs() < 1e-5 {
+        if cur.v_rear == 0.0 || (s > 0 && cur.v_rear.abs() < 1e-5) {
             break;
         }
     }
 
-    (true, reason::NONE, min_clr)
+    Ok(min_clr)
 }
 
 #[inline]

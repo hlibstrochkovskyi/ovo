@@ -3,7 +3,7 @@ import { FLAGS } from "./fleet";
 
 const REASONS: Record<number, string> = {
   100: "Shield: static clearance",
-  101: "Shield: headway to neighbor",
+  101: "Safe distance to forklift",
   102: "Shield: counterweight swing",
   103: "Invalid control",
   104: "Shield: rack contact",
@@ -48,11 +48,12 @@ function clock(seconds: number) {
 
 function traceRow(t: Trace) {
   const name = REASONS[t.reason_code] ?? `${words(t.layer)} ${t.reason_code}`;
+  const other = t.reason_code === 101 || t.reason_code === 203 ? ` #${t.chosen_id}` : "";
   const candidates = t.candidates
     .slice(0, t.candidate_count)
     .map((c) => `<span>#${c.label_id} ${c.score.toFixed(2)}</span>`)
     .join("");
-  return `<li class="sev-${t.severity.toLowerCase()}"><b>${t.tick}</b><span>${escape(name)}</span>${candidates ? `<div class="cands">${candidates}</div>` : ""}</li>`;
+  return `<li class="sev-${t.severity.toLowerCase()}"><b>${t.tick}</b><span>${escape(name + other)}</span>${candidates ? `<div class="cands">${candidates}</div>` : ""}</li>`;
 }
 
 export interface PanelActions {
@@ -123,6 +124,12 @@ export class Panel {
       const value = el<HTMLInputElement>("find-id").value.trim();
       const id = Number(value);
       if (value !== "" && Number.isInteger(id) && id >= 0 && id < world.forklift_archetypes.length) actions.select(id);
+    };
+    const blocker = el<HTMLButtonElement>("agent-blocker");
+    blocker.onclick = () => {
+      if (blocker.hidden) return;
+      actions.select(Number(blocker.value));
+      actions.focus();
     };
     el("agent-close").onclick = () => actions.select(null);
     el("agent-focus").onclick = () => actions.focus();
@@ -195,9 +202,18 @@ export class Panel {
   showAgent(t: Telemetry | null, id: number | null) {
     const card = el("agent");
     card.hidden = id === null;
+    const blocker = el<HTMLButtonElement>("agent-blocker");
+    const other = t?.stopped_by ?? t?.waiting_on;
+    blocker.hidden = other == null;
+    if (other != null) {
+      blocker.value = String(other);
+      const reason = t?.stopped_by != null ? "Safety stop" : "Route reserved";
+      blocker.textContent = `${reason} · Inspect forklift #${other}`;
+    }
     if (id === null) return;
     el("agent-title").textContent = `Forklift #${id}`;
     if (!t) {
+      card.scrollTop = 0;
       el("agent-body").innerHTML = `<p class="muted">Loading…</p>`;
       return;
     }
@@ -220,7 +236,6 @@ export class Panel {
         <dt>Speed</dt><dd>${t.v_front.toFixed(2)} m/s · steer ${((t.steer * 180) / Math.PI).toFixed(0)}°</dd>
         <dt>Mast</dt><dd>${t.mast_h.toFixed(2)} m</dd>
         <dt>Battery</dt><dd><div class="meter"><div style="width:${soc}%"></div></div>${soc}%</dd>
-        ${t.waiting_on !== null ? `<dt>Waiting</dt><dd>for forklift #${t.waiting_on}</dd>` : ""}
       </dl>
       <div class="chips">${chips}</div>
       <h4>Why — decision log</h4>
