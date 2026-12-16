@@ -826,7 +826,9 @@ impl WmsState {
         if soc <= self.opportunity_charge_soc {
             let mut best_ch: Option<(f32, ChargerId)> = None;
             for ch in &world.chargers {
-                if !self.charger_reserved_by[ch.id.index()].is_valid() {
+                if !self.charger_reserved_by[ch.id.index()].is_valid()
+                    && ch.power_w.min(vehicle.charge_rate_w) > vehicle.idle_power_w
+                {
                     let d = ch.pose.position().distance(agent_pos);
                     if best_ch.is_none_or(|(bd, _)| d < bd) {
                         best_ch = Some((d, ch.id));

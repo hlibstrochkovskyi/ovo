@@ -462,3 +462,64 @@ fn invalid_controls_brake_even_without_the_shield() {
         assert_eq!(engine.forklifts.steer[0], 0.0);
     }
 }
+
+#[test]
+fn shift_idle_drain_balances_the_battery_to_a_milliwatt_hour() {
+    let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
+    let mut engine = SimEngine::new(world, Default::default());
+    let start = engine.forklifts.battery_wh[0];
+    let cmd = ControlCmd {
+        target_mast_h: 0.15,
+        target_tilt_deg: -2.0,
+        ..Default::default()
+    };
+    for _ in 0..576000 {
+        engine.step_physics(&[cmd]);
+    }
+    let idle = 8.0 * f64::from(engine.world.vehicles[0].idle_power_w);
+    assert!((engine.forklifts.energy_consumed_wh[0] - idle).abs() < 0.001);
+    assert!((start - engine.forklifts.battery_wh[0] - idle).abs() < 0.001);
+    assert_eq!(engine.forklifts.energy_supplied_wh[0], 0.0);
+}
+
+#[test]
+fn charging_uses_the_lower_of_station_and_vehicle_power_and_disconnects() {
+    use ovo_sim::simulation::WarehouseSimulation;
+    use ovo_sim::state::status_flags;
+    for (power, rate) in [(3000.0, 12000.0), (15000.0, 6000.0)] {
+        let mut layout = driving_school_spec(4.2);
+        layout.chargers[0].power_w = power;
+        layout.vehicle_catalog[0].charge_rate_w = rate;
+        layout.fleet[0].initial_soc_min = Some(0.25);
+        layout.fleet[0].initial_soc_max = Some(0.25);
+        let world = Arc::new(compile_layout(&layout).unwrap());
+        let mut sim = WarehouseSimulation::new(world.clone(), Default::default());
+        let start = sim.engine.forklifts.battery_wh[0];
+        for _ in 0..3000 {
+            sim.step();
+            if sim.engine.forklifts.status_flags[0] & status_flags::CHARGING != 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            sim.engine.forklifts.connected_charger[0],
+            world.chargers[0].id
+        );
+        let before = sim.engine.forklifts.energy_supplied_wh[0];
+        for _ in 0..1200 {
+            sim.step();
+        }
+        let fleet = &sim.engine.forklifts;
+        let supplied = fleet.energy_supplied_wh[0];
+        assert!((supplied - before - f64::from(rate.min(power)) / 60.0).abs() < 1e-4);
+        assert!(
+            (start + supplied - fleet.energy_consumed_wh[0] - fleet.battery_wh[0]).abs() < 1e-6
+        );
+        sim.wms.charge_release_soc = fleet.soc(&world, 0);
+        sim.step();
+        assert!(!sim.engine.forklifts.connected_charger[0].is_valid());
+        assert!(!sim.wms.charger_reserved_by[0].is_valid());
+        assert_eq!(sim.engine.forklifts.energy_supplied_wh[0], supplied);
+        assert_eq!(sim.engine.total_collisions, 0);
+    }
+}

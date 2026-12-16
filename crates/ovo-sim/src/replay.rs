@@ -35,7 +35,7 @@ impl PackedForkliftFrame {
                 steer: forklifts.steer[i],
                 mast_h: forklifts.mast_h[i],
                 mast_tilt_deg: forklifts.mast_tilt_deg[i],
-                battery_wh: forklifts.battery_wh[i],
+                battery_wh: forklifts.battery_wh[i] as f32,
                 carried_pallet: forklifts.carried_pallet[i].0,
             });
         }

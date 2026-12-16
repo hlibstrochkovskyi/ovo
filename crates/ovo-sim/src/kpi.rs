@@ -18,6 +18,8 @@ pub struct KpiSnapshot {
     pub faulted_agents: u32,
     pub avg_soc: f32,
     pub total_energy_wh: f64,
+    #[serde(default)]
+    pub total_supplied_wh: f64,
     pub avg_aisle_congestion: f32,
     pub safety_shield_triggers: u64,
     pub deadlocks_broken: u64,
@@ -51,7 +53,7 @@ impl KpiSnapshot {
         for i in 0..n {
             loaded_m += sim.engine.forklifts.odometer_loaded_m[i] as f64;
             empty_m += sim.engine.forklifts.odometer_empty_m[i] as f64;
-            energy_wh += sim.engine.forklifts.energy_consumed_wh[i] as f64;
+            energy_wh += sim.engine.forklifts.energy_consumed_wh[i];
             soc_sum += sim.engine.forklifts.soc(&sim.engine.world, i);
             let fl = sim.engine.forklifts.status_flags[i];
             if (fl & status_flags::CHARGING) != 0 {
@@ -91,6 +93,7 @@ impl KpiSnapshot {
             faulted_agents: faulted,
             avg_soc,
             total_energy_wh: energy_wh,
+            total_supplied_wh: sim.engine.forklifts.energy_supplied_wh.iter().sum(),
             avg_aisle_congestion,
             safety_shield_triggers: sim.engine.total_shield_interventions,
             deadlocks_broken: sim.traffic.deadlocks_broken,

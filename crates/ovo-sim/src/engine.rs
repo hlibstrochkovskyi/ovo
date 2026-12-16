@@ -151,7 +151,7 @@ impl SimEngine {
                 steer: forklifts.steer[i],
                 mast_h: forklifts.mast_h[i],
                 mast_tilt_deg: forklifts.mast_tilt_deg[i],
-                battery_wh: forklifts.battery_wh[i],
+                battery_wh: forklifts.battery_wh[i] as f32,
             };
 
             let raw_cmd = if faulted || charging {
@@ -258,8 +258,9 @@ impl SimEngine {
                 self.forklifts.steer[i] = sc.kin.next.steer;
                 self.forklifts.mast_h[i] = sc.kin.next.mast_h;
                 self.forklifts.mast_tilt_deg[i] = sc.kin.next.mast_tilt_deg;
-                self.forklifts.battery_wh[i] = sc.kin.next.battery_wh;
-                self.forklifts.energy_consumed_wh[i] += sc.kin.energy_delta_wh;
+                let used = f64::from(sc.kin.energy_delta_wh).min(self.forklifts.battery_wh[i]);
+                self.forklifts.battery_wh[i] -= used;
+                self.forklifts.energy_consumed_wh[i] += used;
 
                 if self.forklifts.carried_pallet[i].is_valid() {
                     self.forklifts.odometer_loaded_m[i] += sc.kin.distance_traveled_m;
@@ -268,11 +269,18 @@ impl SimEngine {
                 }
             }
 
-            if (self.forklifts.status_flags[i] & status_flags::CHARGING) != 0 {
+            if (self.forklifts.status_flags[i] & status_flags::CHARGING) != 0
+                && let Some(charger) = self
+                    .world
+                    .chargers
+                    .get(self.forklifts.connected_charger[i].index())
+            {
                 let spec = &self.world.vehicles[self.forklifts.archetype_idx[i] as usize];
-                let gain = spec.charge_rate_w * dt / 3600.0;
-                self.forklifts.battery_wh[i] =
-                    (self.forklifts.battery_wh[i] + gain).min(spec.battery_capacity_wh);
+                let power = charger.power_w.min(spec.charge_rate_w);
+                let free = f64::from(spec.battery_capacity_wh) - self.forklifts.battery_wh[i];
+                let supplied = (f64::from(power) * f64::from(dt) / 3600.0).min(free.max(0.0));
+                self.forklifts.battery_wh[i] += supplied;
+                self.forklifts.energy_supplied_wh[i] += supplied;
             }
         }
 
@@ -523,13 +531,15 @@ impl SimEngine {
                 fleet.steer[i],
                 fleet.mast_h[i],
                 fleet.mast_tilt_deg[i],
-                fleet.battery_wh[i],
                 fleet.odometer_loaded_m[i],
                 fleet.odometer_empty_m[i],
-                fleet.energy_consumed_wh[i],
             ] {
                 mix(&field.to_le_bytes());
             }
+            mix(&fleet.battery_wh[i].to_le_bytes());
+            mix(&fleet.connected_charger[i].0.to_le_bytes());
+            mix(&fleet.energy_consumed_wh[i].to_le_bytes());
+            mix(&fleet.energy_supplied_wh[i].to_le_bytes());
             mix(&fleet.archetype_idx[i].to_le_bytes());
             mix(&fleet.carried_pallet[i].0.to_le_bytes());
             mix(&fleet.target_slot[i].0.to_le_bytes());

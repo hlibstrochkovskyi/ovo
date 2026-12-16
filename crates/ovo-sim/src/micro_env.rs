@@ -202,7 +202,7 @@ impl MicroArena {
         self.engine.forklifts.steer[0] = 0.0;
         self.engine.forklifts.mast_h[0] = self.goal_z;
         self.engine.forklifts.mast_tilt_deg[0] = 0.0;
-        self.engine.forklifts.battery_wh[0] = spec.battery_capacity_wh;
+        self.engine.forklifts.battery_wh[0] = f64::from(spec.battery_capacity_wh);
         self.engine.forklifts.status_flags[0] = 0;
         self.engine.forklifts.target_slot[0] = slot;
         self.engine

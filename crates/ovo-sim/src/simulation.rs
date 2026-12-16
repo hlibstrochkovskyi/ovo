@@ -14,7 +14,7 @@ use crate::wms::{
     AbcCongestionSlotter, CommandAck, HeuristicDispatcher, TaskKind, TaskStatus, WmsState,
 };
 use ovo_schema::geom::angle_diff;
-use ovo_schema::ids::{ForkliftId, NodeId};
+use ovo_schema::ids::{ChargerId, ForkliftId, NodeId};
 use ovo_schema::spec::WmsCommand;
 use ovo_schema::topology::NodeKind;
 use ovo_schema::world::CompiledWorld;
@@ -192,6 +192,7 @@ impl WarehouseSimulation {
                 let soc = self.engine.forklifts.soc(&self.engine.world, i);
                 if soc >= self.wms.charge_release_soc {
                     self.engine.forklifts.status_flags[i] &= !status_flags::CHARGING;
+                    self.engine.forklifts.connected_charger[i] = ChargerId::INVALID;
                     self.wms.complete_active_task(
                         &self.engine.world,
                         &mut self.engine.slots,
@@ -372,6 +373,7 @@ impl WarehouseSimulation {
                     && pose.position().distance(charger.pose.position()) < PARKING_TOLERANCE_M
                 {
                     self.engine.forklifts.status_flags[i] |= status_flags::CHARGING;
+                    self.engine.forklifts.connected_charger[i] = charger.id;
                     self.release_route_keep_footprint(i);
                 }
                 continue;

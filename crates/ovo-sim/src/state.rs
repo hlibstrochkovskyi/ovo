@@ -1,5 +1,5 @@
 use ovo_schema::geom::Pose2D;
-use ovo_schema::ids::{ForkliftId, PalletId, SlotId, TaskId};
+use ovo_schema::ids::{ChargerId, ForkliftId, PalletId, SlotId, TaskId};
 use ovo_schema::spec::VelocityClass;
 use ovo_schema::world::CompiledWorld;
 use serde::{Deserialize, Serialize};
@@ -215,7 +215,8 @@ pub struct ForkliftStateSoA {
     pub steer: Vec<f32>,
     pub mast_h: Vec<f32>,
     pub mast_tilt_deg: Vec<f32>,
-    pub battery_wh: Vec<f32>,
+    pub battery_wh: Vec<f64>,
+    pub connected_charger: Vec<ChargerId>,
     pub archetype_idx: Vec<u16>,
     pub carried_pallet: Vec<PalletId>,
     pub target_slot: Vec<SlotId>,
@@ -223,7 +224,8 @@ pub struct ForkliftStateSoA {
     pub status_flags: Vec<u16>,
     pub odometer_loaded_m: Vec<f32>,
     pub odometer_empty_m: Vec<f32>,
-    pub energy_consumed_wh: Vec<f32>,
+    pub energy_consumed_wh: Vec<f64>,
+    pub energy_supplied_wh: Vec<f64>,
     pub fault_until_tick: Vec<u64>,
 }
 
@@ -241,6 +243,7 @@ impl ForkliftStateSoA {
             mast_h: vec![0.15; n],
             mast_tilt_deg: vec![-2.0; n],
             battery_wh: Vec::with_capacity(n),
+            connected_charger: vec![ChargerId::INVALID; n],
             archetype_idx: Vec::with_capacity(n),
             carried_pallet: vec![PalletId::INVALID; n],
             target_slot: vec![SlotId::INVALID; n],
@@ -249,6 +252,7 @@ impl ForkliftStateSoA {
             odometer_loaded_m: vec![0.0; n],
             odometer_empty_m: vec![0.0; n],
             energy_consumed_wh: vec![0.0; n],
+            energy_supplied_wh: vec![0.0; n],
             fault_until_tick: vec![0; n],
         };
         for sp in &world.fleet_spawns {
@@ -256,7 +260,8 @@ impl ForkliftStateSoA {
             s.x.push(sp.spawn_pose.x);
             s.y.push(sp.spawn_pose.y);
             s.yaw.push(sp.spawn_pose.yaw);
-            s.battery_wh.push(v.battery_capacity_wh * sp.initial_soc);
+            s.battery_wh
+                .push(f64::from(v.battery_capacity_wh) * f64::from(sp.initial_soc));
             s.archetype_idx.push(sp.vehicle_archetype_idx);
         }
         s
@@ -282,6 +287,6 @@ impl ForkliftStateSoA {
         let cap = world.vehicles[self.archetype_idx[i] as usize]
             .battery_capacity_wh
             .max(1.0);
-        (self.battery_wh[i] / cap).clamp(0.0, 1.0)
+        (self.battery_wh[i] / f64::from(cap)).clamp(0.0, 1.0) as f32
     }
 }

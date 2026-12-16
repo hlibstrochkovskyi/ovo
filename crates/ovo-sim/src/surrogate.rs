@@ -414,7 +414,8 @@ impl SurrogateEngine {
                         let spec = &self.world.vehicles[self.agent_archetype[fi] as usize];
                         let power = self.world.chargers[task.charger_id.index()]
                             .power_w
-                            .min(spec.charge_rate_w);
+                            .min(spec.charge_rate_w)
+                            - spec.idle_power_w;
                         let needed_wh = (self.wms.charge_release_soc - self.agent_soc[fi]).max(0.0)
                             * spec.battery_capacity_wh;
                         self.total_charge_sessions += 1;
