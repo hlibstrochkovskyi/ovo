@@ -67,7 +67,6 @@ fn park_in_bay(spec: &VehicleSpec, pose: Pose2D, bay: Pose2D, current_steer: f32
             (0.0, steer)
         };
     }
-    // Reverse the insertion curve so the forks face the lane on departure.
     let remaining = err.x.max(0.35);
     let curvature = (6.0 * err.y / remaining + 4.0 * yaw_err) / remaining;
     let steer =
@@ -78,6 +77,35 @@ fn park_in_bay(spec: &VehicleSpec, pose: Pose2D, bay: Pose2D, current_steer: f32
         (-err.x * 1.4).max(-1.4)
     };
     (v, steer)
+}
+
+fn leaving_crowded_bay(
+    world: &CompiledWorld,
+    spec: &VehicleSpec,
+    pose: Pose2D,
+    target: Vec2,
+) -> bool {
+    let clear =
+        spec.wheelbase_m + spec.rear_overhang_m + spec.front_overhang_m + spec.fork_length_m + 0.35;
+    let Some(bay) = world.parking_bays.iter().find(|b| {
+        let local = b.pose.to_local(pose.position());
+        local.x > 0.0
+            && local.x < clear
+            && local.y.abs() < 0.35
+            && angle_diff(pose.yaw, b.pose.yaw).abs() < 0.35
+            && b.pose.to_local(target).x > local.x + 0.15
+    }) else {
+        return false;
+    };
+    crowded_bay(world, spec, bay.pose.position())
+}
+
+fn crowded_bay(world: &CompiledWorld, spec: &VehicleSpec, bay: Vec2) -> bool {
+    let tight = spec.chassis_width_m.max(spec.counterweight_width_m) + 1.0;
+    world.parking_bays.iter().any(|b| {
+        let d = b.pose.position().distance(bay);
+        d > 0.01 && d < tight
+    })
 }
 
 pub fn follow_corridor(
@@ -105,7 +133,17 @@ pub fn follow_corridor(
     ) && next.has_yaw_hint
     {
         let bay = Pose2D::new(next.pos.x, next.pos.y, next.yaw_hint);
-        if bay.to_local(cur_n.pos).x > 0.0 {
+        let lane = bay.to_local(cur_n.pos).x;
+        if lane > 0.0 {
+            let local = bay.to_local(pose.position());
+            let entry = bay.to_world(Vec2::new(lane, 0.0));
+            if local.y.abs() > 0.5
+                && pose.position().distance(entry) > 1.0
+                && next.kind == NodeKind::ParkingApproach
+                && crowded_bay(world, spec, bay.position())
+            {
+                return follow_pose_rear_steer(spec, pose, entry, 0.8, true);
+            }
             return park_in_bay(spec, pose, bay, current_steer);
         }
     }
@@ -124,6 +162,9 @@ pub fn follow_corridor(
         if (next.pos - cur_n.pos).dot(stall_dir) > 0.0 && along < 1.8 {
             return (1.6, 0.0);
         }
+    }
+    if leaving_crowded_bay(world, spec, pose, next.pos) {
+        return (1.6, 0.0);
     }
 
     let target = next.pos;
@@ -491,7 +532,6 @@ impl MotionPilot for DeterministicPilot {
                         world.parking_bays[task.parking_bay_id.index()].approach_node
                     };
                     if r.current_node() != Some(goal) {
-                        // Hold at the escape destination until the task route is restored.
                         (0.0, 0.0)
                     } else if task.kind == TaskKind::EvacuateToParking {
                         park_in_bay(
@@ -700,7 +740,12 @@ pub(crate) fn approach_rack(
     let toward = Vec2::new(dc, dn);
     let axis = toward.perp();
     if err.abs() < 0.008 && (pose.position() - pre).dot(axis).abs() < 0.05 {
-        return follow_pose_rear_steer(spec, pose, pre, 0.6, true);
+        let (v, steer) = follow_pose_rear_steer(spec, pose, pre, 0.6, true);
+        return if (steer - current_steer).abs() > 0.3 {
+            (0.0, steer)
+        } else {
+            (v, steer)
+        };
     }
     let turn = -err.signum() * spec.max_steer_rad();
     let pivot = |speed: f32| {
@@ -710,6 +755,9 @@ pub(crate) fn approach_rack(
             (0.0, turn)
         }
     };
+    if err.abs() < 0.03 && (pose.position() - pre).dot(axis).abs() < 0.05 {
+        return pivot(0.04);
+    }
     let r = pivot_radius_m(spec);
     let (sn, cs) = sincos_f32(pose.yaw);
     let heading = Vec2::new(cs, sn);
@@ -729,7 +777,7 @@ pub(crate) fn approach_rack(
     }
     let committed = (current_steer - turn).abs() < 0.3 && ahead.abs() < 0.2;
     if ahead.abs() <= 0.006 || committed {
-        return pivot(0.6);
+        return pivot((err.abs() * 2.0).clamp(0.06, 0.6));
     }
     let misaligned = lateral.abs() > 0.12 || skew.abs() > 0.12;
     let backing = current_v < -0.01;
