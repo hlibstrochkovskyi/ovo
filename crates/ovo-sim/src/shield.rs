@@ -181,6 +181,13 @@ pub fn filter_command(
     ];
 
     for fb in fallbacks {
+        if fb.target_v_rear == proposed.target_v_rear
+            && fb.target_steer_rad == proposed.target_steer_rad
+            && fb.target_mast_h == proposed.target_mast_h
+            && fb.emergency_stop == proposed.emergency_stop
+        {
+            continue;
+        }
         let (safe, _, clr) = evaluate_rollout(
             cfg,
             world,
@@ -233,6 +240,16 @@ fn evaluate_rollout(
 
     let mut cur = init_state;
     let mut min_clr = f32::INFINITY;
+    let own_speed = init_state.v_rear.abs().max(cmd.target_v_rear.abs());
+    let inflated: smallvec::SmallVec<[(Obb2, Obb2); 8]> = nearby
+        .iter()
+        .map(|&(oc, of, other_speed)| {
+            let closing = own_speed.max(other_speed).min(1.0);
+            let margin =
+                cfg.docking_margin_m + (cfg.dynamic_margin_m - cfg.docking_margin_m) * closing;
+            (inflate_obb(oc, margin), inflate_obb(of, margin))
+        })
+        .collect();
 
     for s in 0..steps {
         let step_cmd = if s == 0 {
@@ -273,16 +290,7 @@ fn evaluate_rollout(
             return (false, reason::SHIELD_RACK_CONTACT, min_clr);
         }
 
-        for &(oc, of, other_speed) in nearby {
-            let closing = init_state
-                .v_rear
-                .abs()
-                .max(cmd.target_v_rear.abs())
-                .max(other_speed)
-                .min(1.0);
-            let margin =
-                cfg.docking_margin_m + (cfg.dynamic_margin_m - cfg.docking_margin_m) * closing;
-            let (oc, of) = (inflate_obb(oc, margin), inflate_obb(of, margin));
+        for &(oc, of) in &inflated {
             if chassis.intersects_obb(oc)
                 || chassis.intersects_obb(of)
                 || front.intersects_obb(oc)

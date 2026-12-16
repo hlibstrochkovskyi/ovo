@@ -369,3 +369,87 @@ fn dock_ships_in_sequence_at_its_own_rate_and_retries_a_blocked_load() {
     assert_eq!(sim.outbound_docks()[0].completed, 3);
     assert_eq!(sim.engine.total_collisions, 0);
 }
+
+#[test]
+fn pilot_backs_into_every_crowded_mega_parking_bay() {
+    use ovo_schema::geom::{Pose2D, Vec2, angle_diff};
+    use ovo_sim::kinematics::{ControlCmd, KinematicState, step_kinematics};
+    use ovo_sim::pilot::follow_corridor;
+    use ovo_sim::traffic::RoutePlan;
+    let world = compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::default())).unwrap();
+    let spec = &world.vehicles[0];
+    let topology = &world.topology;
+    let pitch = world.parking_bays[0]
+        .pose
+        .position()
+        .distance(world.parking_bays[1].pose.position());
+    assert!(
+        pitch < 2.0,
+        "mega parking rows should be crowded, got {pitch}"
+    );
+    let mut parked = 0;
+    for bay in world.parking_bays.iter().step_by(7) {
+        let bay_node = bay.approach_node;
+        let lane_edge = topology
+            .incoming(bay_node)
+            .iter()
+            .copied()
+            .find(|e| topology.edges[e.index()].to == bay_node)
+            .unwrap();
+        let lane_node = topology.edges[lane_edge.index()].from;
+        let lane = topology.nodes[lane_node.index()].pos;
+        for (start, side) in [(1.5f32, 1.0f32), (0.4, -1.0)] {
+            let along = Vec2::new(-bay.pose.yaw.sin(), bay.pose.yaw.cos()) * side;
+            let mut state = KinematicState {
+                pose: Pose2D::new(
+                    lane.x - along.x * start,
+                    lane.y - along.y * start,
+                    along.y.atan2(along.x),
+                ),
+                battery_wh: spec.battery_capacity_wh as f64 as f32,
+                ..KinematicState::default()
+            };
+            let route = RoutePlan {
+                nodes: vec![lane_node, bay_node],
+                edges: vec![lane_edge],
+                arrival_times_s: vec![0.0; 2],
+                departure_times_s: vec![0.0; 2],
+                base_len: 2,
+                cursor: 0,
+                target_dock_dwell_s: 0.0,
+                total_est_time_s: 0.0,
+            };
+            let mut reversals = 0;
+            let mut last_sign = 0.0f32;
+            for _ in 0..2400 {
+                let (v, steer) =
+                    follow_corridor(&world, spec, state.pose, &route, false, state.steer);
+                if v.abs() > 0.05 && v.signum() != last_sign {
+                    reversals += 1;
+                    last_sign = v.signum();
+                }
+                let cmd = ControlCmd {
+                    target_v_rear: v,
+                    target_steer_rad: steer,
+                    target_mast_h: 0.15,
+                    target_tilt_deg: 0.0,
+                    emergency_stop: false,
+                };
+                state = step_kinematics(spec, state, cmd, 0.0, 0.05).next;
+                let err = bay.pose.to_local(state.pose.position());
+                if err.norm() < 0.2 && angle_diff(bay.pose.yaw, state.pose.yaw).abs() < 0.1 {
+                    break;
+                }
+            }
+            let err = bay.pose.to_local(state.pose.position());
+            assert!(
+                err.norm() < 0.3 && angle_diff(bay.pose.yaw, state.pose.yaw).abs() < 0.15,
+                "{} from {start} m: ended at {err:?} after {reversals} reversals",
+                bay.spec_id
+            );
+            assert!(reversals < 12, "{} dithered {reversals} times", bay.spec_id);
+            parked += 1;
+        }
+    }
+    assert!(parked >= 50);
+}

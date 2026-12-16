@@ -84,20 +84,24 @@ fn leaving_crowded_bay(
     spec: &VehicleSpec,
     pose: Pose2D,
     target: Vec2,
-) -> bool {
+) -> Option<f32> {
     let clear =
         spec.wheelbase_m + spec.rear_overhang_m + spec.front_overhang_m + spec.fork_length_m + 0.35;
-    let Some(bay) = world.parking_bays.iter().find(|b| {
-        let local = b.pose.to_local(pose.position());
+    let p = pose.position();
+    let bay = world.parking_bays.iter().find(|b| {
+        let d = p - b.pose.position();
+        if d.dot(d) > clear * clear {
+            return false;
+        }
+        let local = b.pose.to_local(p);
         local.x > 0.0
             && local.x < clear
             && local.y.abs() < 0.35
             && angle_diff(pose.yaw, b.pose.yaw).abs() < 0.35
             && b.pose.to_local(target).x > local.x + 0.15
-    }) else {
-        return false;
-    };
+    })?;
     crowded_bay(world, spec, bay.pose.position())
+        .then(|| bay.pose.to_local(target).x - bay.pose.to_local(p).x)
 }
 
 fn crowded_bay(world: &CompiledWorld, spec: &VehicleSpec, bay: Vec2) -> bool {
@@ -137,12 +141,13 @@ pub fn follow_corridor(
         if lane > 0.0 {
             let local = bay.to_local(pose.position());
             let entry = bay.to_world(Vec2::new(lane, 0.0));
-            if local.y.abs() > 0.5
-                && pose.position().distance(entry) > 1.0
+            if pose.to_local(entry).x > 0.5
+                && local.x > lane - 0.5
+                && angle_diff(pose.yaw, bay.yaw).abs() > 1.0
                 && next.kind == NodeKind::ParkingApproach
                 && crowded_bay(world, spec, bay.position())
             {
-                return follow_pose_rear_steer(spec, pose, entry, 0.8, true);
+                return follow_pose_rear_steer(spec, pose, entry, 0.8, false);
             }
             return park_in_bay(spec, pose, bay, current_steer);
         }
@@ -163,8 +168,9 @@ pub fn follow_corridor(
             return (1.6, 0.0);
         }
     }
-    if leaving_crowded_bay(world, spec, pose, next.pos) {
-        return (1.6, 0.0);
+    if let Some(remaining) = leaving_crowded_bay(world, spec, pose, next.pos) {
+        let brake = sqrt_f32(2.0 * spec.max_decel_mps2 * 0.7 * remaining.max(0.0));
+        return (brake.clamp(0.25, 1.6), 0.0);
     }
 
     let target = next.pos;
@@ -748,6 +754,7 @@ pub(crate) fn approach_rack(
         };
     }
     let turn = -err.signum() * spec.max_steer_rad();
+    let settle = |cap: f32| (err.abs() * 2.0).clamp(0.06, cap);
     let pivot = |speed: f32| {
         if (current_steer - turn).abs() < 0.1 {
             (speed, turn)
@@ -773,11 +780,11 @@ pub(crate) fn approach_rack(
     let skew = angle_diff(atan2_f32(along.y, along.x), pose.yaw);
     let at_start = ahead.abs() < 0.25 && lateral.abs() < 0.3;
     if err.abs() < 1.45 && at_start && (current_steer - turn).abs() < 0.3 {
-        return pivot((err.abs() * 2.0).clamp(0.06, 0.8));
+        return pivot(settle(0.8));
     }
     let committed = (current_steer - turn).abs() < 0.3 && ahead.abs() < 0.2;
     if ahead.abs() <= 0.006 || committed {
-        return pivot((err.abs() * 2.0).clamp(0.06, 0.6));
+        return pivot(settle(0.6));
     }
     let misaligned = lateral.abs() > 0.12 || skew.abs() > 0.12;
     let backing = current_v < -0.01;
