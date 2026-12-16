@@ -82,6 +82,40 @@ fn deadlock_cycle_detector_breaks_circular_wait() {
 }
 
 #[test]
+fn deadlock_victim_keeps_its_route_origin_until_evasion() {
+    let mut spec = driving_school_spec(4.2);
+    spec.fleet[0].count = 3;
+    let world = compile_layout(&spec).unwrap();
+    let mut coord = TrafficCoordinator::from_world(&world);
+    let starts: Vec<_> = world
+        .fleet_spawns
+        .iter()
+        .map(|spawn| {
+            world
+                .topology
+                .nearest_node(spawn.spawn_pose.position())
+                .unwrap()
+        })
+        .collect();
+    for (i, &start) in starts.iter().enumerate() {
+        let agent = ForkliftId::new(i as u32);
+        coord.routes[i] = coord.plan_sipp_route(&world, agent, start, start, 0.0, 2.0, 0.0);
+        coord.waiting_on[i] = ForkliftId::new(((i + 1) % starts.len()) as u32);
+    }
+
+    let victims = coord.detect_and_break_deadlocks(&world);
+    assert_eq!(victims.len(), 1);
+    let victim = victims[0];
+    assert!(coord.routes[victim.index()].is_none());
+    assert_eq!(
+        coord.take_evade_origin(victim),
+        Some(starts[victim.index()])
+    );
+    assert_eq!(coord.take_evade_origin(victim), None);
+    assert!(coord.detect_and_break_deadlocks(&world).is_empty());
+}
+
+#[test]
 fn local_hybrid_astar_plans_rear_steer_90_deg_approach() {
     let world = Arc::new(compile_layout(&driving_school_spec(4.2)).unwrap());
     let spec = &world.vehicles[0];

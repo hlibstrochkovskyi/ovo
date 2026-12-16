@@ -3,7 +3,7 @@ use ovo_schema::generator::{MegaWarehouseConfig, driving_school_spec, mega_wareh
 use ovo_schema::spec::{VelocityClass, WmsCommand};
 use ovo_sim::simulation::WarehouseSimulation;
 use ovo_sim::state::{PalletLocation, SlotOccupancy};
-use ovo_sim::wms::CommandAck;
+use ovo_sim::wms::{CommandAck, TaskStatus};
 use std::sync::Arc;
 
 #[test]
@@ -134,13 +134,16 @@ fn retrieval_retries_a_failed_handoff_and_ships_exactly_once() {
         assert_eq!(sim.engine.total_collisions, 0);
     }
 }
+
 #[test]
 fn shared_junction_deliveries_reach_storage() {
-    for (fleet, orders, budget, floor) in [
-        (4, 3, 4800, 3),
-        (16, 2, 4800, 2),
-        (8, 6, 12000, 5),
-        (16, 12, 20000, 8),
+    for (fleet, orders, budget) in [
+        (4, 3, 4800),
+        (16, 2, 4800),
+        (8, 6, 12000),
+        (8, 9, 20000),
+        (16, 12, 20000),
+        (12, 24, 20000),
     ] {
         let cfg = MegaWarehouseConfig {
             width_m: 80.0,
@@ -157,6 +160,9 @@ fn shared_junction_deliveries_reach_storage() {
         let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
         let mut sim = WarehouseSimulation::new(world.clone(), Default::default());
         sim.engine.config.parallel = false;
+        let capacity = world.slots.inbound_slot_ids.len();
+        assert_eq!(capacity, 9);
+        let mut accepted = Vec::new();
         for id in 0..orders {
             let c = WmsCommand::Putaway {
                 command_id: id as u64 + 1,
@@ -168,29 +174,64 @@ fn shared_junction_deliveries_reach_storage() {
                 target_address: None,
             };
             let ack = sim.submit_command(&c);
-            assert!(id >= 3 || matches!(ack, CommandAck::Accepted(_)));
+            if id as usize >= capacity {
+                assert_eq!(ack, CommandAck::RejectedUnavailable);
+            } else if let CommandAck::Accepted(tid) = ack {
+                accepted.push(tid);
+            } else {
+                panic!("fleet={fleet} order={id} unexpected acknowledgement {ack:?}");
+            }
         }
 
         for _ in 0..budget {
             sim.step();
-            if sim.wms.completed_putaways == u64::from(orders) {
-                break;
-            }
         }
-        assert!(
-            sim.wms.completed_putaways >= floor,
-            "fleet={fleet} completed={}",
-            sim.wms.completed_putaways
+        assert_eq!(
+            sim.wms.completed_putaways,
+            accepted.len() as u64,
+            "fleet={fleet} orders={orders}"
         );
         assert_eq!(sim.engine.total_collisions, 0);
-        let done = sim.wms.tasks.iter().filter(|t| {
-            t.status == ovo_sim::wms::TaskStatus::Completed && t.target_slot.is_valid()
-        });
-        for task in done {
+        assert_eq!(sim.engine.pallets.records.len(), accepted.len());
+        for tid in accepted {
+            let task = &sim.wms.tasks[tid.index()];
+            assert_eq!(task.status, TaskStatus::Completed);
             assert_eq!(
                 sim.engine.slots.pallet_id[task.target_slot.index()],
                 task.pallet_id
             );
+            assert_eq!(
+                sim.engine.pallets.get(task.pallet_id).unwrap().holder_slot,
+                task.target_slot
+            );
+        }
+
+        // Keep simulating after unloading to catch a blocked return through the charger lane.
+        if fleet == 8 {
+            for (i, &tid) in sim.wms.active_task_by_forklift.iter().enumerate() {
+                if tid.is_valid() {
+                    assert_ne!(
+                        sim.engine.forklifts.status_flags[i]
+                            & ovo_sim::state::status_flags::CHARGING,
+                        0,
+                        "forklift {i} still in transit"
+                    );
+                    continue;
+                }
+                let fid = ovo_schema::ids::ForkliftId::new(i as u32);
+                let bay = world
+                    .parking_bays
+                    .iter()
+                    .find(|p| sim.wms.parking_reserved_by[p.id.index()] == fid)
+                    .unwrap();
+                let pose = sim.engine.forklifts.pose(i);
+                assert!(pose.position().distance(bay.pose.position()) < 0.1);
+                assert!(ovo_schema::geom::angle_diff(pose.yaw, bay.pose.yaw).abs() < 0.1);
+                assert_eq!(
+                    sim.traffic.occupied_groups(fid),
+                    &[world.topology.nodes[bay.approach_node.index()].conflict_group]
+                );
+            }
         }
     }
 }

@@ -9,6 +9,7 @@ use ovo_schema::geom::{
     Pose2D, Vec2, angle_diff, atan_f32, atan2_f32, sincos_f32, sqrt_f32, tan_f32, wrap_angle,
 };
 use ovo_schema::spec::{PalletSpec, VehicleSpec};
+use ovo_schema::topology::NodeKind;
 use ovo_schema::world::CompiledWorld;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
@@ -51,6 +52,34 @@ pub fn follow_pose_rear_steer(
     (v_rear, steer)
 }
 
+fn park_in_bay(spec: &VehicleSpec, pose: Pose2D, bay: Pose2D, current_steer: f32) -> (f32, f32) {
+    let err = bay.to_local(pose.position());
+    if err.x < 0.0 {
+        return follow_pose_rear_steer(spec, pose, bay.position(), 1.0, true);
+    }
+    let yaw_err = angle_diff(bay.yaw, pose.yaw);
+    let heading_err = wrap_angle(yaw_err + atan2_f32(err.y, err.x));
+    if heading_err.abs() > 0.45 {
+        let steer = heading_err.signum() * spec.max_steer_rad();
+        return if (current_steer - steer).abs() < 0.15 {
+            (-1.0, steer)
+        } else {
+            (0.0, steer)
+        };
+    }
+    // Reverse the insertion curve so the forks face the lane on departure.
+    let remaining = err.x.max(0.35);
+    let curvature = (6.0 * err.y / remaining + 4.0 * yaw_err) / remaining;
+    let steer =
+        atan_f32(curvature * spec.wheelbase_m).clamp(-spec.max_steer_rad(), spec.max_steer_rad());
+    let v = if (steer - current_steer).abs() > 0.25 {
+        0.0
+    } else {
+        (-err.x * 1.4).max(-1.4)
+    };
+    (v, steer)
+}
+
 pub fn follow_corridor(
     world: &CompiledWorld,
     spec: &VehicleSpec,
@@ -68,11 +97,17 @@ pub fn follow_corridor(
         return (0.0, 0.0);
     }
 
+    let next = &world.topology.nodes[route.nodes[route.cursor + 1].index()];
+    if next.kind == NodeKind::ParkingApproach && next.has_yaw_hint {
+        let bay = Pose2D::new(next.pos.x, next.pos.y, next.yaw_hint);
+        return park_in_bay(spec, pose, bay, current_steer);
+    }
+
     let base_end = world.topology.nodes[route.nodes[max_idx].index()].pos;
     let dist_to_stop = pose.position().distance(base_end);
 
     let cur_n = &world.topology.nodes[route.nodes[route.cursor].index()];
-    if cur_n.kind == ovo_schema::topology::NodeKind::ParkingApproach && cur_n.has_yaw_hint {
+    if cur_n.kind == NodeKind::ParkingApproach && cur_n.has_yaw_hint {
         let (s, c) = sincos_f32(cur_n.yaw_hint);
         let stall_dir = Vec2::new(c, s);
         let along = (pose.position() - cur_n.pos).dot(stall_dir);
@@ -81,7 +116,7 @@ pub fn follow_corridor(
         }
     }
 
-    let target = world.topology.nodes[route.nodes[route.cursor + 1].index()].pos;
+    let target = next.pos;
     let speed_limit = if route.cursor < route.edges.len() {
         world.topology.edges[route.edges[route.cursor].index()].speed_limit_mps
     } else {
@@ -439,18 +474,33 @@ impl MotionPilot for DeterministicPilot {
                 Some(r) if !r.is_finished() => {
                     follow_corridor(world, spec, pose, r, false, forklifts.steer[agent_idx])
                 }
-                _ => {
-                    let goal_pos = if task.kind == TaskKind::Charge && task.charger_id.is_valid() {
-                        world.chargers[task.charger_id.index()].pose.position()
-                    } else if task.parking_bay_id.is_valid() {
-                        world.parking_bays[task.parking_bay_id.index()]
-                            .pose
-                            .position()
+                Some(r) => {
+                    let goal = if task.kind == TaskKind::Charge {
+                        world.chargers[task.charger_id.index()].approach_node
                     } else {
-                        pose.position()
+                        world.parking_bays[task.parking_bay_id.index()].approach_node
                     };
-                    follow_pose_rear_steer(spec, pose, goal_pos, 1.4, true)
+                    if r.current_node() != Some(goal) {
+                        // Hold at the escape destination until the task route is restored.
+                        (0.0, 0.0)
+                    } else if task.kind == TaskKind::EvacuateToParking {
+                        park_in_bay(
+                            spec,
+                            pose,
+                            world.parking_bays[task.parking_bay_id.index()].pose,
+                            forklifts.steer[agent_idx],
+                        )
+                    } else {
+                        follow_pose_rear_steer(
+                            spec,
+                            pose,
+                            world.topology.nodes[goal.index()].pos,
+                            1.4,
+                            true,
+                        )
+                    }
                 }
+                _ => (0.0, 0.0),
             };
             return ControlCmd {
                 target_v_rear: v,

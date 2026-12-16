@@ -16,9 +16,13 @@ use crate::wms::{
 use ovo_schema::geom::angle_diff;
 use ovo_schema::ids::{ForkliftId, NodeId};
 use ovo_schema::spec::WmsCommand;
+use ovo_schema::topology::NodeKind;
 use ovo_schema::world::CompiledWorld;
 use rayon::prelude::*;
 use std::sync::Arc;
+
+const PARKING_TOLERANCE_M: f32 = 0.1;
+const CHARGER_TOLERANCE_M: f32 = 0.2;
 
 pub struct WarehouseSimulation {
     pub engine: SimEngine,
@@ -67,10 +71,15 @@ impl WarehouseSimulation {
             .pallets
             .get(forklifts.carried_pallet[i])
             .map(|r| &world.pallets[r.archetype_idx as usize]);
-        let body = [
+        let mut body = [
             spec.chassis_obb(pose),
             crate::collision::forklift_front_obb(spec, pose, carried),
         ];
+        if (forklifts.status_flags[i] & status_flags::CHARGING) != 0 {
+            body = body.map(|obb| {
+                crate::shield::inflate_obb(obb, self.engine.config.shield.dynamic_margin_m)
+            });
+        }
         self.traffic
             .update_occupancy(&world.topology, ForkliftId::new(i as u32), &body);
     }
@@ -110,9 +119,18 @@ impl WarehouseSimulation {
 
         if tick.is_multiple_of(20) {
             self.traffic.prune_expired(now_s);
-            let broken = self.traffic.detect_and_break_deadlocks(&self.engine.world);
+            self.reroute_blocked_traffic(now_s);
+            let reserved: Vec<_> = self
+                .engine
+                .world
+                .parking_bays
+                .iter()
+                .filter(|pb| self.wms.parking_reserved_by[pb.id.index()].is_valid())
+                .map(|pb| pb.approach_node)
+                .collect();
+            let broken = self.traffic.break_deadlocks(&self.engine.world, &reserved);
             for &fid in &broken {
-                self.evade(fid.index(), now_s);
+                self.evade(fid.index(), now_s, &reserved);
             }
             for fid in broken {
                 self.engine.traces.push(DecisionTrace::simple(
@@ -137,6 +155,26 @@ impl WarehouseSimulation {
         self.step_docking_transitions(now_s);
         self.compute_pilot_commands();
         self.engine.step_physics(&self.cmd_scratch);
+    }
+
+    fn reroute_blocked_traffic(&mut self, now_s: f32) {
+        for i in 0..self.traffic.waiting_on.len() {
+            let blocker = self.traffic.waiting_on[i];
+            if !blocker.is_valid() {
+                continue;
+            }
+            let agent = ForkliftId::new(i as u32);
+            let charging =
+                self.engine.forklifts.status_flags[blocker.index()] & status_flags::CHARGING != 0;
+            if (charging
+                || self.traffic.repeated_yield(agent)
+                || self.traffic.repeated_yield(blocker))
+                && let Some((_, speed, _)) = self.task_goal(i)
+            {
+                self.traffic
+                    .try_detour(&self.engine.world.topology, agent, now_s, speed);
+            }
+        }
     }
 
     fn step_dispatch_and_routing(&mut self, now_s: f32) {
@@ -231,11 +269,18 @@ impl WarehouseSimulation {
                     }
                     DispatchAction::EvacuateToParking => {
                         if self.is_in_active_corridor(i)
-                            && let Some(tid) = self.wms.assign_evacuate_to_parking(
+                            && let Some(tid) = self.wms.assign_available_parking(
                                 &self.engine.world,
                                 fid,
                                 pos,
                                 tick,
+                                |node| {
+                                    self.traffic.parking_available(
+                                        &self.engine.world.topology,
+                                        fid,
+                                        node,
+                                    )
+                                },
                             )
                         {
                             let pbid = self.wms.tasks[tid.index()].parking_bay_id;
@@ -277,9 +322,15 @@ impl WarehouseSimulation {
                 }
                 let plan = self.traffic.routes[i].as_ref().unwrap();
                 if let Some(next_node) = plan.next_base_node() {
-                    let p = self.engine.world.topology.nodes[next_node.index()].pos;
+                    let node = &self.engine.world.topology.nodes[next_node.index()];
+                    // An evader must finish backing into the bay before its route is released.
+                    let tolerance = if node.kind == NodeKind::ParkingApproach {
+                        PARKING_TOLERANCE_M
+                    } else {
+                        1.1
+                    };
                     if now_s >= plan.departure_times_s[plan.cursor]
-                        && self.engine.forklifts.pose(i).position().distance(p) < 1.1
+                        && self.engine.forklifts.pose(i).position().distance(node.pos) < tolerance
                     {
                         self.traffic
                             .advance_cursor(&self.engine.world.topology, fid);
@@ -303,11 +354,16 @@ impl WarehouseSimulation {
             let spec = &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
             let pose = self.engine.forklifts.pose(i);
 
+            let reached = |node| {
+                self.traffic.routes[i]
+                    .as_ref()
+                    .is_some_and(|r| r.is_finished() && r.current_node() == Some(node))
+            };
             if task.kind == TaskKind::Charge {
-                let ch_pos = self.engine.world.chargers[task.charger_id.index()]
-                    .pose
-                    .position();
-                if pose.position().distance(ch_pos) < 0.8 {
+                let charger = &self.engine.world.chargers[task.charger_id.index()];
+                if reached(charger.approach_node)
+                    && pose.position().distance(charger.pose.position()) < CHARGER_TOLERANCE_M
+                {
                     self.engine.forklifts.status_flags[i] |= status_flags::CHARGING;
                     self.release_route_keep_footprint(i);
                 }
@@ -315,10 +371,10 @@ impl WarehouseSimulation {
             }
 
             if task.kind == TaskKind::EvacuateToParking {
-                let pb_pos = self.engine.world.parking_bays[task.parking_bay_id.index()]
-                    .pose
-                    .position();
-                if pose.position().distance(pb_pos) < 0.25 {
+                let bay = &self.engine.world.parking_bays[task.parking_bay_id.index()];
+                if reached(bay.approach_node)
+                    && pose.position().distance(bay.pose.position()) < PARKING_TOLERANCE_M
+                {
                     self.engine.forklifts.status_flags[i] &= !status_flags::EVACUATING;
                     self.release_route_keep_footprint(i);
                     self.wms.complete_active_task(
@@ -351,13 +407,9 @@ impl WarehouseSimulation {
 
             match self.engine.forklifts.dock_phase[i] {
                 DockPhase::Transit => {
-                    let route_done = self.traffic.routes[i]
-                        .as_ref()
-                        .is_some_and(|r| r.is_finished());
-                    let approach_pos = self.engine.world.topology.nodes
-                        [self.engine.world.slots.approach_node[target_slot.index()].index()]
-                    .pos;
-                    if route_done && pose.position().distance(approach_pos) < 2.2 {
+                    let approach = self.engine.world.slots.approach_node[target_slot.index()];
+                    let approach_pos = self.engine.world.topology.nodes[approach.index()].pos;
+                    if reached(approach) && pose.position().distance(approach_pos) < 2.2 {
                         self.engine.forklifts.dock_phase[i] = DockPhase::ApproachAlign;
                         self.engine.forklifts.target_slot[i] = target_slot;
                         if task.status == TaskStatus::Assigned {
@@ -596,7 +648,7 @@ impl WarehouseSimulation {
         })
     }
 
-    fn evade(&mut self, i: usize, now_s: f32) {
+    fn evade(&mut self, i: usize, now_s: f32, reserved: &[NodeId]) {
         if self.traffic.routes[i].is_some()
             || self.engine.forklifts.dock_phase[i] != DockPhase::Transit
             || !self.wms.active_task_by_forklift[i].is_valid()
@@ -611,7 +663,10 @@ impl WarehouseSimulation {
         else {
             return;
         };
-        let Some(spot) = self.traffic.escape_node(graph, fid, from) else {
+        let Some(spot) = self
+            .traffic
+            .escape_node_avoiding(graph, fid, from, reserved)
+        else {
             return;
         };
         let spec = &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
@@ -620,7 +675,9 @@ impl WarehouseSimulation {
         } else {
             spec.max_speed_empty_mps
         };
-        self.plan_route_for(i, spot, now_s, speed, 0.0);
+        self.traffic.routes[i] = self
+            .traffic
+            .plan_unlocked_route(graph, fid, from, spot, now_s, speed, 0.0);
         if let Some(plan) = &self.traffic.routes[i] {
             self.hold_until_s[i] = now_s + plan.total_est_time_s + 6.0;
         }

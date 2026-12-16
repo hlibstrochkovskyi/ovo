@@ -278,7 +278,7 @@ fn evaluate_rollout(
 }
 
 #[inline]
-fn inflate_obb(obb: Obb2, margin: f32) -> Obb2 {
+pub(crate) fn inflate_obb(obb: Obb2, margin: f32) -> Obb2 {
     Obb2::from_sincos(
         obb.center,
         Vec2::new(obb.half_extents.x + margin, obb.half_extents.y + margin),

@@ -875,6 +875,17 @@ impl WmsState {
         agent_pos: Vec2,
         tick: u64,
     ) -> Option<TaskId> {
+        self.assign_available_parking(world, forklift, agent_pos, tick, |_| true)
+    }
+
+    pub(crate) fn assign_available_parking(
+        &mut self,
+        world: &CompiledWorld,
+        forklift: ForkliftId,
+        agent_pos: Vec2,
+        tick: u64,
+        available: impl Fn(ovo_schema::ids::NodeId) -> bool,
+    ) -> Option<TaskId> {
         if self
             .active_task_by_forklift
             .get(forklift.index())?
@@ -884,7 +895,7 @@ impl WmsState {
         }
         let mut best: Option<(f32, ParkingBayId)> = None;
         for pb in &world.parking_bays {
-            if !self.parking_reserved_by[pb.id.index()].is_valid() {
+            if !self.parking_reserved_by[pb.id.index()].is_valid() && available(pb.approach_node) {
                 let d = pb.pose.position().distance(agent_pos);
                 if best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, pb.id));
