@@ -9,7 +9,7 @@ use crate::state::{
     ForkliftStateSoA, PalletLocation, PalletStore, SlotOccupancy, SlotStateSoA, status_flags,
 };
 use crate::trace::{DecisionLayer, DecisionTrace, TraceLog, TraceSeverity, reason};
-use ovo_schema::geom::{Pose2D, Vec2, angle_diff};
+use ovo_schema::geom::{Obb2, Pose2D, Vec2, angle_diff};
 use ovo_schema::ids::{ForkliftId, PalletId, SlotId};
 use ovo_schema::world::CompiledWorld;
 use rayon::prelude::*;
@@ -90,7 +90,16 @@ pub struct SimEngine {
     pub traces: TraceLog,
     pub total_collisions: u64,
     pub total_shield_interventions: u64,
+    pub obstacles: Vec<Obstacle>,
+    pub obstacle_bodies: Vec<Obb2>,
     scratch: Vec<AgentStepScratch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Obstacle {
+    pub id: u32,
+    pub body: Obb2,
+    pub until_tick: Option<u64>,
 }
 
 impl SimEngine {
@@ -111,8 +120,15 @@ impl SimEngine {
             spatial,
             total_collisions: 0,
             total_shield_interventions: 0,
+            obstacles: Vec::new(),
+            obstacle_bodies: Vec::new(),
             scratch: vec![AgentStepScratch::default(); n],
         }
+    }
+
+    pub fn set_obstacles(&mut self, obstacles: Vec<Obstacle>) {
+        self.obstacle_bodies = obstacles.iter().map(|o| o.body).collect();
+        self.obstacles = obstacles;
     }
 
     pub fn step_physics(&mut self, cmds: &[ControlCmd]) {
@@ -128,6 +144,7 @@ impl SimEngine {
             slots: &self.slots,
             pallets: &self.pallets,
             spatial: &self.spatial,
+            obstacles: &self.obstacle_bodies,
         };
         let cfg = &self.config;
         let tick = self.tick;
@@ -236,6 +253,7 @@ impl SimEngine {
                     CollisionKind::RackBeam => reason::COLLISION_BEAM_OVERHEAD,
                     CollisionKind::NeighborPallet => reason::COLLISION_NEIGHBOR_PALLET,
                     CollisionKind::Forklift => reason::COLLISION_FORKLIFT,
+                    CollisionKind::Obstacle => reason::COLLISION_OBSTACLE,
                     CollisionKind::None => reason::NONE,
                 };
                 self.traces.push(DecisionTrace::simple(
@@ -575,6 +593,12 @@ impl SimEngine {
             mix(&[fleet.dock_phase[i] as u8]);
             mix(&fleet.status_flags[i].to_le_bytes());
             mix(&fleet.fault_until_tick[i].to_le_bytes());
+        }
+        mix(&(self.obstacles.len() as u64).to_le_bytes());
+        for o in &self.obstacles {
+            mix(&o.id.to_le_bytes());
+            mix(bytemuck::bytes_of(&o.body));
+            mix(&o.until_tick.unwrap_or(u64::MAX).to_le_bytes());
         }
         mix(&(self.slots.occupancy.len() as u64).to_le_bytes());
         for (i, &occ) in self.slots.occupancy.iter().enumerate() {

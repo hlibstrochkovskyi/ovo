@@ -59,6 +59,7 @@ fn main() {
                     slots: &sim.engine.slots,
                     pallets: &sim.engine.pallets,
                     spatial: &sim.engine.spatial,
+                    obstacles: &sim.engine.obstacle_bodies,
                 };
                 let route = sim.traffic.routes.first().and_then(|r| r.as_ref());
                 let nn = neural.compute_command(view, 0, route, Some(task), 0.05);

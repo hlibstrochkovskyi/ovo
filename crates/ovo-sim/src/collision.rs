@@ -15,6 +15,7 @@ pub enum CollisionKind {
     RackBeam = 3,
     NeighborPallet = 4,
     Forklift = 5,
+    Obstacle = 6,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +52,26 @@ pub struct SimView<'a> {
     pub slots: &'a SlotStateSoA,
     pub pallets: &'a PalletStore,
     pub spatial: &'a DynamicSpatialHash,
+    pub obstacles: &'a [Obb2],
+}
+
+pub fn obb_separation(a: Obb2, b: Obb2) -> f32 {
+    let delta = b.center - a.center;
+    let radius = |obb: Obb2, axis: Vec2| {
+        obb.half_extents.x * axis.dot(obb.axis_x()).abs()
+            + obb.half_extents.y * axis.dot(obb.axis_y()).abs()
+    };
+    [a.axis_x(), a.axis_y(), b.axis_x(), b.axis_y()]
+        .into_iter()
+        .map(|axis| delta.dot(axis).abs() - radius(a, axis) - radius(b, axis))
+        .fold(f32::NEG_INFINITY, f32::max)
+}
+
+pub fn obstacle_clearance(obstacles: &[Obb2], body: Obb2) -> f32 {
+    obstacles
+        .iter()
+        .map(|&o| obb_separation(body, o))
+        .fold(f32::INFINITY, f32::min)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -83,7 +104,17 @@ pub fn check_forklift_collision(view: SimView<'_>, query: CollisionQuery) -> Col
 
     let chassis_sdf = world.static_clearance_obb(chassis);
     let front_sdf = world.static_clearance_obb(front);
-    let min_sdf = chassis_sdf.min(front_sdf);
+    let obstacle_clr =
+        obstacle_clearance(view.obstacles, chassis).min(obstacle_clearance(view.obstacles, front));
+    if obstacle_clr <= 0.0 {
+        return CollisionCheckResult {
+            kind: CollisionKind::Obstacle,
+            min_static_clearance_m: obstacle_clr,
+            other_forklift: ForkliftId::INVALID,
+            other_slot: SlotId::INVALID,
+        };
+    }
+    let min_sdf = chassis_sdf.min(front_sdf).min(obstacle_clr);
 
     if min_sdf <= 0.12 {
         let mut hit_upright = false;
@@ -283,6 +314,12 @@ pub fn cast_virtual_lidar<const RAYS: usize>(
         nearby.push(o_spec.chassis_obb(o_pose));
         nearby.push(forklift_front_obb(o_spec, o_pose, o_carried));
     });
+    nearby.extend(
+        view.obstacles
+            .iter()
+            .copied()
+            .filter(|o| o.center.distance(origin) < max_range_m + o.half_extents.norm()),
+    );
 
     let step = std::f32::consts::TAU / RAYS as f32;
     for (k, out) in ranges.iter_mut().enumerate() {

@@ -226,6 +226,7 @@ fn pallet_engagement_and_two_layer_bay_collision() {
         slots: &eng.slots,
         pallets: &eng.pallets,
         spatial: &eng.spatial,
+        obstacles: &eng.obstacle_bodies,
     };
 
     let clean_check = check_forklift_collision(
@@ -273,6 +274,7 @@ fn pallet_engagement_and_two_layer_bay_collision() {
         slots: &eng.slots,
         pallets: &eng.pallets,
         spatial: &eng.spatial,
+        obstacles: &eng.obstacle_bodies,
     };
     let ranges = cast_virtual_lidar::<32>(view2, 0, 15.0);
     assert!(ranges.iter().all(|&r| (0.0..=15.0).contains(&r)));

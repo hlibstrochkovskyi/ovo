@@ -1,5 +1,5 @@
-use crate::collision::SimView;
-use crate::engine::{EngagementOutcome, SimConfig, SimEngine, ideal_dock_pose};
+use crate::collision::{SimView, obb_separation};
+use crate::engine::{EngagementOutcome, Obstacle, SimConfig, SimEngine, ideal_dock_pose};
 use crate::kinematics::ControlCmd;
 use crate::pilot::{DeterministicPilot, pre_insertion_point, transfer_height};
 use crate::state::{DockPhase, status_flags};
@@ -13,7 +13,7 @@ use crate::traits::{
 use crate::wms::{
     AbcCongestionSlotter, CommandAck, HeuristicDispatcher, TaskKind, TaskStatus, WmsState,
 };
-use ovo_schema::geom::angle_diff;
+use ovo_schema::geom::{Obb2, Vec2, angle_diff};
 use ovo_schema::ids::{ChargerId, ForkliftId, NodeId};
 use ovo_schema::spec::WmsCommand;
 use ovo_schema::topology::NodeKind;
@@ -47,6 +47,7 @@ pub struct WarehouseSimulation {
     slot_scratch: Vec<SlotCandidateFeatures>,
     dispatch_scratch: Vec<DispatchCandidateFeatures>,
     busy_pickups: Vec<bool>,
+    next_obstacle_id: u32,
 }
 
 impl WarehouseSimulation {
@@ -74,6 +75,7 @@ impl WarehouseSimulation {
             slot_scratch: Vec::with_capacity(64),
             dispatch_scratch: Vec::with_capacity(64),
             busy_pickups: vec![false; world.topology.aisles.len()],
+            next_obstacle_id: 1,
         };
         for i in 0..n {
             sim.refresh_occupancy(i);
@@ -154,6 +156,135 @@ impl WarehouseSimulation {
         Ok(())
     }
 
+    pub fn place_obstacle(
+        &mut self,
+        center: Vec2,
+        size: Vec2,
+        yaw: f32,
+        duration_ticks: Option<u32>,
+    ) -> Result<u32, &'static str> {
+        let finite = [center.x, center.y, size.x, size.y, yaw]
+            .iter()
+            .all(|v| v.is_finite());
+        if !finite || !(0.1..=12.0).contains(&size.x) || !(0.1..=12.0).contains(&size.y) {
+            return Err("obstacle size must be between 0.1 and 12 m");
+        }
+        if !self.engine.world.bounds.contains(center) {
+            return Err("obstacle is outside the building");
+        }
+        if duration_ticks == Some(0) {
+            return Err("obstacle duration must be positive");
+        }
+        let until_tick = match duration_ticks {
+            Some(d) => Some(
+                self.engine
+                    .tick
+                    .checked_add(u64::from(d))
+                    .ok_or("obstacle deadline overflow")?,
+            ),
+            None => None,
+        };
+        let body = Obb2::new(center, Vec2::new(size.x * 0.5, size.y * 0.5), yaw);
+        let world = &self.engine.world;
+        let forklifts = &self.engine.forklifts;
+        for i in 0..forklifts.len() {
+            let spec = &world.vehicles[forklifts.archetype_idx[i] as usize];
+            let pose = forklifts.pose(i);
+            let carried = self
+                .engine
+                .pallets
+                .get(forklifts.carried_pallet[i])
+                .map(|r| &world.pallets[r.archetype_idx as usize]);
+            let front = crate::collision::forklift_front_obb(spec, pose, carried);
+            if obb_separation(body, spec.chassis_obb(pose)) <= 0.0
+                || obb_separation(body, front) <= 0.0
+            {
+                return Err("obstacle overlaps a forklift");
+            }
+        }
+        let id = self.next_obstacle_id;
+        self.next_obstacle_id += 1;
+        let mut obstacles = self.engine.obstacles.clone();
+        obstacles.push(Obstacle {
+            id,
+            body,
+            until_tick,
+        });
+        self.engine.set_obstacles(obstacles);
+        self.refresh_blocked_edges();
+        Ok(id)
+    }
+
+    pub fn clear_obstacle(&mut self, id: u32) -> Result<(), &'static str> {
+        let before = self.engine.obstacles.len();
+        let kept: Vec<_> = self
+            .engine
+            .obstacles
+            .iter()
+            .copied()
+            .filter(|o| o.id != id)
+            .collect();
+        if kept.len() == before {
+            return Err("unknown obstacle");
+        }
+        self.engine.set_obstacles(kept);
+        self.refresh_blocked_edges();
+        Ok(())
+    }
+
+    fn expire_obstacles(&mut self) {
+        let tick = self.engine.tick;
+        if !self
+            .engine
+            .obstacles
+            .iter()
+            .any(|o| o.until_tick.is_some_and(|t| t <= tick))
+        {
+            return;
+        }
+        let kept = self
+            .engine
+            .obstacles
+            .iter()
+            .copied()
+            .filter(|o| o.until_tick.is_none_or(|t| t > tick))
+            .collect();
+        self.engine.set_obstacles(kept);
+        self.refresh_blocked_edges();
+    }
+
+    fn refresh_blocked_edges(&mut self) {
+        let world = &self.engine.world;
+        let reach = world
+            .vehicles
+            .iter()
+            .map(|v| 0.5 * v.chassis_width_m.max(v.counterweight_width_m))
+            .fold(0.0, f32::max)
+            + self.engine.config.shield.static_margin_m;
+        let nodes = &world.topology.nodes;
+        for edge in &world.topology.edges {
+            let a = nodes[edge.from.index()].pos;
+            let b = nodes[edge.to.index()].pos;
+            let steps = (a.distance(b) / 0.2).ceil().max(1.0) as usize;
+            let blocked = self.engine.obstacles.iter().any(|o| {
+                (0..=steps).any(|k| {
+                    let t = k as f32 / steps as f32;
+                    let p = Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                    o.body.signed_distance_to_point(p) < reach
+                })
+            });
+            self.traffic.set_edge_blocked(edge.id, blocked);
+        }
+    }
+
+    fn crosses_blocked_edge(&self, i: usize) -> bool {
+        self.traffic.routes[i].as_ref().is_some_and(|r| {
+            r.edges[r.cursor.min(r.edges.len())..]
+                .iter()
+                .any(|e| self.traffic.edge_blocked[e.index()])
+        })
+    }
+
     pub fn repair_forklift(&mut self, agent: ForkliftId) -> Result<(), &'static str> {
         let i = agent.index();
         if i >= self.engine.forklifts.len() {
@@ -191,6 +322,7 @@ impl WarehouseSimulation {
         let tick = self.engine.tick;
         let now_s = tick as f32 * self.engine.config.dt;
 
+        self.expire_obstacles();
         if tick.is_multiple_of(20) {
             self.traffic.prune_expired(now_s);
             self.reroute_blocked_traffic(now_s);
@@ -236,6 +368,20 @@ impl WarehouseSimulation {
     }
 
     fn reroute_blocked_traffic(&mut self, now_s: f32) {
+        if !self.engine.obstacles.is_empty() {
+            for i in 0..self.traffic.routes.len() {
+                if self.crosses_blocked_edge(i)
+                    && let Some((_, speed, _)) = self.task_goal(i)
+                {
+                    self.traffic.try_detour(
+                        &self.engine.world.topology,
+                        ForkliftId::new(i as u32),
+                        now_s,
+                        speed,
+                    );
+                }
+            }
+        }
         for i in 0..self.traffic.waiting_on.len() {
             let blocker = self.traffic.waiting_on[i];
             if !blocker.is_valid() {
@@ -650,6 +796,7 @@ impl WarehouseSimulation {
             slots: &self.engine.slots,
             pallets: &self.engine.pallets,
             spatial: &self.engine.spatial,
+            obstacles: &self.engine.obstacle_bodies,
         };
         let routes = &self.traffic.routes;
         let wms = &self.wms;

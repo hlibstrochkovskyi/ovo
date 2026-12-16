@@ -1,0 +1,176 @@
+use ovo_schema::compiler::compile_layout;
+use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
+use ovo_schema::geom::Vec2;
+use ovo_schema::spec::{VelocityClass, WmsCommand};
+use ovo_sim::collision::{SimView, cast_virtual_lidar, forklift_front_obb, obstacle_clearance};
+use ovo_sim::simulation::WarehouseSimulation;
+use ovo_sim::wms::CommandAck;
+use std::sync::Arc;
+
+fn small_hub(forklifts: u32) -> WarehouseSimulation {
+    let cfg = MegaWarehouseConfig {
+        width_m: 80.0,
+        depth_m: 55.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: forklifts,
+        inbound_docks: 3,
+        outbound_docks: 3,
+        charger_count: 6,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    let mut sim = WarehouseSimulation::new(world, Default::default());
+    sim.engine.config.parallel = false;
+    sim
+}
+
+fn putaway(sim: &mut WarehouseSimulation, address: &str) {
+    let command = WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 1,
+        pallet_spec_id: sim.engine.world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-01".into(),
+        target_address: Some(address.into()),
+    };
+    assert!(matches!(sim.submit_command(&command), CommandAck::Accepted(_)));
+}
+
+fn closest_to_obstacles(sim: &WarehouseSimulation) -> f32 {
+    let world = &sim.engine.world;
+    let f = &sim.engine.forklifts;
+    (0..f.len())
+        .map(|i| {
+            let spec = &world.vehicles[f.archetype_idx[i] as usize];
+            let pose = f.pose(i);
+            let carried = sim
+                .engine
+                .pallets
+                .get(f.carried_pallet[i])
+                .map(|r| &world.pallets[r.archetype_idx as usize]);
+            obstacle_clearance(&sim.engine.obstacle_bodies, spec.chassis_obb(pose)).min(
+                obstacle_clearance(
+                    &sim.engine.obstacle_bodies,
+                    forklift_front_obb(spec, pose, carried),
+                ),
+            )
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn forklift_detours_around_a_spill_on_its_route() {
+    let mut sim = small_hub(1);
+    let target = sim.engine.world.slots.rack_slot_ids.last().copied().unwrap();
+    let address = sim.engine.world.slots.addresses[target.index()].clone();
+    putaway(&mut sim, &address);
+    let mut placed = None;
+    for _ in 0..4000 {
+        sim.step();
+        if placed.is_none()
+            && let Some(route) = &sim.traffic.routes[0]
+            && route.cursor + 4 < route.nodes.len()
+        {
+            let topology = &sim.engine.world.topology;
+            let a = topology.nodes[route.nodes[route.cursor + 3].index()].pos;
+            let b = topology.nodes[route.nodes[route.cursor + 4].index()].pos;
+            let mid = Vec2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+            if mid.distance(sim.engine.forklifts.pose(0).position()) > 6.0
+                && !topology.nodes[route.nodes[route.cursor + 3].index()]
+                    .aisle_id
+                    .is_valid()
+            {
+                placed = sim
+                    .place_obstacle(mid, Vec2::new(1.2, 1.2), 0.3, None)
+                    .ok();
+            }
+        }
+        if placed.is_some() {
+            assert!(closest_to_obstacles(&sim) > 0.0);
+        }
+        if sim.wms.completed_putaways == 1 {
+            break;
+        }
+    }
+    assert!(placed.is_some(), "no obstacle could be placed on the route");
+    assert_eq!(sim.wms.completed_putaways, 1);
+    assert_eq!(sim.engine.total_collisions, 0);
+    assert_eq!(sim.engine.obstacles.len(), 1);
+}
+
+#[test]
+fn a_blocked_aisle_holds_its_job_until_the_spill_is_cleared() {
+    let mut sim = small_hub(1);
+    let world = sim.engine.world.clone();
+    let target = world.slots.rack_slot_ids[world.slots.rack_slot_ids.len() / 2];
+    let aisle = &world.topology.aisles[world.slots.aisle_id[target.index()].index()];
+    putaway(&mut sim, &world.slots.addresses[target.index()]);
+    let along = aisle.end_pos - aisle.start_pos;
+    let approach = world.topology.nodes[world.slots.approach_node[target.index()].index()].pos;
+    let id = sim
+        .place_obstacle(
+            approach,
+            Vec2::new(1.6, aisle.width_m * 0.5),
+            along.y.atan2(along.x),
+            Some(2500),
+        )
+        .unwrap();
+    assert!(sim.traffic.edge_blocked.iter().any(|&b| b));
+    let mut cleared_at = None;
+    for _ in 0..12000 {
+        sim.step();
+        assert!(closest_to_obstacles(&sim) > 0.0 || sim.engine.obstacles.is_empty());
+        if cleared_at.is_none() && sim.engine.obstacles.is_empty() {
+            cleared_at = Some(sim.engine.tick);
+            assert!(sim.traffic.edge_blocked.iter().all(|&b| !b));
+            assert_eq!(sim.wms.completed_putaways, 0);
+        }
+        if sim.wms.completed_putaways == 1 {
+            break;
+        }
+    }
+    assert_eq!(cleared_at, Some(2501));
+    assert_eq!(sim.wms.completed_putaways, 1, "obstacle {id} never released the job");
+    assert_eq!(sim.engine.total_collisions, 0);
+}
+
+#[test]
+fn obstacles_are_validated_seen_by_lidar_and_cleared_by_id() {
+    let mut sim = small_hub(1);
+    let pose = sim.engine.forklifts.pose(0);
+    let size = Vec2::new(1.0, 1.0);
+    assert_eq!(
+        sim.place_obstacle(pose.position(), size, 0.0, None),
+        Err("obstacle overlaps a forklift")
+    );
+    let ahead = pose.to_world(Vec2::new(4.0, 0.0));
+    for bad in [Vec2::new(0.0, 1.0), Vec2::new(13.0, 1.0), Vec2::new(f32::NAN, 1.0)] {
+        assert!(sim.place_obstacle(ahead, bad, 0.0, None).is_err());
+    }
+    assert!(sim.place_obstacle(ahead, size, 0.0, Some(0)).is_err());
+    assert!(
+        sim.place_obstacle(Vec2::new(-50.0, -50.0), size, 0.0, None)
+            .is_err()
+    );
+    let hash = sim.engine.state_hash();
+    let id = sim.place_obstacle(ahead, size, 0.0, None).unwrap();
+    assert_ne!(sim.engine.state_hash(), hash);
+    let view = SimView {
+        world: &sim.engine.world,
+        forklifts: &sim.engine.forklifts,
+        slots: &sim.engine.slots,
+        pallets: &sim.engine.pallets,
+        spatial: &sim.engine.spatial,
+        obstacles: &sim.engine.obstacle_bodies,
+    };
+    let rays = cast_virtual_lidar::<32>(view, 0, 15.0);
+    assert!((rays[0] - 3.5).abs() < 0.1, "front ray {}", rays[0]);
+    assert_eq!(sim.clear_obstacle(id + 1), Err("unknown obstacle"));
+    sim.clear_obstacle(id).unwrap();
+    assert!(sim.engine.obstacles.is_empty());
+    assert!(sim.traffic.edge_blocked.iter().all(|&b| !b));
+    assert_eq!(sim.engine.state_hash(), hash);
+}

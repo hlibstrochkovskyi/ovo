@@ -177,6 +177,7 @@ impl MicroArena {
                 slots: &self.engine.slots,
                 pallets: &self.engine.pallets,
                 spatial: &self.engine.spatial,
+                obstacles: &self.engine.obstacle_bodies,
             };
             let result = check_forklift_collision(
                 view,
@@ -223,6 +224,7 @@ impl MicroArena {
             slots: &self.engine.slots,
             pallets: &self.engine.pallets,
             spatial: &self.engine.spatial,
+            obstacles: &self.engine.obstacle_bodies,
         };
         build_micro_observation(view, 0, self.goal_pose, self.goal_z, &mut obs);
         obs

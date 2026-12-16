@@ -1,4 +1,6 @@
-use crate::collision::{CollisionKind, SimView, forklift_front_obb, rack_contact};
+use crate::collision::{
+    CollisionKind, SimView, forklift_front_obb, obstacle_clearance, rack_contact,
+};
 use crate::kinematics::{ControlCmd, KinematicState, step_kinematics, stopping_distance_m};
 use crate::state::DockPhase;
 use crate::trace::reason;
@@ -143,6 +145,7 @@ pub fn filter_command(
         dt,
         margin_for(&proposed),
         &nearby,
+        view.obstacles,
         &rack,
     );
     let (first_reason, first_clr, blocked_by) = match first {
@@ -208,6 +211,7 @@ pub fn filter_command(
             dt,
             margin_for(&fb),
             &nearby,
+            view.obstacles,
             &rack,
         ) {
             return ShieldOutcome {
@@ -241,6 +245,7 @@ fn evaluate_rollout(
     dt: f32,
     static_margin: f32,
     nearby: &[(Obb2, Obb2, f32, ForkliftId)],
+    obstacles: &[Obb2],
     rack: &dyn Fn(Obb2, Obb2, f32, f32) -> bool,
 ) -> Result<f32, (u16, f32, Option<ForkliftId>)> {
     let v_max = init_state.v_rear.abs() + spec.max_accel_mps2 * dt;
@@ -279,8 +284,12 @@ fn evaluate_rollout(
         let chassis = spec.chassis_obb(cur.pose);
         let front = forklift_front_obb(spec, cur.pose, carried_spec);
 
-        let c_clr = world.static_clearance_obb(chassis);
-        let f_clr = world.static_clearance_obb(front);
+        let c_clr = world
+            .static_clearance_obb(chassis)
+            .min(obstacle_clearance(obstacles, chassis));
+        let f_clr = world
+            .static_clearance_obb(front)
+            .min(obstacle_clearance(obstacles, front));
         let step_min = c_clr.min(f_clr);
         if step_min < min_clr {
             min_clr = step_min;
