@@ -22,6 +22,13 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 pub mod inbound;
+pub mod outbound;
+
+fn next_service_tick(engine: &SimEngine, di: usize) -> u64 {
+    let rate = engine.world.docks[di].throughput_pallets_per_hr;
+    let interval = 3600.0 / (f64::from(rate) * f64::from(engine.config.dt));
+    engine.tick.saturating_add(interval.ceil() as u64)
+}
 
 const PARKING_TOLERANCE_M: f32 = 0.1;
 
@@ -33,6 +40,8 @@ pub struct WarehouseSimulation {
     pub slotter: Box<dyn Slotter>,
     pub pilot: Box<dyn MotionPilot>,
     inbound: inbound::Inbound,
+    outbound: Vec<outbound::Outbox>,
+    awaiting_shipment: usize,
     cmd_scratch: Vec<ControlCmd>,
     hold_until_s: Vec<f32>,
     slot_scratch: Vec<SlotCandidateFeatures>,
@@ -50,6 +59,12 @@ impl WarehouseSimulation {
             engine,
             wms,
             inbound: inbound::Inbound::new(&world, &traffic),
+            outbound: world
+                .docks
+                .iter()
+                .map(|_| outbound::Outbox::default())
+                .collect(),
+            awaiting_shipment: 0,
             traffic,
             dispatcher: Box::new(HeuristicDispatcher),
             slotter: Box::new(AbcCongestionSlotter),
@@ -106,7 +121,7 @@ impl WarehouseSimulation {
     }
 
     pub fn submit_command(&mut self, cmd: &WmsCommand) -> CommandAck {
-        self.wms.submit_command(
+        let ack = self.wms.submit_command(
             &self.engine.world,
             &mut self.engine.slots,
             &mut self.engine.pallets,
@@ -115,7 +130,15 @@ impl WarehouseSimulation {
             cmd,
             self.engine.tick,
             &mut self.slot_scratch,
-        )
+        );
+        if let CommandAck::Accepted(tid) = ack {
+            self.register_shipment(tid);
+        }
+        ack
+    }
+
+    pub fn awaiting_shipment(&self) -> usize {
+        self.awaiting_shipment
     }
 
     pub fn step(&mut self) {
@@ -159,6 +182,7 @@ impl WarehouseSimulation {
         self.admit_inbound();
         self.step_dispatch_and_routing(now_s);
         self.step_docking_transitions(now_s);
+        self.ship_ready();
         self.compute_pilot_commands();
         self.engine.step_physics(&self.cmd_scratch);
     }
@@ -526,13 +550,18 @@ impl WarehouseSimulation {
                             );
                             self.plan_route_for(i, goal, now_s, spec.max_speed_loaded_mps, dwell);
                         } else {
-                            if self.wms.complete_active_task(
-                                &self.engine.world,
-                                &mut self.engine.slots,
-                                &mut self.engine.pallets,
-                                fid,
-                                tick,
-                            ) {
+                            let finished = if task.kind == TaskKind::Retrieve {
+                                self.handoff(fid)
+                            } else {
+                                self.wms.complete_active_task(
+                                    &self.engine.world,
+                                    &mut self.engine.slots,
+                                    &mut self.engine.pallets,
+                                    fid,
+                                    tick,
+                                )
+                            };
+                            if finished {
                                 if task.kind == TaskKind::Putaway {
                                     self.finish_inbound(tid);
                                 }

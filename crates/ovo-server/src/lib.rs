@@ -212,6 +212,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/layout/validate", post(validate_layout))
         .route("/api/sim/kpi", get(get_kpi))
         .route("/api/sim/command", post(submit_wms_command))
+        .route("/api/sim/outbound", get(outbound_docks))
         .route("/api/sim/inbound", get(inbound_docks).post(enqueue_inbound))
         .route(
             "/api/sim/inbound/{id}",
@@ -316,6 +317,11 @@ fn inbound_error(error: InboundError) -> (StatusCode, Json<InboundError>) {
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     };
     (code, Json(error))
+}
+
+async fn outbound_docks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let session = state.session.read().await;
+    Json(session.sim.outbound_docks()).into_response()
 }
 
 async fn inbound_docks(State(state): State<Arc<AppState>>) -> impl IntoResponse {

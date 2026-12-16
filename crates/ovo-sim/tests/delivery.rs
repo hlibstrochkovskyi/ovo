@@ -282,3 +282,90 @@ fn single_forklift_serves_narrow_aisle_racks_without_contact() {
         );
     }
 }
+
+#[test]
+fn dock_ships_in_sequence_at_its_own_rate_and_retries_a_blocked_load() {
+    let mut spec = mega_warehouse_spec(&MegaWarehouseConfig {
+        width_m: 80.0,
+        depth_m: 55.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: 1,
+        inbound_docks: 3,
+        outbound_docks: 3,
+        charger_count: 6,
+        include_pillars: false,
+        ..Default::default()
+    });
+    spec.docks[3].throughput_pallets_per_hr = 12.0;
+    let world = Arc::new(compile_layout(&spec).unwrap());
+    let mut sim = WarehouseSimulation::new(world.clone(), Default::default());
+    let mut tasks = Vec::new();
+    for (i, index) in [2, 0, 1].into_iter().enumerate() {
+        let src = world.slots.rack_slot_ids[i * 9];
+        let pid = sim
+            .engine
+            .pallets
+            .spawn(0, 7, 500.0, VelocityClass::A, src, 0);
+        sim.engine.slots.commit_place(src, pid);
+        sim.wms.slot_index.mark_occupied(src, 7);
+        let CommandAck::Accepted(tid) = sim.submit_command(&WmsCommand::Retrieve {
+            command_id: i as u64,
+            sku_id: 7,
+            pallet_id: Some(pid),
+            target_dock_id: "OUT-00".into(),
+            sequence_index: index,
+            deadline_tick: if i == 0 { 1 } else { 36000 },
+        }) else {
+            panic!("task rejected")
+        };
+        tasks.push(tid);
+    }
+    let head = &sim.outbound_docks()[0];
+    assert_eq!(head.next_task, Some(tasks[1]));
+    assert_eq!(head.next_sequence, Some(0));
+    assert_eq!(head.reserved, 3);
+    for _ in 0..12000 {
+        if sim.wms.completed_orders == 1 && sim.awaiting_shipment() == 2 {
+            break;
+        }
+        sim.step();
+    }
+    assert_eq!(sim.wms.completed_orders, 1);
+    assert_eq!(sim.awaiting_shipment(), 2);
+    let next = sim.wms.tasks[tasks[2].index()];
+    assert_eq!(next.status, TaskStatus::AwaitingShipment);
+    let before = sim.wms.tasks[tasks[1].index()].completed_tick;
+    assert_eq!(sim.outbound_docks()[0].next_service_tick, before + 6000);
+    sim.engine
+        .pallets
+        .get_mut(next.pallet_id)
+        .unwrap()
+        .reserved_by_task = tasks[0];
+    while sim.engine.tick <= before + 6000 {
+        sim.step();
+    }
+    assert!(sim.outbound_docks()[0].blocked);
+    assert_eq!(sim.wms.completed_orders, 1);
+    assert_eq!(
+        sim.engine.slots.pallet_id[next.target_slot.index()],
+        next.pallet_id
+    );
+    sim.engine
+        .pallets
+        .get_mut(next.pallet_id)
+        .unwrap()
+        .reserved_by_task = next.id;
+    sim.step();
+    assert_eq!(sim.wms.completed_orders, 2);
+    assert!(!sim.outbound_docks()[0].blocked);
+    for _ in 0..6000 {
+        sim.step();
+    }
+    assert_eq!(sim.wms.completed_orders, 3);
+    assert_eq!(sim.wms.late_orders, 1);
+    assert_eq!(sim.awaiting_shipment(), 0);
+    assert_eq!(sim.outbound_docks()[0].reserved, 0);
+    assert_eq!(sim.outbound_docks()[0].completed, 3);
+    assert_eq!(sim.engine.total_collisions, 0);
+}

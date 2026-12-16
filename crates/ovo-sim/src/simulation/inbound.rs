@@ -281,9 +281,7 @@ impl WarehouseSimulation {
             );
             match ack {
                 CommandAck::Accepted(tid) => {
-                    let rate = self.engine.world.docks[di].throughput_pallets_per_hr;
-                    let interval = 3600.0 / (f64::from(rate) * f64::from(self.engine.config.dt));
-                    queue.ready_tick = tick.saturating_add(interval.ceil() as u64);
+                    queue.ready_tick = super::next_service_tick(&self.engine, di);
                     queue.active = Some((id, tid));
                     request.state = RequestState::Admitted(tid);
                 }
