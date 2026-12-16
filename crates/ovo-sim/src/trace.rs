@@ -35,18 +35,20 @@ pub mod reason {
     pub const COLLISION_FORKLIFT: u16 = 203;
     pub const COLLISION_BEAM_OVERHEAD: u16 = 204;
     pub const DOCK_ALIGNMENT_ERROR: u16 = 205;
-    pub const COLLISION_OBSTACLE: u16 = 208;
     pub const FAULT_STARTED: u16 = 206;
     pub const FAULT_CLEARED: u16 = 207;
+    pub const COLLISION_OBSTACLE: u16 = 208;
     pub const PALLET_PICKED: u16 = 300;
     pub const PALLET_PLACED: u16 = 301;
     pub const TPG_WAIT_LOCK: u16 = 400;
     pub const TPG_DEADLOCK_BROKEN: u16 = 401;
     pub const DISPATCH_ASSIGNED: u16 = 500;
     pub const SLOT_SELECTED: u16 = 501;
+    pub const CHARGER_ASSIGNED: u16 = 502;
     pub const SLOT_RETARGETED: u16 = 503;
     pub const TASK_RELEASED: u16 = 504;
-    pub const CHARGER_ASSIGNED: u16 = 502;
+    pub const FAULT_HANDOFF: u16 = 505;
+    pub const TRIP_CANCELLED: u16 = 506;
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

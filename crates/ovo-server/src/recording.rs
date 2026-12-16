@@ -6,7 +6,7 @@ use ovo_sim::kpi::KpiSnapshot;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TimedInput {

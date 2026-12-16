@@ -19,7 +19,7 @@ use ovo_sim::nn::{
 };
 use ovo_sim::pilot::DeterministicPilot;
 use ovo_sim::replay::{PackedForkliftFrame, ReplayRecorder};
-use ovo_sim::simulation::WarehouseSimulation;
+use ovo_sim::simulation::{WarehouseSimulation, check_obstacle_input};
 use ovo_sim::simulation::inbound::{InboundError, InboundReceipt};
 use ovo_sim::state::DockPhase;
 use ovo_sim::trace::DecisionTrace;
@@ -130,6 +130,19 @@ impl Input {
             {
                 Err("fault deadline overflow")
             }
+            Self::PlaceObstacle {
+                center,
+                size,
+                yaw,
+                duration_ticks,
+            } => check_obstacle_input(
+                Vec2::from_array(*center),
+                Vec2::from_array(*size),
+                *yaw,
+                *duration_ticks,
+                tick,
+            )
+            .map(|_| ()),
             Self::SwapPilotNeural { model } => model.check_shape(MICRO_OBS_DIM, 2, 256),
             Self::SwapSlotterNeural { model } => model.check_shape(SLOT_FEAT_DIM, 1, 128),
             Self::SwapDispatcherNeural { model } => model.check_shape(DISPATCH_FEAT_DIM, 1, 128),

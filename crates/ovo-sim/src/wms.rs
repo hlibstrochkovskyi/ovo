@@ -244,7 +244,7 @@ impl SlotFreeIndex {
         aisle_congestion: &[f32],
         max_k: usize,
         out: &mut Vec<SlotCandidateFeatures>,
-        eligible: impl Fn(SlotId) -> bool,
+        mut eligible: impl FnMut(SlotId) -> bool,
     ) {
         out.clear();
         let per_band = (max_k / 3).max(4);
@@ -509,12 +509,17 @@ impl WmsState {
         slotter: &dyn Slotter,
         aisle_congestion: &[f32],
         task_id: TaskId,
+        vehicle: &VehicleSpec,
         from: Vec2,
-        reachable: &dyn Fn(SlotId) -> bool,
+        reachable: &mut dyn FnMut(SlotId) -> bool,
         scratch: &mut Vec<SlotCandidateFeatures>,
     ) -> Option<SlotId> {
         let task = *self.tasks.get(task_id.index())?;
-        if task.kind != TaskKind::Putaway || self.pinned_targets.contains(&task_id) {
+        if task.kind != TaskKind::Putaway
+            || task.status != TaskStatus::InTransitLoaded
+            || self.pinned_targets.contains(&task_id)
+            || slots.reserved_by_task.get(task.target_slot.index()) != Some(&task_id)
+        {
             return None;
         }
         let record = *pallets.get(task.pallet_id)?;
@@ -531,9 +536,9 @@ impl WmsState {
             32,
             scratch,
             |sid| {
-                sid != old
-                    && reachable(sid)
+                world.slots.pos_z[sid.index()] <= vehicle.max_lift_height_m
                     && validate_storage(world, slots, sid, pallet, record.mass_kg).is_ok()
+                    && reachable(sid)
             },
         );
         let chosen = slotter
@@ -548,11 +553,9 @@ impl WmsState {
         if !scratch.iter().any(|c| c.slot_id == chosen) || !slots.reserve_inbound(chosen, task_id) {
             return None;
         }
-        if old.is_valid() && slots.reserved_by_task[old.index()] == task_id {
-            slots.occupancy[old.index()] = SlotOccupancy::Empty;
-            slots.reserved_by_task[old.index()] = TaskId::INVALID;
-            self.slot_index.mark_free(old, None);
-        }
+        slots.occupancy[old.index()] = SlotOccupancy::Empty;
+        slots.reserved_by_task[old.index()] = TaskId::INVALID;
+        self.slot_index.mark_free(old, None);
         self.slot_index.mark_reserved(chosen);
         self.tasks[task_id.index()].target_slot = chosen;
         self.retargeted_putaways += 1;
@@ -897,6 +900,7 @@ impl WmsState {
             aisle_congestion,
             &[],
             max_k,
+            &mut |_, _| true,
             out,
         )
     }
@@ -913,6 +917,7 @@ impl WmsState {
         aisle_congestion: &[f32],
         busy_pickups: &[bool],
         max_k: usize,
+        open: &mut dyn FnMut(ovo_schema::ids::NodeId, Vec2) -> bool,
         out: &mut Vec<DispatchCandidateFeatures>,
     ) {
         out.clear();
@@ -924,7 +929,9 @@ impl WmsState {
                     && ch.power_w.min(vehicle.charge_rate_w) > vehicle.idle_power_w
                 {
                     let d = ch.pose.position().distance(agent_pos);
-                    if best_ch.is_none_or(|(bd, _)| d < bd) {
+                    if best_ch.is_none_or(|(bd, _)| d < bd)
+                        && open(ch.approach_node, ch.pose.position())
+                    {
                         best_ch = Some((d, ch.id));
                     }
                 }
@@ -965,7 +972,13 @@ impl WmsState {
                 continue;
             }
             let pickup = world.slots.aisle_id[t.source_slot.index()];
-            if busy_pickups.get(pickup.index()) == Some(&true) {
+            let fixed_target = t.kind != TaskKind::Putaway || self.pinned_targets.contains(&tid);
+            let mut slot_open =
+                |slot: SlotId| open(world.slots.approach_node[slot.index()], world.slots.position(slot));
+            if busy_pickups.get(pickup.index()) == Some(&true)
+                || !slot_open(t.source_slot)
+                || (fixed_target && !slot_open(t.target_slot))
+            {
                 continue;
             }
             let src_pos = world.slots.position(t.source_slot);
@@ -1020,7 +1033,12 @@ impl WmsState {
     pub fn unassign_task(&mut self, forklift: ForkliftId) -> Option<TaskId> {
         let task_id = *self.active_task_by_forklift.get(forklift.index())?;
         let task = self.tasks.get_mut(task_id.index())?;
-        if task.status != TaskStatus::Assigned || task.kind == TaskKind::Charge {
+        if task.status != TaskStatus::Assigned
+            || !matches!(
+                task.kind,
+                TaskKind::Putaway | TaskKind::Retrieve | TaskKind::Relocate
+            )
+        {
             return None;
         }
         task.status = TaskStatus::Pending;
@@ -1028,6 +1046,31 @@ impl WmsState {
         task.started_tick = 0;
         self.active_task_by_forklift[forklift.index()] = TaskId::INVALID;
         self.pending_task_ids.push(task_id);
+        Some(task_id)
+    }
+
+    pub(crate) fn cancel_trip(&mut self, forklift: ForkliftId) -> Option<TaskId> {
+        let task_id = *self.active_task_by_forklift.get(forklift.index())?;
+        let task = self.tasks.get_mut(task_id.index())?;
+        if task.status != TaskStatus::Assigned {
+            return None;
+        }
+        match task.kind {
+            TaskKind::Charge => {
+                if let Some(holder) = self.charger_reserved_by.get_mut(task.charger_id.index()) {
+                    *holder = ForkliftId::INVALID;
+                }
+            }
+            TaskKind::EvacuateToParking => {
+                if let Some(holder) = self.parking_reserved_by.get_mut(task.parking_bay_id.index())
+                {
+                    *holder = ForkliftId::INVALID;
+                }
+            }
+            _ => return None,
+        }
+        task.status = TaskStatus::Cancelled;
+        self.active_task_by_forklift[forklift.index()] = TaskId::INVALID;
         Some(task_id)
     }
 
@@ -1086,7 +1129,7 @@ impl WmsState {
         forklift: ForkliftId,
         agent_pos: Vec2,
         tick: u64,
-        available: impl Fn(ovo_schema::ids::NodeId) -> bool,
+        mut available: impl FnMut(&ovo_schema::world::CompiledParkingBay) -> bool,
     ) -> Option<TaskId> {
         if self
             .active_task_by_forklift
@@ -1097,9 +1140,9 @@ impl WmsState {
         }
         let mut best: Option<(f32, ParkingBayId)> = None;
         for pb in &world.parking_bays {
-            if !self.parking_reserved_by[pb.id.index()].is_valid() && available(pb.approach_node) {
+            if !self.parking_reserved_by[pb.id.index()].is_valid() {
                 let d = pb.pose.position().distance(agent_pos);
-                if best.is_none_or(|(bd, _)| d < bd) {
+                if best.is_none_or(|(bd, _)| d < bd) && available(pb) {
                     best = Some((d, pb.id));
                 }
             }
@@ -1229,6 +1272,7 @@ impl WmsState {
         match t.kind {
             TaskKind::Putaway => {
                 self.completed_putaways += 1;
+                self.pinned_targets.remove(&tid);
                 if t.target_slot.is_valid() {
                     self.slot_index.mark_occupied(t.target_slot, t.sku_id);
                 }

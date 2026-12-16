@@ -536,8 +536,14 @@ async fn obstacles_are_recorded_listed_replayed_and_cleared() {
     .await;
     let place = json!({"action":"place_obstacle","center":[16.0,8.0],"size":[1.0,1.0],"duration_ticks":400});
     call(&app, CONTROL, place, StatusCode::OK).await;
-    for bad in [
+    call(
+        &app,
+        CONTROL,
         json!({"action":"place_obstacle","center":[16.0,8.0],"size":[0.0,1.0],"duration_ticks":null}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    for bad in [
         json!({"action":"place_obstacle","center":[-90.0,8.0],"size":[1.0,1.0],"duration_ticks":null}),
         json!({"action":"clear_obstacle","obstacle_id":99}),
     ] {

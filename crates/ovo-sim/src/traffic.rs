@@ -1,7 +1,8 @@
 use ovo_schema::geom::{Obb2, Pose2D, Vec2};
 use ovo_schema::ids::{AisleId, ConflictGroupId, EdgeId, ForkliftId, NodeId};
-use ovo_schema::topology::{EdgeKind, NodeKind, TopologyGraph};
+use ovo_schema::topology::{EdgeKind, GraphEdge, NodeKind, TopologyGraph};
 use ovo_schema::world::CompiledWorld;
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -139,6 +140,66 @@ impl SippScratch {
     }
 }
 
+pub(crate) fn planner_allows(e: &GraphEdge, start_aisle: AisleId, target_aisle: AisleId) -> bool {
+    e.kind != EdgeKind::RackAisle
+        || !e.aisle_id.is_valid()
+        || e.aisle_id == target_aisle
+        || e.aisle_id == start_aisle
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReachCache {
+    generation: u64,
+    known: FxHashMap<(NodeId, NodeId), bool>,
+    seen: Vec<bool>,
+    stack: Vec<NodeId>,
+}
+
+impl ReachCache {
+    pub(crate) fn reachable(
+        &mut self,
+        traffic: &TrafficCoordinator,
+        graph: &TopologyGraph,
+        start: NodeId,
+        goal: NodeId,
+    ) -> bool {
+        if self.generation != traffic.blocked_generation || self.known.len() > 1 << 16 {
+            self.generation = traffic.blocked_generation;
+            self.known.clear();
+        }
+        if let Some(&known) = self.known.get(&(start, goal)) {
+            return known;
+        }
+        let start_aisle = graph.nodes[start.index()].aisle_id;
+        let goal_aisle = graph.nodes[goal.index()].aisle_id;
+        self.seen.clear();
+        self.seen.resize(graph.nodes.len(), false);
+        self.stack.clear();
+        self.stack.push(start);
+        self.seen[start.index()] = true;
+        let mut found = start == goal;
+        while !found && let Some(u) = self.stack.pop() {
+            for &eid in graph.outgoing(u) {
+                let e = &graph.edges[eid.index()];
+                if traffic.edge_blocked[eid.index()]
+                    || self.seen[e.to.index()]
+                    || !planner_allows(e, start_aisle, goal_aisle)
+                {
+                    continue;
+                }
+                if e.to == goal {
+                    found = true;
+                    break;
+                }
+                self.seen[e.to.index()] = true;
+                self.stack.push(e.to);
+            }
+        }
+        self.known.insert((start, goal), found);
+        found
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteAccess {
     Scheduled,
@@ -154,6 +215,7 @@ pub struct TrafficCoordinator {
     pub aisle_reservations: Vec<SmallVec<[AisleReservation; 8]>>,
     pub aisle_congestion: Vec<f32>,
     pub edge_blocked: Vec<bool>,
+    pub blocked_generation: u64,
     pub routes: Vec<Option<RoutePlan>>,
     pub waiting_on: Vec<ForkliftId>,
     pub waiting_for_group: Vec<ConflictGroupId>,
@@ -171,6 +233,7 @@ pub struct TrafficCoordinator {
     resource_grid: HashMap<(i32, i32), Vec<u32>>,
     grid_cell_m: f32,
     agent_reserved_aisles: Vec<SmallVec<[AisleId; 4]>>,
+    colocated: Vec<SmallVec<[NodeId; 2]>>,
     scratch: SippScratch,
 }
 
@@ -245,6 +308,7 @@ impl TrafficCoordinator {
             aisle_reservations: vec![SmallVec::new(); n_aisles],
             aisle_congestion: vec![0.0; n_aisles],
             edge_blocked: vec![false; world.topology.edges.len()],
+            blocked_generation: 0,
             routes: vec![None; n_agents],
             waiting_on: vec![ForkliftId::INVALID; n_agents],
             waiting_for_group: vec![ConflictGroupId::INVALID; n_agents],
@@ -267,6 +331,7 @@ impl TrafficCoordinator {
             resource_grid,
             grid_cell_m,
             agent_reserved_aisles: vec![SmallVec::new(); n_agents],
+            colocated: colocated_nodes(&world.topology),
             scratch: SippScratch::new(world.topology.nodes.len()),
         }
     }
@@ -485,10 +550,15 @@ impl TrafficCoordinator {
             return;
         };
         let occupied = &self.agent_occupied[ai];
-        let next_occupied = plan
-            .nodes
-            .get(plan.cursor + 1)
-            .is_some_and(|n| occupied.contains(&graph.nodes[n.index()].conflict_group));
+        let current_blocked = plan
+            .edges
+            .get(plan.cursor)
+            .is_some_and(|e| self.edge_blocked[e.index()]);
+        let next_occupied = !current_blocked
+            && plan
+                .nodes
+                .get(plan.cursor + 1)
+                .is_some_and(|n| occupied.contains(&graph.nodes[n.index()].conflict_group));
         let keep = (plan.cursor + 1 + usize::from(next_occupied)).min(plan.base_len);
         let ahead: SmallVec<[ConflictGroupId; 16]> = window_groups(graph, &plan, usize::MAX)
             .filter(|g| !occupied.contains(g))
@@ -628,9 +698,24 @@ impl TrafficCoordinator {
         None
     }
 
+    pub(crate) fn route_start(&self, graph: &TopologyGraph, nearest: NodeId, goal: NodeId) -> NodeId {
+        let goal_aisle = graph.nodes[goal.index()].aisle_id;
+        if !goal_aisle.is_valid() || graph.nodes[nearest.index()].aisle_id == goal_aisle {
+            return nearest;
+        }
+        self.colocated[nearest.index()]
+            .iter()
+            .copied()
+            .find(|n| graph.nodes[n.index()].aisle_id == goal_aisle)
+            .unwrap_or(nearest)
+    }
+
     pub fn set_edge_blocked(&mut self, edge: EdgeId, blocked: bool) {
-        if edge.index() < self.edge_blocked.len() {
-            self.edge_blocked[edge.index()] = blocked;
+        if let Some(slot) = self.edge_blocked.get_mut(edge.index())
+            && *slot != blocked
+        {
+            *slot = blocked;
+            self.blocked_generation += 1;
         }
     }
 
@@ -802,11 +887,7 @@ impl TrafficCoordinator {
                     continue;
                 }
                 let e = &graph.edges[eid.index()];
-                if e.kind == EdgeKind::RackAisle
-                    && e.aisle_id.is_valid()
-                    && e.aisle_id != target_aisle
-                    && e.aisle_id != start_aisle
-                {
+                if !planner_allows(e, start_aisle, target_aisle) {
                     continue;
                 }
                 let v = e.to;
@@ -1369,6 +1450,25 @@ struct Resource {
     group: ConflictGroupId,
     shape: Shape,
     ends: [NodeId; 2],
+}
+
+fn colocated_nodes(graph: &TopologyGraph) -> Vec<SmallVec<[NodeId; 2]>> {
+    let key = |p: Vec2| ((p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64);
+    let mut by_pos: FxHashMap<(i64, i64), SmallVec<[NodeId; 2]>> = FxHashMap::default();
+    for n in &graph.nodes {
+        by_pos.entry(key(n.pos)).or_default().push(n.id);
+    }
+    graph
+        .nodes
+        .iter()
+        .map(|n| {
+            by_pos[&key(n.pos)]
+                .iter()
+                .copied()
+                .filter(|&m| m != n.id)
+                .collect()
+        })
+        .collect()
 }
 
 fn grid_key(p: Vec2, cell: f32) -> (i32, i32) {

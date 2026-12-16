@@ -160,7 +160,7 @@ fn obstacles_are_validated_seen_by_lidar_and_cleared_by_id() {
     let size = Vec2::new(1.0, 1.0);
     assert_eq!(
         sim.place_obstacle(pose.position(), size, 0.0, None),
-        Err("obstacle overlaps a forklift")
+        Err("obstacle is too close to a forklift")
     );
     let ahead = pose.to_world(Vec2::new(4.0, 0.0));
     for bad in [
@@ -286,4 +286,147 @@ fn a_loaded_pallet_is_reslotted_when_its_cell_is_cut_off() {
         ovo_sim::state::SlotOccupancy::Occupied
     );
     assert_eq!(sim.engine.total_collisions, 0);
+}
+
+#[test]
+fn obstacles_cannot_land_in_racks_or_on_stored_pallets() {
+    let mut sim = small_hub(1);
+    let world = sim.engine.world.clone();
+    assert_eq!(
+        sim.place_obstacle(world.bays[0].obb.center, Vec2::new(0.5, 0.5), 0.0, None),
+        Err("obstacle overlaps a rack")
+    );
+    let target = world.slots.rack_slot_ids[0];
+    putaway(&mut sim, &world.slots.addresses[target.index()]);
+    let source = sim.wms.tasks[0].source_slot;
+    assert!(
+        sim.place_obstacle(world.slots.position(source), Vec2::new(0.4, 0.4), 0.0, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_low_battery_forklift_skips_a_cut_off_charger() {
+    let mut sim = small_hub(1);
+    let world = sim.engine.world.clone();
+    let cap = world.vehicles[sim.engine.forklifts.archetype_idx[0] as usize].battery_capacity_wh;
+    sim.engine.forklifts.battery_wh[0] = f64::from(cap) * 0.1;
+    let pos = sim.engine.forklifts.pose(0).position();
+    let nearest = world
+        .chargers
+        .iter()
+        .min_by(|a, b| {
+            a.pose
+                .position()
+                .distance(pos)
+                .total_cmp(&b.pose.position().distance(pos))
+        })
+        .unwrap();
+    let approach = world.topology.nodes[nearest.approach_node.index()].pos;
+    sim.place_obstacle(approach, Vec2::new(1.0, 1.0), 0.0, None)
+        .unwrap();
+    for _ in 0..40 {
+        sim.step();
+    }
+    let tid = sim.wms.active_task_by_forklift[0];
+    let task = sim.wms.tasks[tid.index()];
+    assert_eq!(task.kind, ovo_sim::wms::TaskKind::Charge);
+    assert_ne!(task.charger_id, nearest.id);
+}
+
+#[test]
+fn a_long_breakdown_keeps_a_parking_trip_with_its_forklift() {
+    let mut sim = small_hub(1);
+    let target = sim.engine.world.slots.rack_slot_ids[0];
+    let address = sim.engine.world.slots.addresses[target.index()].clone();
+    putaway(&mut sim, &address);
+    while sim.wms.completed_putaways == 0 {
+        sim.step();
+        assert!(sim.engine.tick < 6000, "putaway never finished");
+    }
+    let parking = loop {
+        sim.step();
+        let tid = sim.wms.active_task_by_forklift[0];
+        if let Some(t) = sim.wms.tasks.get(tid.index())
+            && t.kind == ovo_sim::wms::TaskKind::EvacuateToParking
+        {
+            break tid;
+        }
+        assert!(sim.engine.tick < 8000, "forklift never headed to parking");
+    };
+    sim.fault_forklift(ovo_schema::ids::ForkliftId::new(0), 2000)
+        .unwrap();
+    for _ in 0..40 {
+        sim.step();
+    }
+    assert!(sim.wms.pending_task_ids.is_empty());
+    assert_eq!(sim.wms.active_task_by_forklift[0], parking);
+}
+
+#[test]
+fn a_box_beside_the_cell_reslots_the_pallet_instead_of_trapping_the_truck() {
+    let mut sim = small_hub(1);
+    let world = sim.engine.world.clone();
+    let command = WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 7,
+        pallet_spec_id: world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-01".into(),
+        target_address: None,
+    };
+    let CommandAck::Accepted(tid) = sim.submit_command(&command) else {
+        panic!("putaway rejected")
+    };
+    while sim.wms.tasks[tid.index()].status != ovo_sim::wms::TaskStatus::InTransitLoaded {
+        sim.step();
+        assert!(sim.engine.tick < 4000, "pallet never picked");
+    }
+    let first = sim.wms.tasks[tid.index()].target_slot;
+    let approach = world.topology.nodes[world.slots.approach_node[first.index()].index()].pos;
+    let toward = (world.slots.position(first) - approach).normalized();
+    sim.place_obstacle(
+        Vec2::new(approach.x + toward.x, approach.y + toward.y),
+        Vec2::new(0.4, 0.4),
+        0.0,
+        None,
+    )
+    .unwrap();
+    while sim.wms.completed_putaways == 0 {
+        sim.step();
+        assert!(sim.engine.tick < 12000, "pallet never stored");
+    }
+    assert_ne!(sim.wms.tasks[tid.index()].target_slot, first);
+    assert!(sim.engine.total_shield_interventions < 200);
+    assert_eq!(sim.engine.total_collisions, 0);
+}
+
+#[test]
+fn a_pinned_putaway_waits_while_its_cell_is_cut_off() {
+    let mut sim = small_hub(1);
+    let world = sim.engine.world.clone();
+    let target = world.slots.rack_slot_ids[world.slots.rack_slot_ids.len() / 2];
+    let approach = world.topology.nodes[world.slots.approach_node[target.index()].index()].pos;
+    let toward = (world.slots.position(target) - approach).normalized();
+    let id = sim
+        .place_obstacle(
+            Vec2::new(approach.x + toward.x, approach.y + toward.y),
+            Vec2::new(0.4, 0.4),
+            0.0,
+            None,
+        )
+        .unwrap();
+    putaway(&mut sim, &world.slots.addresses[target.index()]);
+    for _ in 0..400 {
+        sim.step();
+    }
+    assert_eq!(sim.wms.pending_task_ids.len(), 1);
+    assert!(!sim.engine.forklifts.carried_pallet[0].is_valid());
+    sim.clear_obstacle(id).unwrap();
+    while sim.wms.completed_putaways == 0 {
+        sim.step();
+        assert!(sim.engine.tick < 10000, "pallet never stored");
+    }
+    assert!(sim.wms.pinned_targets.is_empty());
 }

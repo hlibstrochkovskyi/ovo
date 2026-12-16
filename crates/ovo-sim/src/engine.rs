@@ -77,6 +77,7 @@ pub enum EngagementOutcome {
     InvalidSlotOrState,
     Misaligned,
     OutOfHeightRange,
+    Obstructed,
 }
 
 pub struct SimEngine {
@@ -432,6 +433,18 @@ impl SimEngine {
                 slot.0,
             ));
             return EngagementOutcome::Misaligned;
+        }
+        let loaded = crate::collision::forklift_front_obb(
+            v_spec,
+            self.forklifts.pose(agent_idx),
+            Some(p_spec),
+        );
+        if self
+            .obstacle_bodies
+            .iter()
+            .any(|&o| crate::collision::obb_separation(o, loaded) <= 0.0)
+        {
+            return EngagementOutcome::Obstructed;
         }
 
         let picked = self.slots.commit_pick(slot);
