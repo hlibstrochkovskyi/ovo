@@ -36,7 +36,10 @@ fn putaway(sim: &mut WarehouseSimulation, address: &str) {
         source_dock_id: "IN-01".into(),
         target_address: Some(address.into()),
     };
-    assert!(matches!(sim.submit_command(&command), CommandAck::Accepted(_)));
+    assert!(matches!(
+        sim.submit_command(&command),
+        CommandAck::Accepted(_)
+    ));
 }
 
 fn closest_to_obstacles(sim: &WarehouseSimulation) -> f32 {
@@ -64,7 +67,14 @@ fn closest_to_obstacles(sim: &WarehouseSimulation) -> f32 {
 #[test]
 fn forklift_detours_around_a_spill_on_its_route() {
     let mut sim = small_hub(1);
-    let target = sim.engine.world.slots.rack_slot_ids.last().copied().unwrap();
+    let target = sim
+        .engine
+        .world
+        .slots
+        .rack_slot_ids
+        .last()
+        .copied()
+        .unwrap();
     let address = sim.engine.world.slots.addresses[target.index()].clone();
     putaway(&mut sim, &address);
     let mut placed = None;
@@ -83,9 +93,7 @@ fn forklift_detours_around_a_spill_on_its_route() {
                     .aisle_id
                     .is_valid()
             {
-                placed = sim
-                    .place_obstacle(mid, Vec2::new(1.2, 1.2), 0.3, None)
-                    .ok();
+                placed = sim.place_obstacle(mid, Vec2::new(1.2, 1.2), 0.3, None).ok();
             }
         }
         if placed.is_some() {
@@ -127,13 +135,21 @@ fn a_blocked_aisle_holds_its_job_until_the_spill_is_cleared() {
             cleared_at = Some(sim.engine.tick);
             assert!(sim.traffic.edge_blocked.iter().all(|&b| !b));
             assert_eq!(sim.wms.completed_putaways, 0);
+            assert!(
+                sim.engine.total_shield_interventions < 100,
+                "forklift pushed against the spill {} times",
+                sim.engine.total_shield_interventions
+            );
         }
         if sim.wms.completed_putaways == 1 {
             break;
         }
     }
     assert_eq!(cleared_at, Some(2501));
-    assert_eq!(sim.wms.completed_putaways, 1, "obstacle {id} never released the job");
+    assert_eq!(
+        sim.wms.completed_putaways, 1,
+        "obstacle {id} never released the job"
+    );
     assert_eq!(sim.engine.total_collisions, 0);
 }
 
@@ -147,7 +163,11 @@ fn obstacles_are_validated_seen_by_lidar_and_cleared_by_id() {
         Err("obstacle overlaps a forklift")
     );
     let ahead = pose.to_world(Vec2::new(4.0, 0.0));
-    for bad in [Vec2::new(0.0, 1.0), Vec2::new(13.0, 1.0), Vec2::new(f32::NAN, 1.0)] {
+    for bad in [
+        Vec2::new(0.0, 1.0),
+        Vec2::new(13.0, 1.0),
+        Vec2::new(f32::NAN, 1.0),
+    ] {
         assert!(sim.place_obstacle(ahead, bad, 0.0, None).is_err());
     }
     assert!(sim.place_obstacle(ahead, size, 0.0, Some(0)).is_err());
@@ -173,4 +193,50 @@ fn obstacles_are_validated_seen_by_lidar_and_cleared_by_id() {
     assert!(sim.engine.obstacles.is_empty());
     assert!(sim.traffic.edge_blocked.iter().all(|&b| !b));
     assert_eq!(sim.engine.state_hash(), hash);
+}
+
+#[test]
+fn hub_traffic_waits_short_of_a_road_closure_and_recovers() {
+    let world =
+        Arc::new(compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap());
+    let mut sim = WarehouseSimulation::new(world.clone(), Default::default());
+    for id in 1..=24u64 {
+        sim.enqueue_inbound(&WmsCommand::Putaway {
+            command_id: id,
+            sku_id: id as u32,
+            pallet_spec_id: world.pallets[0].id.clone(),
+            mass_kg: 500.0,
+            velocity_class: VelocityClass::A,
+            source_dock_id: format!("IN-{:02}", (id - 1) % 6),
+            target_address: None,
+        })
+        .unwrap();
+    }
+    while sim.engine.tick < 640 {
+        sim.step();
+    }
+    let id = sim
+        .place_obstacle(Vec2::new(40.0, 12.5), Vec2::new(4.0, 2.4), 0.0, None)
+        .unwrap();
+    let shield_before = sim.engine.total_shield_interventions;
+    while sim.engine.tick < 4640 {
+        sim.step();
+    }
+    let pushed = sim.engine.total_shield_interventions - shield_before;
+    assert!(
+        pushed < 400,
+        "forklifts pushed against the closure {pushed} times"
+    );
+    assert_eq!(sim.engine.total_collisions, 0);
+    sim.clear_obstacle(id).unwrap();
+    let stored = sim.wms.completed_putaways;
+    while sim.engine.tick < 16000 && sim.wms.completed_putaways < 24 {
+        sim.step();
+    }
+    assert!(
+        sim.wms.completed_putaways >= stored + 4,
+        "only {stored} -> {} putaways after reopening",
+        sim.wms.completed_putaways
+    );
+    assert_eq!(sim.engine.total_collisions, 0);
 }

@@ -463,6 +463,22 @@ impl TrafficCoordinator {
             && window_groups(graph, plan, usize::MAX).any(|g| g == cg)
     }
 
+    pub(crate) fn hold_before_blocked(&mut self, graph: &TopologyGraph, agent: ForkliftId) {
+        let locked_blocked = self.routes[agent.index()].as_ref().is_some_and(|plan| {
+            plan.edges[plan.cursor.min(plan.edges.len())..plan.base_len.saturating_sub(1)]
+                .iter()
+                .any(|e| self.edge_blocked[e.index()])
+        });
+        if !locked_blocked {
+            return;
+        }
+        self.release_ahead(graph, agent);
+        if let Some(mut plan) = self.routes[agent.index()].take() {
+            self.extend_base_locks(graph, agent, &mut plan);
+            self.routes[agent.index()] = Some(plan);
+        }
+    }
+
     fn release_ahead(&mut self, graph: &TopologyGraph, agent: ForkliftId) {
         let ai = agent.index();
         let Some(mut plan) = self.routes[ai].take() else {
@@ -1044,6 +1060,13 @@ impl TrafficCoordinator {
         let max_base = (plan.cursor + 1 + self.base_horizon_nodes.max(2)).min(plan.nodes.len());
         self.stop_waiting(agent);
         while plan.base_len < max_base {
+            if plan
+                .edges
+                .get(plan.base_len - 1)
+                .is_some_and(|e| self.edge_blocked[e.index()])
+            {
+                break;
+            }
             let edge_group = plan
                 .edges
                 .get(plan.base_len - 1)

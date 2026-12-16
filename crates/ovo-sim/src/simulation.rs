@@ -275,6 +275,10 @@ impl WarehouseSimulation {
             });
             self.traffic.set_edge_blocked(edge.id, blocked);
         }
+        for i in 0..self.traffic.routes.len() {
+            self.traffic
+                .hold_before_blocked(&self.engine.world.topology, ForkliftId::new(i as u32));
+        }
     }
 
     fn crosses_blocked_edge(&self, i: usize) -> bool {
