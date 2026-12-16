@@ -28,7 +28,7 @@ const [min, max] = world.bounds;
 const center = new THREE.Vector3((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, 0);
 const extent = Math.max(max[0] - min[0], max[1] - min[1]);
 
-const perspective = new THREE.PerspectiveCamera(50, 1, 0.1, extent * 6);
+const perspective = new THREE.PerspectiveCamera(50, 1, 0.5, extent * 6);
 perspective.position.set(center.x - extent * 0.15, center.y - extent * 0.75, extent * 0.55);
 const orbit = new OrbitControls(perspective, canvas);
 orbit.target.copy(center);
@@ -67,11 +67,23 @@ resize();
 
 const overlay = new THREE.Group();
 scene.add(overlay);
-const routeLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x38bdf8 }));
+const MAX_ROUTE = 512;
+const MAX_RAYS = 64;
+function lineGeometry(points: number) {
+  const geometry = new THREE.BufferGeometry();
+  const attribute = new THREE.BufferAttribute(new Float32Array(points * 3), 3);
+  attribute.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute("position", attribute);
+  geometry.setDrawRange(0, 0);
+  return geometry;
+}
+const routeLine = new THREE.Line(lineGeometry(MAX_ROUTE), new THREE.LineBasicMaterial({ color: 0x38bdf8 }));
 const lidarLines = new THREE.LineSegments(
-  new THREE.BufferGeometry(),
+  lineGeometry(MAX_RAYS * 2),
   new THREE.LineBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.55 }),
 );
+routeLine.frustumCulled = false;
+lidarLines.frustumCulled = false;
 const ring = new THREE.Mesh(
   new THREE.RingGeometry(2.1, 2.4, 48),
   new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 }),
@@ -91,10 +103,14 @@ const panel = new Panel(world, {
     map.enabled = topDown;
     return topDown;
   },
-  toggleLidar: () => (showLidar = !showLidar),
+  toggleLidar: () => {
+    showLidar = !showLidar;
+    lidarLines.visible = showLidar;
+    return showLidar;
+  },
   focus: function focus() {
     if (selected === null) return;
-    if (fleet.tick === 0) {
+    if (!fleet.hasFrame) {
       setTimeout(focus, 200);
       return;
     }
@@ -110,6 +126,8 @@ const panel = new Panel(world, {
 function select(id: number | null) {
   selected = id;
   telemetry = null;
+  routeLine.geometry.setDrawRange(0, 0);
+  lidarLines.geometry.setDrawRange(0, 0);
   overlay.visible = id !== null;
   panel.showAgent(null, id);
 }
@@ -123,25 +141,32 @@ canvas.addEventListener("pointerup", (e) => {
   const rect = canvas.getBoundingClientRect();
   pointer.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
   raycaster.setFromCamera(pointer, camera());
+  fleet.chassis.computeBoundingSphere();
   const hit = raycaster.intersectObject(fleet.chassis, false)[0];
   select(hit?.instanceId ?? null);
 });
 
 function drawTelemetry(t: Telemetry) {
-  const f = t.forklift_id * 6;
+  const f = t.forklift_id * 4;
   const x = fleet.current[f];
   const y = fleet.current[f + 1];
   const yaw = fleet.current[f + 2];
-  routeLine.geometry.setFromPoints([new THREE.Vector3(x, y, 0.08), ...t.route_points.map(([px, py]) => new THREE.Vector3(px, py, 0.08))]);
-  const rays: THREE.Vector3[] = [];
-  if (showLidar) {
-    const n = t.lidar_ranges.length;
-    t.lidar_ranges.forEach((r, k) => {
-      const a = yaw + (k / n) * Math.PI * 2;
-      rays.push(new THREE.Vector3(x, y, 0.4), new THREE.Vector3(x + Math.cos(a) * r, y + Math.sin(a) * r, 0.4));
-    });
+  const route = routeLine.geometry.getAttribute("position") as THREE.BufferAttribute;
+  const points = Math.min(MAX_ROUTE - 1, t.route_points.length);
+  route.setXYZ(0, x, y, 0.08);
+  for (let k = 0; k < points; k++) route.setXYZ(k + 1, t.route_points[k][0], t.route_points[k][1], 0.08);
+  route.needsUpdate = true;
+  routeLine.geometry.setDrawRange(0, points > 0 ? points + 1 : 0);
+  const rays = lidarLines.geometry.getAttribute("position") as THREE.BufferAttribute;
+  const n = Math.min(MAX_RAYS, t.lidar_ranges.length);
+  for (let k = 0; k < n; k++) {
+    const a = yaw + (k / t.lidar_ranges.length) * Math.PI * 2;
+    const r = t.lidar_ranges[k];
+    rays.setXYZ(2 * k, x, y, 0.4);
+    rays.setXYZ(2 * k + 1, x + Math.cos(a) * r, y + Math.sin(a) * r, 0.4);
   }
-  lidarLines.geometry.setFromPoints(rays);
+  rays.needsUpdate = true;
+  lidarLines.geometry.setDrawRange(0, 2 * n);
 }
 
 function connect() {
@@ -162,7 +187,7 @@ async function poll() {
     panel.showStatus(status);
     warehouse.applyOccupancy(bits);
   } catch {
-    panel.setConnected(false);
+    panel.setOnline(false);
   }
   setTimeout(poll, 1000);
 }
@@ -197,7 +222,7 @@ renderer.setAnimationLoop(() => {
   const now = performance.now();
   fleet.update(now);
   if (selected !== null) {
-    const f = selected * 6;
+    const f = selected * 4;
     ring.position.set(fleet.current[f], fleet.current[f + 1], 0.03);
     if (telemetry) drawTelemetry(telemetry);
   }

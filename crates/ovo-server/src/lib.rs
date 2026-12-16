@@ -603,14 +603,24 @@ async fn stream_frames(mut socket: WebSocket, state: Arc<AppState>) {
     let mut frames = Vec::new();
     let mut buf = Vec::new();
     let mut interval = tokio::time::interval(Duration::from_millis(50));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sent = None;
+    let mut idle = 0;
     loop {
         interval.tick().await;
         let tick = {
             let session = state.session.read().await;
             let sim = &session.sim;
+            let tick = sim.engine.tick;
+            if sent == Some(tick) && idle < 20 {
+                idle += 1;
+                continue;
+            }
             PackedForkliftFrame::pack_all(&sim.engine.forklifts, &mut frames);
-            sim.engine.tick
+            tick
         };
+        sent = Some(tick);
+        idle = 0;
         encode_binary_frame(tick, &frames, &mut buf);
         if socket
             .send(Message::Binary(buf.clone().into()))

@@ -65,6 +65,8 @@ export interface PanelActions {
 export class Panel {
   private status: Status | null = null;
   private seeking = false;
+  private socketUp = false;
+  private httpUp = false;
   private nextCommand = Date.now() % 1_000_000_000;
 
   constructor(private readonly world: World, actions: PanelActions) {
@@ -78,32 +80,49 @@ export class Panel {
     const timeline = el<HTMLInputElement>("timeline");
     timeline.oninput = () => {
       this.seeking = true;
-      el("timeline-label").textContent = clock(Number(timeline.value) * 0.05);
+      el("timeline-label").textContent = clock(Number(timeline.value) * this.tickSeconds());
     };
     timeline.onchange = async () => {
-      await this.control({ action: "seek", tick: Number(timeline.value) });
+      const target = Number(timeline.value);
+      const current = this.status?.kpi.tick ?? 0;
+      const replay = target < current ? target : target - current;
+      if (replay < 4000 || confirm(`Replaying ${replay} ticks holds the simulation for a while. Continue?`)) {
+        await this.control({ action: "seek", tick: target });
+      }
       this.seeking = false;
+    };
+    timeline.onpointerup = () => {
+      if (Number(timeline.value) === this.status?.kpi.tick) this.seeking = false;
     };
     el("view-mode").onclick = () => (el("view-mode").textContent = actions.toggleView() ? "3D view" : "2D map");
     el("pilot-algorithm").onclick = () => this.control({ action: "swap_pilot_deterministic" });
-    el("pilot-rl").onclick = async () => this.control({ action: "swap_pilot_neural", model: await api.shippedPilot() });
-    el<HTMLInputElement>("pilot-file").onchange = async (e) => {
-      const file = (e.target as HTMLInputElement).files?.[0];
-      if (!file) return;
+    el("pilot-rl").onclick = async () => {
       try {
-        await this.control({ action: "swap_pilot_neural", model: JSON.parse(await file.text()) });
-        this.toast(`Loaded ${file.name}`);
+        await this.control({ action: "swap_pilot_neural", model: await api.shippedPilot() });
       } catch (error) {
-        this.toast(`Checkpoint rejected: ${error instanceof Error ? error.message : error}`);
+        this.toast(`Pilot unavailable: ${error instanceof Error ? error.message : error}`);
       }
-      (e.target as HTMLInputElement).value = "";
+    };
+    el<HTMLInputElement>("pilot-file").onchange = async (e) => {
+      const input = e.target as HTMLInputElement;
+      const file = input.files?.[0];
+      input.value = "";
+      if (!file) return;
+      let model: unknown;
+      try {
+        model = JSON.parse(await file.text());
+      } catch {
+        return this.toast(`${file.name} is not JSON`);
+      }
+      if (await this.control({ action: "swap_pilot_neural", model })) this.toast(`Loaded ${file.name}`);
     };
     el("shield").onclick = () => this.control({ action: "set_shield", enabled: !this.status?.shield_enabled });
     for (const n of [6, 24]) el(`inbound-${n}`).onclick = () => this.inbound(n);
     el("find").onsubmit = (e) => {
       e.preventDefault();
-      const id = Number(el<HTMLInputElement>("find-id").value);
-      if (Number.isInteger(id) && id >= 0 && id < world.forklift_archetypes.length) actions.select(id);
+      const value = el<HTMLInputElement>("find-id").value.trim();
+      const id = Number(value);
+      if (value !== "" && Number.isInteger(id) && id >= 0 && id < world.forklift_archetypes.length) actions.select(id);
     };
     el("agent-close").onclick = () => actions.select(null);
     el("agent-focus").onclick = () => actions.focus();
@@ -115,13 +134,29 @@ export class Panel {
   }
 
   setConnected(on: boolean) {
+    this.socketUp = on;
+    this.showLink();
+  }
+
+  setOnline(on: boolean) {
+    this.httpUp = on;
+    this.showLink();
+  }
+
+  private showLink() {
+    const on = this.socketUp && this.httpUp;
     el("link").classList.toggle("on", on);
-    el("link").title = on ? "Connected" : "Reconnecting";
+    el("link").title = on ? "Connected" : !this.socketUp ? "Frame stream reconnecting" : "Server not responding";
+  }
+
+  private tickSeconds() {
+    const k = this.status?.kpi;
+    return k && k.tick > 0 ? k.sim_time_s / k.tick : 0.05;
   }
 
   showStatus(s: Status) {
     this.status = s;
-    this.setConnected(true);
+    this.setOnline(true);
     const k = s.kpi;
     el("play").textContent = s.running ? "Pause" : "Run";
     el("play").classList.toggle("on", s.running);
@@ -132,7 +167,7 @@ export class Panel {
     timeline.max = String(Math.max(1, s.latest_tick));
     if (!this.seeking) {
       timeline.value = String(k.tick);
-      el("timeline-label").textContent = `${clock(k.sim_time_s)} / ${clock(s.latest_tick * 0.05)}`;
+      el("timeline-label").textContent = `${clock(k.sim_time_s)} / ${clock(s.latest_tick * this.tickSeconds())}`;
     }
     el("pilot-algorithm").classList.toggle("on", s.pilot !== "neural_mlp_pilot");
     el("pilot-rl").classList.toggle("on", s.pilot === "neural_mlp_pilot");
@@ -166,6 +201,9 @@ export class Panel {
       el("agent-body").innerHTML = `<p class="muted">Loading…</p>`;
       return;
     }
+    const selection = getSelection();
+    if (selection && !selection.isCollapsed && card.contains(selection.anchorNode)) return;
+    const scroll = card.scrollTop;
     const chips = Object.entries(FLAGS)
       .filter(([, bit]) => t.status_flags & bit)
       .map(([name]) => `<span class="chip ${name}">${name}</span>`)
@@ -187,14 +225,17 @@ export class Panel {
       <div class="chips">${chips}</div>
       <h4>Why — decision log</h4>
       <ul class="traces">${t.recent_traces.slice().reverse().map(traceRow).join("") || `<li class="muted">No decisions yet</li>`}</ul>`;
+    card.scrollTop = scroll;
   }
 
   private async control(body: object) {
     try {
       await api.control(body);
       this.showStatus(await api.status());
+      return true;
     } catch (error) {
       this.toast(error instanceof Error ? error.message : String(error));
+      return false;
     }
   }
 
@@ -212,7 +253,12 @@ export class Panel {
         velocity_class: ["a", "b", "c"][this.nextCommand % 3],
         source_dock_id: docks[i % docks.length].id,
       };
-      const response = await api.inbound(command);
+      let response: Response;
+      try {
+        response = await api.inbound(command);
+      } catch {
+        break;
+      }
       if (response.ok) accepted++;
       else if (response.status === 429) break;
     }

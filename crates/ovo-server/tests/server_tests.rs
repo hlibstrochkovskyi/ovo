@@ -445,6 +445,8 @@ async fn mission_control_reads_world_occupancy_agents_and_static_files() {
         raw(&app, "/assets/missing.js").await.0,
         StatusCode::NOT_FOUND
     );
+    assert_eq!(raw(&app, "/api/nonexistent").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(raw(&app, "/ws/other").await.0, StatusCode::NOT_FOUND);
     assert_eq!(raw(&app, "/../Cargo.toml").await.0, StatusCode::BAD_REQUEST);
     assert_eq!(
         raw(&app, "/assets/%2e%2e/%2e%2e/Cargo.toml").await.0,

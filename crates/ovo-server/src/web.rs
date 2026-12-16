@@ -35,7 +35,14 @@ fn resolve(root: &Path, uri_path: &str) -> Option<PathBuf> {
 }
 
 async fn serve(root: PathBuf, request: Request) -> Response {
-    let Some(path) = resolve(&root, request.uri().path()) else {
+    let uri_path = request.uri().path();
+    if ["/api", "/ws"]
+        .iter()
+        .any(|p| uri_path == *p || uri_path.starts_with(&format!("{p}/")))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(path) = resolve(&root, uri_path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let (path, bytes) = match tokio::fs::read(&path).await {
@@ -49,7 +56,7 @@ async fn serve(root: PathBuf, request: Request) -> Response {
         }
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    let cache = if path.components().any(|c| c.as_os_str() == "assets") {
+    let cache = if uri_path.starts_with("/assets/") {
         "public, max-age=31536000, immutable"
     } else {
         "no-cache"
