@@ -3,6 +3,7 @@ import { MapControls } from "three/addons/controls/MapControls.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { api, decodeFrames, type Telemetry } from "./api";
 import { Fleet } from "./fleet";
+import { Obstacles } from "./obstacles";
 import { Panel } from "./panel";
 import { Warehouse } from "./warehouse";
 import "./style.css";
@@ -22,7 +23,11 @@ scene.add(sun);
 
 const warehouse = new Warehouse(world);
 const fleet = new Fleet(world);
-scene.add(warehouse.group, fleet.group);
+const obstacles = new Obstacles();
+scene.add(warehouse.group, fleet.group, obstacles.group);
+let aiming: [number, number] | null = null;
+const floor = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+const floorHit = new THREE.Vector3();
 
 const [min, max] = world.bounds;
 const center = new THREE.Vector3((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, 0);
@@ -121,6 +126,11 @@ const panel = new Panel(world, {
     map.target.set(target.x, target.y, 0);
     ortho.position.set(target.x, target.y, 100);
   },
+  armObstacle: (size) => {
+    aiming = size;
+    canvas.classList.toggle("aiming", size !== null);
+    if (!size) obstacles.aim(null, [1, 1]);
+  },
 });
 
 function select(id: number | null) {
@@ -136,11 +146,22 @@ const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
 let down = { x: 0, y: 0 };
 canvas.addEventListener("pointerdown", (e) => (down = { x: e.clientX, y: e.clientY }));
-canvas.addEventListener("pointerup", (e) => {
-  if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+function aimAt(e: PointerEvent) {
   const rect = canvas.getBoundingClientRect();
   pointer.set(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
   raycaster.setFromCamera(pointer, camera());
+  return raycaster.ray.intersectPlane(floor, floorHit);
+}
+canvas.addEventListener("pointermove", (e) => {
+  if (aiming) obstacles.aim(aimAt(e), aiming);
+});
+canvas.addEventListener("pointerup", (e) => {
+  if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+  const point = aimAt(e);
+  if (aiming) {
+    if (point) panel.dropObstacle(point.x, point.y);
+    return;
+  }
   fleet.chassis.computeBoundingSphere();
   const hit = raycaster.intersectObject(fleet.chassis, false)[0];
   select(hit?.instanceId ?? null);
@@ -183,9 +204,11 @@ connect();
 
 async function poll() {
   try {
-    const [status, bits] = await Promise.all([api.status(), api.occupancy()]);
+    const [status, bits, active] = await Promise.all([api.status(), api.occupancy(), api.obstacles()]);
     panel.showStatus(status);
     warehouse.applyOccupancy(bits);
+    obstacles.show(active);
+    panel.showObstacles(active);
   } catch {
     panel.setOnline(false);
   }

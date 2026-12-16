@@ -118,3 +118,9 @@ button.primary.on { background: #3a2a0f; border-color: #8a5a12; color: var(--war
   .timeline { right: 10px; }
   .brand small, #world-name { display: none; }
 }
+.obstacles { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.obstacles li { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; background: #131820; border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+.obstacles li.muted { display: block; border: none; background: none; padding: 0; }
+.obstacles small { color: var(--muted); font-variant-numeric: tabular-nums; }
+.obstacles button { padding: 2px 8px; }
+#view.aiming { cursor: crosshair; }

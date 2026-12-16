@@ -39,6 +39,23 @@
         </div>
         <form id="find" class="find"><input id="find-id" type="number" min="0" placeholder="Forklift #" /><button>Find</button></form>
       </section>
+      <section>
+        <h3>Disruptions</h3>
+        <div class="seg">
+          <select id="obstacle-size" aria-label="Obstacle size">
+            <option value="box">Fallen box</option>
+            <option value="spill">Spill</option>
+            <option value="cleaning">Cleaning zone</option>
+          </select>
+          <select id="obstacle-duration" aria-label="Obstacle duration in simulation time">
+            <option value="60">1 minute</option>
+            <option value="300">5 minutes</option>
+            <option value="0">Until cleared</option>
+          </select>
+        </div>
+        <button id="obstacle-drop" class="wide">Drop obstacle</button>
+        <ul id="obstacle-list" class="obstacles"></ul>
+      </section>
       <section class="legend">
         <span><i style="background:#34d399"></i>working</span>
         <span><i style="background:#a78bfa"></i>yielding</span>

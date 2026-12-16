@@ -1,4 +1,4 @@
-import { api, type Status, type Telemetry, type Trace, type World } from "./api";
+import { api, type Obstacle, type Status, type Telemetry, type Trace, type World } from "./api";
 import { FLAGS } from "./fleet";
 
 const REASONS: Record<number, string> = {
@@ -64,7 +64,14 @@ export interface PanelActions {
   toggleView: () => boolean;
   toggleLidar: () => boolean;
   focus: () => void;
+  armObstacle: (size: [number, number] | null) => void;
 }
+
+const OBSTACLE_SIZES: Record<string, [number, number]> = {
+  box: [1.2, 1.0],
+  spill: [2.4, 1.6],
+  cleaning: [4.0, 2.4],
+};
 
 export class Panel {
   private status: Status | null = null;
@@ -73,7 +80,12 @@ export class Panel {
   private httpUp = false;
   private nextCommand = Date.now() % 1_000_000_000;
 
-  constructor(private readonly world: World, actions: PanelActions) {
+  private armed = false;
+
+  constructor(private readonly world: World, private readonly actions: PanelActions) {
+    el("obstacle-drop").onclick = () => this.arm(!this.armed);
+    el<HTMLSelectElement>("obstacle-size").onchange = () => this.armed && this.arm(true);
+    addEventListener("keydown", (e) => e.key === "Escape" && this.arm(false));
     el("world-name").textContent = world.name;
     el("fleet-size").textContent = `${world.forklift_archetypes.length} forklifts · ${world.slots.x.length} slots`;
     const speed = el<HTMLSelectElement>("speed");
@@ -157,6 +169,39 @@ export class Panel {
     const on = this.socketUp && this.httpUp;
     el("link").classList.toggle("on", on);
     el("link").title = on ? "Connected" : !this.socketUp ? "Frame stream reconnecting" : "Server not responding";
+  }
+
+  private arm(on: boolean) {
+    this.armed = on;
+    el("obstacle-drop").classList.toggle("on", on);
+    el("obstacle-drop").textContent = on ? "Click the floor… (Esc)" : "Drop obstacle";
+    this.actions.armObstacle(on ? OBSTACLE_SIZES[el<HTMLSelectElement>("obstacle-size").value] : null);
+  }
+
+  async dropObstacle(x: number, y: number) {
+    const size = OBSTACLE_SIZES[el<HTMLSelectElement>("obstacle-size").value];
+    const seconds = Number(el<HTMLSelectElement>("obstacle-duration").value);
+    const duration_ticks = seconds > 0 ? Math.max(1, Math.round(seconds / this.tickSeconds())) : null;
+    this.arm(false);
+    if (await this.control({ action: "place_obstacle", center: [x, y], size, yaw: 0, duration_ticks })) {
+      this.toast("Obstacle placed — traffic is rerouting");
+    }
+  }
+
+  showObstacles(list: Obstacle[]) {
+    const tick = this.status?.kpi.tick ?? 0;
+    const dt = this.tickSeconds();
+    el("obstacle-list").innerHTML = list.length
+      ? list
+          .map((o) => {
+            const left = o.until_tick == null ? "until cleared" : clock(Math.max(0, o.until_tick - tick) * dt);
+            return `<li><span>#${o.id} · ${o.size[0].toFixed(1)}×${o.size[1].toFixed(1)} m</span><small>${left}</small><button data-obstacle="${o.id}">Clear</button></li>`;
+          })
+          .join("")
+      : `<li class="muted">No obstacles</li>`;
+    for (const button of el("obstacle-list").querySelectorAll<HTMLButtonElement>("button[data-obstacle]")) {
+      button.onclick = () => this.control({ action: "clear_obstacle", obstacle_id: Number(button.dataset.obstacle) });
+    }
   }
 
   private tickSeconds() {

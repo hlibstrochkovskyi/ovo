@@ -136,7 +136,16 @@ async function json<T>(response: Response): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export interface Obstacle {
+  id: number;
+  center: Vec2;
+  size: Vec2;
+  yaw: number;
+  until_tick: number | null;
+}
+
 export const api = {
+  obstacles: () => fetch("/api/sim/obstacles").then((r) => json<Obstacle[]>(r)),
   world: () => fetch("/api/world").then((r) => json<World>(r)),
   status: () => fetch("/api/sim/status").then((r) => json<Status>(r)),
   telemetry: (id: number) => fetch(`/api/sim/agent/${id}/telemetry`).then((r) => json<Telemetry>(r)),
