@@ -20,15 +20,19 @@ use ovo_sim::pilot::DeterministicPilot;
 use ovo_sim::replay::{PackedForkliftFrame, ReplayRecorder};
 use ovo_sim::simulation::WarehouseSimulation;
 use ovo_sim::simulation::inbound::{InboundError, InboundReceipt};
+use ovo_sim::state::DockPhase;
 use ovo_sim::trace::DecisionTrace;
-use ovo_sim::wms::{AbcCongestionSlotter, CommandAck, HeuristicDispatcher};
+use ovo_sim::wms::{AbcCongestionSlotter, CommandAck, HeuristicDispatcher, TaskKind, TaskStatus};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
 mod recording;
+mod web;
+mod world_view;
 pub use recording::{Recording, RunReport, TimedInput};
+pub use web::with_static_files;
 
 pub struct AppState {
     session: Arc<RwLock<Session>>,
@@ -40,6 +44,7 @@ struct Session {
     config: SimConfig,
     replay: ReplayRecorder,
     running: bool,
+    speed: u32,
     inputs: Vec<TimedInput>,
     latest_tick: u64,
 }
@@ -173,6 +178,7 @@ impl Session {
             config,
             replay,
             running: false,
+            speed: 1,
             inputs: Vec::new(),
             latest_tick: 0,
         })
@@ -196,9 +202,13 @@ impl AppState {
     pub async fn advance_if_running(&self) {
         let mut session = self.session.clone().write_owned().await;
         if session.running {
-            tokio::task::spawn_blocking(move || session.step())
-                .await
-                .expect("simulation step failed");
+            tokio::task::spawn_blocking(move || {
+                for _ in 0..session.speed {
+                    session.step();
+                }
+            })
+            .await
+            .expect("simulation step failed");
         }
     }
 }
@@ -207,6 +217,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/layout", get(recording::layout))
+        .route("/api/world", get(world_view::world))
+        .route("/api/models/pilot", get(shipped_pilot))
+        .route("/api/sim/slots", get(world_view::slot_occupancy))
         .route("/api/sim/recording", get(recording::export))
         .route("/api/sim/status", get(recording::status))
         .route("/api/layout/validate", post(validate_layout))
@@ -222,6 +235,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sim/agent/{id}/telemetry", get(agent_telemetry))
         .route("/ws/frames", get(ws_frames))
         .with_state(state)
+}
+
+const SHIPPED_PILOT: &str = include_str!("../../../models/driving_school_pilot.json");
+
+async fn shipped_pilot() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        SHIPPED_PILOT,
+    )
 }
 
 #[derive(Serialize)]
@@ -386,6 +408,7 @@ enum Playback {
     Resume,
     Step { ticks: u32 },
     Seek { tick: u64 },
+    Speed { ticks_per_step: u32 },
 }
 
 #[derive(Serialize)]
@@ -426,6 +449,12 @@ async fn sim_control(
                     session.step();
                 }
             }
+            ControlRequest::Playback(Playback::Speed { ticks_per_step }) => {
+                if !(1..=64).contains(&ticks_per_step) {
+                    return Err((StatusCode::BAD_REQUEST, "speed must be 1 to 64 ticks"));
+                }
+                session.speed = ticks_per_step;
+            }
             ControlRequest::Playback(Playback::Seek { tick }) => session
                 .seek(tick)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
@@ -459,9 +488,25 @@ struct AgentTelemetryResponse {
     steer: f32,
     mast_h: f32,
     soc: f32,
+    status_flags: u16,
+    dock_phase: DockPhase,
+    pilot: &'static str,
+    waiting_on: Option<u32>,
+    task: Option<TaskView>,
     lidar_ranges: Vec<f32>,
     route_points: Vec<[f32; 2]>,
     recent_traces: Vec<DecisionTrace>,
+}
+
+#[derive(Serialize)]
+struct TaskView {
+    id: u32,
+    kind: TaskKind,
+    status: TaskStatus,
+    sku_id: u32,
+    source: Option<String>,
+    target: Option<String>,
+    created_tick: u64,
 }
 
 async fn agent_telemetry(
@@ -492,6 +537,29 @@ async fn agent_telemetry(
         })
         .unwrap_or_default();
     let recent_traces = sim.engine.traces.traces_for_agent(ForkliftId::new(id), 32);
+    let slots = &sim.engine.world.slots;
+    let address = |slot: ovo_schema::ids::SlotId| {
+        slot.is_valid()
+            .then(|| slots.addresses[slot.index()].clone())
+    };
+    let task = sim
+        .wms
+        .active_task_by_forklift
+        .get(idx)
+        .filter(|t| t.is_valid())
+        .map(|t| {
+            let task = &sim.wms.tasks[t.index()];
+            TaskView {
+                id: task.id.0,
+                kind: task.kind,
+                status: task.status,
+                sku_id: task.sku_id,
+                source: address(task.source_slot),
+                target: address(task.target_slot),
+                created_tick: task.created_tick,
+            }
+        });
+    let waiting = sim.traffic.waiting_on[idx];
 
     Ok(Json(AgentTelemetryResponse {
         forklift_id: id,
@@ -503,6 +571,11 @@ async fn agent_telemetry(
         steer: sim.engine.forklifts.steer[idx],
         mast_h: sim.engine.forklifts.mast_h[idx],
         soc: sim.engine.forklifts.soc(&sim.engine.world, idx),
+        status_flags: sim.engine.forklifts.status_flags[idx],
+        dock_phase: sim.engine.forklifts.dock_phase[idx],
+        pilot: sim.pilot.name(),
+        waiting_on: waiting.is_valid().then_some(waiting.0),
+        task,
         lidar_ranges: lidar.to_vec(),
         route_points,
         recent_traces,

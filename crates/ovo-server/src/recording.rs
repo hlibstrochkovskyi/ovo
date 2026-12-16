@@ -38,6 +38,9 @@ pub struct Recording {
 #[derive(Serialize)]
 pub struct RunReport {
     pub running: bool,
+    pub speed: u32,
+    pub pilot: &'static str,
+    pub shield_enabled: bool,
     pub latest_tick: u64,
     pub input_count: usize,
     pub physics_hash: String,
@@ -54,6 +57,9 @@ impl Session {
     fn report(&self) -> RunReport {
         RunReport {
             running: self.running,
+            speed: self.speed,
+            pilot: self.sim.pilot.name(),
+            shield_enabled: self.sim.engine.config.shield.enabled,
             latest_tick: self.latest_tick,
             input_count: self.inputs.len(),
             physics_hash: self.physics_hash(),

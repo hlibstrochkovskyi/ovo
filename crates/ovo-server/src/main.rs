@@ -1,7 +1,7 @@
 use ovo_schema::compiler::compile_layout;
 use ovo_schema::generator::{MegaWarehouseConfig, driving_school_spec, mega_warehouse_spec};
 use ovo_schema::spec::LayoutSpec;
-use ovo_server::{AppState, Recording, TimedInput, build_router};
+use ovo_server::{AppState, Recording, TimedInput, build_router, with_static_files};
 use ovo_sim::engine::SimConfig;
 use ovo_sim::nn::MlpModel;
 use ovo_sim::surrogate::SurrogateEngine;
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,9 +18,11 @@ use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+const DEFAULT_WEB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/dist");
+
 const HELP: &str = r#"OVO warehouse simulator
 
-ovo-server [serve] [--port 8787] [--demo 24] [--recording FILE] [--pilot-model FILE]
+ovo-server [serve] [--port 8787] [--demo 24] [--recording FILE] [--pilot-model FILE] [--web DIR]
 ovo-server run [--ticks N] [--demo N | --events FILE] [--save FILE] [--recording FILE] [--pilot-model FILE]
 ovo-server shift [--hours 8] [--rate 300] [--fill 0.45] [--skus 500] [--seed 42]
 ovo-server layout [--format json|yaml]
@@ -27,6 +30,7 @@ ovo-server validate
 
 Choose --preset hub|mega|school or --layout FILE.json|FILE.yaml for any new session.
 The default hub has 64 forklifts. The server listens on localhost and starts paused.
+Serve opens Mission Control at the root URL from web/dist or --web DIR.
 Use --demo to queue inbound pallets across the available inbound docks.
 Run advances the physical simulation by N ticks. Events use absolute ticks in order.
 Shift runs the event-based simulation. Rate is demand arrivals per hour.
@@ -133,12 +137,18 @@ fn shift(mut options: Options) -> Result<()> {
     Ok(())
 }
 
-async fn serve(state: Arc<AppState>, port: u16) -> Result<()> {
+async fn serve(state: Arc<AppState>, port: u16, web: PathBuf) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     eprintln!(
         "OVO listening on http://{} (paused)",
         listener.local_addr()?
     );
+    if !web.join("index.html").is_file() {
+        eprintln!(
+            "Mission Control is not built at {}. Run npm install && npm run build in web/",
+            web.display()
+        );
+    }
     let bg_state = state.clone();
     tokio::spawn(async move {
         let mut interval =
@@ -149,7 +159,7 @@ async fn serve(state: Arc<AppState>, port: u16) -> Result<()> {
             bg_state.advance_if_running().await;
         }
     });
-    axum::serve(listener, build_router(state)).await?;
+    axum::serve(listener, with_static_files(build_router(state), web)).await?;
     Ok(())
 }
 
@@ -219,9 +229,12 @@ async fn execute() -> Result<()> {
     events.splice(0..0, pilot);
     if command == "serve" {
         let port = options.number("--port", 8787_u16)?;
+        let web = options
+            .take("--web")
+            .map_or_else(|| PathBuf::from(DEFAULT_WEB), PathBuf::from);
         options.finish()?;
         state.run_until(events, start).await?;
-        return serve(state, port).await;
+        return serve(state, port, web).await;
     }
     let ticks = options.number("--ticks", 0_u64)?;
     let end = start.checked_add(ticks).ok_or("tick overflow")?;

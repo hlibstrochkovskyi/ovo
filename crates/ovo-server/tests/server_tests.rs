@@ -318,3 +318,137 @@ async fn invalid_scripts_fail_before_stepping_and_control_cannot_submit_orders()
     assert_eq!(state.report().await.latest_tick, 0);
     assert_eq!(state.report().await.input_count, 0);
 }
+
+async fn raw(app: &Router, path: &str) -> (StatusCode, Vec<u8>, String) {
+    let resp = app
+        .clone()
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let kind = resp
+        .headers()
+        .get("content-type")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    let body = to_bytes(resp.into_body(), 1 << 22).await.unwrap().to_vec();
+    (status, body, kind)
+}
+
+#[tokio::test]
+async fn mission_control_reads_world_occupancy_agents_and_static_files() {
+    let spec = driving_school_spec(4.2);
+    let state = AppState::new(&spec, SimConfig::default()).unwrap();
+    let dir = std::env::temp_dir().join(format!("ovo-web-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("index.html"), "<html>ovo</html>").unwrap();
+    std::fs::write(dir.join("assets/app.js"), "export {}").unwrap();
+    let app = ovo_server::with_static_files(build_router(state), dir.clone());
+
+    let world = call(&app, "/api/world", Value::Null, StatusCode::OK).await;
+    let slots = world["slots"]["x"].as_array().unwrap().len();
+    assert!(slots > 0);
+    assert_eq!(world["slots"]["address"].as_array().unwrap().len(), slots);
+    assert_eq!(world["bays"].as_array().unwrap().len(), 10);
+    assert_eq!(world["bays"][0]["levels"].as_array().unwrap().len(), 3);
+    assert_eq!(world["docks"][0]["kind"], "inbound");
+    assert_eq!(world["pallet"]["id"], spec.pallet_catalog[0].id);
+    assert_eq!(world["forklift_archetypes"].as_array().unwrap().len(), 1);
+
+    let ack = call(
+        &app,
+        "/api/sim/command",
+        json!({
+            "type":"putaway","command_id":1,"sku_id":3,"pallet_spec_id":spec.pallet_catalog[0].id,
+            "mass_kg":600.0,"velocity_class":"a","source_dock_id":"DS-IN","target_address":null
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ack["ack"], "accepted");
+    let (status, bits, kind) = raw(&app, "/api/sim/slots").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(kind, "application/octet-stream");
+    assert_eq!(bits.len(), 8 + slots.div_ceil(8));
+    assert_eq!(&bits[..8], &0u64.to_le_bytes());
+    assert_eq!(bits[8..].iter().map(|b| b.count_ones()).sum::<u32>(), 1);
+
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"step","ticks":1}),
+        StatusCode::OK,
+    )
+    .await;
+    let agent = call(
+        &app,
+        "/api/sim/agent/0/telemetry",
+        Value::Null,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(agent["task"]["kind"], "Putaway");
+    assert_eq!(agent["pilot"], "deterministic_rear_steer_pilot");
+    assert!(agent["task"]["target"].is_string());
+    call(
+        &app,
+        "/api/sim/agent/9/telemetry",
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    for (speed, code) in [
+        (0, StatusCode::BAD_REQUEST),
+        (65, StatusCode::BAD_REQUEST),
+        (16, StatusCode::OK),
+    ] {
+        call(
+            &app,
+            CONTROL,
+            json!({"action":"speed","ticks_per_step":speed}),
+            code,
+        )
+        .await;
+    }
+    let pilot = call(&app, "/api/models/pilot", Value::Null, StatusCode::OK).await;
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"swap_pilot_neural","model":pilot}),
+        StatusCode::OK,
+    )
+    .await;
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"set_shield","enabled":false}),
+        StatusCode::OK,
+    )
+    .await;
+    let status = call(&app, "/api/sim/status", Value::Null, StatusCode::OK).await;
+    assert_eq!(status["speed"], 16);
+    assert_eq!(status["pilot"], "neural_mlp_pilot");
+    assert_eq!(status["shield_enabled"], false);
+
+    let (status, body, kind) = raw(&app, "/").await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::OK, b"<html>ovo</html>".as_slice())
+    );
+    assert!(kind.starts_with("text/html"));
+    let (status, _, kind) = raw(&app, "/assets/app.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(kind.starts_with("text/javascript"));
+    assert_eq!(raw(&app, "/inspector").await.0, StatusCode::OK);
+    assert_eq!(
+        raw(&app, "/assets/missing.js").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(raw(&app, "/../Cargo.toml").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        raw(&app, "/assets/%2e%2e/%2e%2e/Cargo.toml").await.0,
+        StatusCode::NOT_FOUND
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
