@@ -101,7 +101,7 @@ export interface Telemetry {
   dock_phase: string;
   pilot: string;
   waiting_on: number | null;
-  stopped_by: number | null;
+  stopped_by?: number | null;
   task: {
     id: number;
     kind: string;

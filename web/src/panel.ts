@@ -3,7 +3,7 @@ import { FLAGS } from "./fleet";
 
 const REASONS: Record<number, string> = {
   100: "Shield: static clearance",
-  101: "Safe distance to forklift",
+  101: "Maintaining clearance",
   102: "Shield: counterweight swing",
   103: "Invalid control",
   104: "Shield: rack contact",
@@ -46,9 +46,10 @@ function clock(seconds: number) {
   return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
-function traceRow(t: Trace) {
+function traceRow(t: Trace, hasBlockerIds: boolean) {
   const name = REASONS[t.reason_code] ?? `${words(t.layer)} ${t.reason_code}`;
-  const other = t.reason_code === 101 || t.reason_code === 203 ? ` #${t.chosen_id}` : "";
+  const other = t.reason_code === 101 && hasBlockerIds ? ` from forklift #${t.chosen_id}`
+    : t.reason_code === 203 ? ` #${t.chosen_id}` : "";
   const candidates = t.candidates
     .slice(0, t.candidate_count)
     .map((c) => `<span>#${c.label_id} ${c.score.toFixed(2)}</span>`)
@@ -239,7 +240,7 @@ export class Panel {
       </dl>
       <div class="chips">${chips}</div>
       <h4>Why — decision log</h4>
-      <ul class="traces">${t.recent_traces.slice().reverse().map(traceRow).join("") || `<li class="muted">No decisions yet</li>`}</ul>`;
+      <ul class="traces">${t.recent_traces.slice().reverse().map((row) => traceRow(row, "stopped_by" in t)).join("") || `<li class="muted">No decisions yet</li>`}</ul>`;
     card.scrollTop = scroll;
   }
 
