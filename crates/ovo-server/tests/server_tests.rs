@@ -521,3 +521,67 @@ async fn timed_faults_replay_and_rejected_repairs_preserve_the_future() {
         Value::Null
     );
 }
+
+#[tokio::test]
+async fn obstacles_are_recorded_listed_replayed_and_cleared() {
+    let spec = driving_school_spec(4.2);
+    let state = AppState::new(&spec, SimConfig::default()).unwrap();
+    let app = build_router(state);
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"step","ticks":10}),
+        StatusCode::OK,
+    )
+    .await;
+    let place = json!({"action":"place_obstacle","center":[16.0,8.0],"size":[1.0,1.0],"duration_ticks":400});
+    call(&app, CONTROL, place, StatusCode::OK).await;
+    for bad in [
+        json!({"action":"place_obstacle","center":[16.0,8.0],"size":[0.0,1.0],"duration_ticks":null}),
+        json!({"action":"place_obstacle","center":[-90.0,8.0],"size":[1.0,1.0],"duration_ticks":null}),
+        json!({"action":"clear_obstacle","obstacle_id":99}),
+    ] {
+        call(&app, CONTROL, bad, StatusCode::CONFLICT).await;
+    }
+    let listed = call(&app, "/api/sim/obstacles", Value::Null, StatusCode::OK).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], 1);
+    assert_eq!(listed[0]["until_tick"], 410);
+    assert_eq!(listed[0]["center"], json!([16.0, 8.0]));
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"step","ticks":50}),
+        StatusCode::OK,
+    )
+    .await;
+    let hash =
+        call(&app, "/api/sim/status", Value::Null, StatusCode::OK).await["physics_hash"].clone();
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"seek","tick":5}),
+        StatusCode::OK,
+    )
+    .await;
+    let before = call(&app, "/api/sim/obstacles", Value::Null, StatusCode::OK).await;
+    assert!(before.as_array().unwrap().is_empty());
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"seek","tick":60}),
+        StatusCode::OK,
+    )
+    .await;
+    let replayed = call(&app, "/api/sim/status", Value::Null, StatusCode::OK).await;
+    assert_eq!(replayed["physics_hash"], hash);
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"clear_obstacle","obstacle_id":1}),
+        StatusCode::OK,
+    )
+    .await;
+    let after = call(&app, "/api/sim/obstacles", Value::Null, StatusCode::OK).await;
+    assert!(after.as_array().unwrap().is_empty());
+}

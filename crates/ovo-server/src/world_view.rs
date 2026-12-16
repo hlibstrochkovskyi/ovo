@@ -267,6 +267,33 @@ pub(super) async fn world(State(state): State<Arc<AppState>>) -> impl IntoRespon
     ))
 }
 
+#[derive(Serialize)]
+struct ObstacleView {
+    id: u32,
+    center: [f32; 2],
+    size: [f32; 2],
+    yaw: f32,
+    until_tick: Option<u64>,
+}
+
+pub(super) async fn obstacles(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let session = state.session.read().await;
+    let list: Vec<_> = session
+        .sim
+        .engine
+        .obstacles
+        .iter()
+        .map(|o| ObstacleView {
+            id: o.id,
+            center: o.body.center.to_array(),
+            size: [2.0 * o.body.half_extents.x, 2.0 * o.body.half_extents.y],
+            yaw: o.body.sin.atan2(o.body.cos),
+            until_tick: o.until_tick,
+        })
+        .collect();
+    Json(list)
+}
+
 pub(super) async fn slot_occupancy(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let session = state.session.read().await;
     let slots = &session.sim.engine.slots;

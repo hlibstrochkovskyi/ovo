@@ -6,6 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytemuck::cast_slice;
 use ovo_schema::compiler::compile_layout;
+use ovo_schema::geom::Vec2;
 use ovo_schema::ids::ForkliftId;
 use ovo_schema::spec::{LayoutSpec, WmsCommand};
 use ovo_schema::validator::ValidationReport;
@@ -70,6 +71,16 @@ enum Input {
     },
     RepairForklift {
         forklift_id: u32,
+    },
+    PlaceObstacle {
+        center: [f32; 2],
+        size: [f32; 2],
+        #[serde(default)]
+        yaw: f32,
+        duration_ticks: Option<u32>,
+    },
+    ClearObstacle {
+        obstacle_id: u32,
     },
     SwapPilotDeterministic,
     SwapPilotNeural {
@@ -145,6 +156,26 @@ impl Input {
             }
             Self::RepairForklift { forklift_id } => {
                 if let Err(why) = sim.repair_forklift(ForkliftId::new(*forklift_id)) {
+                    return Effect::Rejected(why);
+                }
+            }
+            Self::PlaceObstacle {
+                center,
+                size,
+                yaw,
+                duration_ticks,
+            } => {
+                if let Err(why) = sim.place_obstacle(
+                    Vec2::from_array(*center),
+                    Vec2::from_array(*size),
+                    *yaw,
+                    *duration_ticks,
+                ) {
+                    return Effect::Rejected(why);
+                }
+            }
+            Self::ClearObstacle { obstacle_id } => {
+                if let Err(why) = sim.clear_obstacle(*obstacle_id) {
                     return Effect::Rejected(why);
                 }
             }
@@ -272,6 +303,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/world", get(world_view::world))
         .route("/api/models/pilot", get(shipped_pilot))
         .route("/api/sim/slots", get(world_view::slot_occupancy))
+        .route("/api/sim/obstacles", get(world_view::obstacles))
         .route("/api/sim/recording", get(recording::export))
         .route("/api/sim/status", get(recording::status))
         .route("/api/layout/validate", post(validate_layout))
@@ -580,6 +612,7 @@ async fn agent_telemetry(
         slots: &sim.engine.slots,
         pallets: &sim.engine.pallets,
         spatial: &sim.engine.spatial,
+        obstacles: &sim.engine.obstacle_bodies,
     };
     let lidar = cast_virtual_lidar::<32>(view, idx, 15.0);
     let route_points = sim.traffic.routes[idx]
