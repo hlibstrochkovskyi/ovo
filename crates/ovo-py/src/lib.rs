@@ -256,14 +256,14 @@ fn mlp_forward<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f32>>> {
     let model = MlpModel::from_bytes(model_json.as_bytes())
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let [rows, cols] = inputs.shape() else {
-        unreachable!()
-    };
-    let (rows, cols) = (*rows, *cols);
+    let (rows, cols) = (inputs.shape()[0], inputs.shape()[1]);
+    if model.input_dim() != cols {
+        return Err(PyValueError::new_err(format!(
+            "model expects {} inputs, got {cols}",
+            model.input_dim()
+        )));
+    }
     let out_dim = model.output_dim();
-    model
-        .check_shape(cols, out_dim, 256)
-        .map_err(PyValueError::new_err)?;
     let inputs = inputs.try_readonly().map_err(borrow_error)?;
     let inputs = inputs.as_array();
     let mut out = Array2::<f32>::zeros((rows, out_dim));

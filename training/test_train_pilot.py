@@ -7,10 +7,9 @@ import unittest
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mlp import Mlp  # noqa: E402
-from ovo_env import ovo  # noqa: E402
-from train_pilot import perception_noise  # noqa: E402
+from mlp import Mlp
+from ovo_env import ovo
+from train_pilot import perception_noise
 
 
 class TrainingTests(unittest.TestCase):
@@ -25,6 +24,7 @@ class TrainingTests(unittest.TestCase):
         last = net.fit(x, y, 20, 3e-3, 64, rng)
         self.assertLess(last, first)
         model = net.export("unit", 3)
+        self.assertEqual(np.abs(np.reshape(model["layers"][0]["weights"], (24, 52))[:, 6]).max(), 0.0)
         rust = ovo.mlp_forward(json.dumps(model), x.astype(np.float32))
         np.testing.assert_allclose(rust, net.predict(x), atol=1e-4)
         np.testing.assert_allclose(Mlp.from_export(model).predict(x), net.predict(x), atol=1e-4)
@@ -84,7 +84,8 @@ class TrainingTests(unittest.TestCase):
             progress = json.loads(Path(ppo_out, "progress.json").read_text())
             self.assertEqual([h.get("version") for h in progress["history"]], [3, None, 4, 5])
             self.assertIn(progress["best_version"], [3, 4, 5])
-            self.assertEqual(Path(ppo_out, "pilot_best.json").exists(), progress["best_version"] != 3)
+            best = json.loads(Path(ppo_out, "pilot_best.json").read_text())
+            self.assertEqual(best["version"], progress["best_version"])
             self.assertEqual(sorted(p.name for p in ppo_out.glob("pilot_v*.json")),
                              ["pilot_v4.json", "pilot_v5.json"])
             tuned = Path(ppo_out, "pilot_v5.json").read_text()

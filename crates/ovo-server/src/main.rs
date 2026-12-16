@@ -209,10 +209,16 @@ async fn execute() -> Result<()> {
         let layout = options.layout()?;
         AppState::new(&layout, SimConfig::default())?
     };
-    let start = state.report().await.kpi.tick;
+    let report = state.report().await;
+    let start = report.kpi.tick;
     let pilot = options
         .take("--pilot-model")
         .map(|path| -> Result<_> {
+            if report.latest_tick > start {
+                return Err(
+                    "--pilot-model would discard the inputs recorded after the resume tick".into(),
+                );
+            }
             let model = MlpModel::from_bytes(&fs::read(&path)?)
                 .map_err(|e| format!("invalid pilot model {path}: {e}"))?;
             Ok(TimedInput::swap_pilot_neural(start, model))

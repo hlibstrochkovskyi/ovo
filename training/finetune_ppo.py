@@ -33,31 +33,22 @@ class Rollouts:
         self.truncated = np.empty(self.n, dtype=np.uint8)
         self.bounds = [(i * per, (i + 1) * per) for i in range(len(stages))]
         for env, (a, b) in zip(self.envs, self.bounds):
-            view = np.empty((b - a, dim), dtype=np.float32)
-            env.reset_into(view)
-            self.obs[a:b] = view
+            env.reset_into(self.obs[a:b])
 
     def expert_labels(self):
         for env, (a, b) in zip(self.envs, self.bounds):
-            labels = np.empty((b - a, 2), dtype=np.float32)
-            env.expert_into(labels)
-            self.expert[a:b] = labels
+            env.expert_into(self.expert[a:b])
         return self.expert
 
     def step(self, actions):
+        actions = np.ascontiguousarray(actions, dtype=np.float32)
         finals = {}
         outcomes = []
         for env, (a, b) in zip(self.envs, self.bounds):
-            obs = np.empty((b - a, self.obs.shape[1]), dtype=np.float32)
-            rew = np.empty(b - a, dtype=np.float32)
-            term = np.empty(b - a, dtype=np.uint8)
-            trunc = np.empty(b - a, dtype=np.uint8)
-            env.step_into(np.ascontiguousarray(actions[a:b], dtype=np.float32), obs, rew, term, trunc)
-            self.obs[a:b], self.rewards[a:b] = obs, rew
-            self.terminated[a:b], self.truncated[a:b] = term, trunc
+            env.step_into(actions[a:b], self.obs[a:b], self.rewards[a:b], self.terminated[a:b], self.truncated[a:b])
             for i, success, final in env.episode_ends():
                 finals[a + i] = np.asarray(final, dtype=np.float32)
-                outcomes.append("success" if success else "timeout" if trunc[i] else "collision")
+                outcomes.append("success" if success else "timeout" if self.truncated[a + i] else "collision")
         return finals, outcomes
 
 
@@ -104,8 +95,15 @@ def main():
     roll = Rollouts(args.stages, args.envs, args.seed * 1000, args.aisle_width)
     n, t_max, dim = roll.n, args.horizon, roll.obs.shape[1]
     value = Mlp([dim, 64, 64, 1], seed=args.seed, linear_output=True)
-    value.fit_normalizer(roll.obs.astype(np.float64))
+    warmup = []
+    for _ in range(t_max):
+        warmup.append(roll.obs.astype(np.float64))
+        roll.step(policy.predict(warmup[-1]))
+    value.fit_normalizer(np.concatenate(warmup))
+    value.weights[-1][:] = 0.0
+    value.biases[-1][:] = 0.0
     args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "pilot_best.json").write_text(json.dumps(init, allow_nan=False))
 
     def eval_model(model):
         return summarize(evaluate(model, args.eval_stages, args.eval_episodes, args.eval_seed, args.aisle_width))
@@ -176,7 +174,7 @@ def main():
                     unclipped = ratio * advantage
                     clipped = np.clip(ratio, 1 - args.clip, 1 + args.clip) * advantage
                     active = unclipped <= clipped
-                    clip_frac.append(1.0 - active.mean())
+                    clip_frac.append(float(np.mean(np.abs(ratio - 1.0) > args.clip)))
                     b = len(mean)
                     dlogp = np.where(active, -advantage * ratio, 0.0) / b
                     grad = dlogp[:, None] * (a - mean) / np.exp(2 * log_std)

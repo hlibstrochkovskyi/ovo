@@ -22,7 +22,9 @@ class Mlp:
     def fit_normalizer(self, x):
         self.mean = x.mean(0)
         std = x.std(0)
-        self.std = np.where(std > 1e-4, std, 1.0)
+        varies = std > 1e-4
+        self.std = np.where(varies, std, 1.0)
+        self.weights[0][:, ~varies] = 0.0
 
     def _forward(self, x):
         h = (x - self.mean) / self.std
@@ -59,12 +61,10 @@ class Mlp:
         self._adam_update(grads, lr)
         return loss
 
-    def train_step(self, x, y, lr, sample_weight=None):
+    def train_step(self, x, y, lr):
         def mse(out):
             err = out - y
-            if sample_weight is not None:
-                err = err * sample_weight[:, None]
-            return float(np.mean(err * (out - y))), 2.0 * err / err.size
+            return float(np.mean(err * err)), 2.0 * err / err.size
 
         return self.step(x, mse, lr)
 
@@ -80,7 +80,7 @@ class Mlp:
             vi += (1 - beta2) * g * g
             p -= lr * (mi / (1 - beta1**t)) / (np.sqrt(vi / (1 - beta2**t)) + eps)
 
-    def fit(self, x, y, epochs, lr, batch, rng, sample_weight=None, augment=None):
+    def fit(self, x, y, epochs, lr, batch, rng, augment=None):
         n = len(x)
         loss = 0.0
         for _ in range(epochs):
@@ -88,9 +88,8 @@ class Mlp:
             total = 0.0
             for start in range(0, n, batch):
                 idx = order[start : start + batch]
-                w = None if sample_weight is None else sample_weight[idx]
-                xb = x[idx] if augment is None else augment(x[idx].copy(), rng)
-                total += self.train_step(xb, y[idx], lr, w) * len(idx)
+                xb = x[idx] if augment is None else augment(x[idx], rng)
+                total += self.train_step(xb, y[idx], lr) * len(idx)
             loss = total / n
         return loss
 

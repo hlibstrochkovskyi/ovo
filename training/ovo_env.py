@@ -7,13 +7,14 @@ import sys
 def load_extension():
     target = Path(__file__).resolve().parents[1] / "crates/ovo-py/target"
     name = "libovo_py.dylib" if sys.platform == "darwin" else "libovo_py.so"
-    for profile in ("release", "debug"):
-        path = target / profile / name
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("ovo_py", path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
+    builds = [target / profile / name for profile in ("release", "debug")]
+    builds = [path for path in builds if path.is_file()]
+    if builds:
+        path = max(builds, key=lambda p: p.stat().st_mtime)
+        spec = importlib.util.spec_from_file_location("ovo_py", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
     try:
         import ovo_py
     except ImportError as error:
