@@ -501,7 +501,6 @@ impl WmsState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn retarget_putaway(
         &mut self,
         world: &CompiledWorld,
@@ -560,6 +559,7 @@ impl WmsState {
         Some(chosen)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_submit(
         &mut self,
         world: &CompiledWorld,
