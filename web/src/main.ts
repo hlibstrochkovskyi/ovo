@@ -131,6 +131,12 @@ const panel = new Panel(world, {
     canvas.classList.toggle("aiming", size !== null);
     if (!size) obstacles.aim(null, [1, 1]);
   },
+  refreshObstacles: async () => {
+    const active = await api.obstacles().catch(() => null);
+    if (!active) return;
+    obstacles.show(active);
+    panel.showObstacles(active);
+  },
 });
 
 function select(id: number | null) {

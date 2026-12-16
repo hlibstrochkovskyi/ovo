@@ -47,8 +47,9 @@ export class Obstacles {
     for (const child of [...this.group.children]) {
       if (child === this.ghost) continue;
       this.group.remove(child);
-      const mesh = child as THREE.Mesh;
-      (mesh.material as THREE.Material).dispose();
+      const material = (child as THREE.Mesh).material as THREE.MeshLambertMaterial;
+      material.map?.dispose();
+      material.dispose();
     }
     for (const o of list) {
       const material = this.texture.clone();

@@ -24,6 +24,8 @@ const REASONS: Record<number, string> = {
   502: "Charger assigned",
   503: "Re-slotted around a closure",
   504: "Job released: pickup cut off",
+  505: "Job handed off: long breakdown",
+  506: "Trip cancelled: charger or parking cut off",
   208: "Collision with obstacle",
 };
 
@@ -68,6 +70,7 @@ export interface PanelActions {
   toggleLidar: () => boolean;
   focus: () => void;
   armObstacle: (size: [number, number] | null) => void;
+  refreshObstacles: () => void;
 }
 
 const OBSTACLE_SIZES: Record<string, [number, number]> = {
@@ -187,6 +190,7 @@ export class Panel {
     const duration_ticks = seconds > 0 ? Math.max(1, Math.round(seconds / this.tickSeconds())) : null;
     this.arm(false);
     if (await this.control({ action: "place_obstacle", center: [x, y], size, yaw: 0, duration_ticks })) {
+      this.actions.refreshObstacles();
       this.toast("Obstacle placed — traffic is rerouting");
     }
   }
@@ -194,16 +198,30 @@ export class Panel {
   showObstacles(list: Obstacle[]) {
     const tick = this.status?.kpi.tick ?? 0;
     const dt = this.tickSeconds();
-    el("obstacle-list").innerHTML = list.length
-      ? list
-          .map((o) => {
-            const left = o.until_tick == null ? "until cleared" : clock(Math.max(0, o.until_tick - tick) * dt);
-            return `<li><span>#${o.id} · ${o.size[0].toFixed(1)}×${o.size[1].toFixed(1)} m</span><small>${left}</small><button data-obstacle="${o.id}">Clear</button></li>`;
-          })
-          .join("")
-      : `<li class="muted">No obstacles</li>`;
-    for (const button of el("obstacle-list").querySelectorAll<HTMLButtonElement>("button[data-obstacle]")) {
-      button.onclick = () => this.control({ action: "clear_obstacle", obstacle_id: Number(button.dataset.obstacle) });
+    const root = el("obstacle-list");
+    const ids = new Set(list.map((o) => String(o.id)));
+    for (const item of [...root.children] as HTMLElement[]) {
+      if (!ids.has(item.dataset.obstacle ?? "")) item.remove();
+    }
+    for (const o of list) {
+      let item = root.querySelector<HTMLLIElement>(`li[data-obstacle="${o.id}"]`);
+      if (!item) {
+        item = document.createElement("li");
+        item.dataset.obstacle = String(o.id);
+        item.innerHTML = `<span>#${o.id} · ${o.size[0].toFixed(1)}×${o.size[1].toFixed(1)} m</span><small></small><button>Clear</button>`;
+        item.querySelector("button")!.onclick = async () => {
+          if (await this.control({ action: "clear_obstacle", obstacle_id: o.id })) this.actions.refreshObstacles();
+        };
+        root.append(item);
+      }
+      item.querySelector("small")!.textContent =
+        o.until_tick == null ? "until cleared" : clock(Math.max(0, o.until_tick - tick) * dt);
+    }
+    if (!list.length) {
+      const empty = document.createElement("li");
+      empty.className = "muted";
+      empty.textContent = "No obstacles";
+      root.append(empty);
     }
   }
 
