@@ -34,7 +34,7 @@ fn main() {
     let report_every = end / 8;
     while sim.engine.tick < end {
         sim.step();
-        if sim.engine.tick % report_every == 0 {
+        if sim.engine.tick.is_multiple_of(report_every) {
             let k = KpiSnapshot::collect(&sim);
             let s = sim.shift.as_ref().unwrap().stats;
             eprintln!(
