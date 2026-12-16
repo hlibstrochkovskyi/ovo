@@ -31,6 +31,7 @@ fn next_service_tick(engine: &SimEngine, di: usize) -> u64 {
 }
 
 const PARKING_TOLERANCE_M: f32 = 0.1;
+const LONG_FAULT_S: f32 = 60.0;
 
 pub struct WarehouseSimulation {
     pub engine: SimEngine,
@@ -530,6 +531,24 @@ impl WarehouseSimulation {
             if self.engine.forklifts.is_faulted(i, tick) {
                 if self.engine.forklifts.v_rear[i] == 0.0 && self.traffic.routes[i].is_some() {
                     self.release_route_keep_footprint(i);
+                }
+                let remaining_s = self.engine.forklifts.fault_until_tick[i].saturating_sub(tick)
+                    as f32
+                    * self.engine.config.dt;
+                if remaining_s > LONG_FAULT_S
+                    && self.engine.forklifts.dock_phase[i] == DockPhase::Transit
+                    && !self.engine.forklifts.carried_pallet[i].is_valid()
+                    && let Some(released) = self.wms.unassign_task(fid)
+                {
+                    self.engine.forklifts.target_slot[i] = ovo_schema::ids::SlotId::INVALID;
+                    self.engine.traces.push(DecisionTrace::simple(
+                        tick,
+                        fid,
+                        DecisionLayer::WmsDispatch,
+                        TraceSeverity::Yield,
+                        reason::TASK_RELEASED,
+                        released.0,
+                    ));
                 }
                 continue;
             }

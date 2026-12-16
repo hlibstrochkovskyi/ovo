@@ -178,3 +178,79 @@ fn connected_truck_charges_but_does_not_depart_until_repaired() {
     assert!(!sim.engine.forklifts.connected_charger[0].is_valid());
     assert_eq!(sim.engine.total_collisions, 0);
 }
+
+#[test]
+fn a_long_breakdown_hands_an_unstarted_job_to_another_forklift() {
+    use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
+    use ovo_sim::wms::{CommandAck, TaskStatus};
+    let cfg = MegaWarehouseConfig {
+        width_m: 80.0,
+        depth_m: 55.0,
+        aisle_width_m: 4.1,
+        levels: 3,
+        forklift_count: 3,
+        inbound_docks: 3,
+        outbound_docks: 3,
+        charger_count: 6,
+        include_pillars: false,
+        ..MegaWarehouseConfig::default()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    let mut sim = WarehouseSimulation::new(world.clone(), Default::default());
+    let CommandAck::Accepted(tid) = sim.submit_command(&WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 1,
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-01".into(),
+        pallet_spec_id: world.pallets[0].id.clone(),
+        target_address: None,
+    }) else {
+        panic!("putaway rejected")
+    };
+    while sim.wms.tasks[tid.index()].status != TaskStatus::Assigned {
+        sim.step();
+    }
+    let first = sim.wms.tasks[tid.index()].assigned_forklift;
+    sim.fault_forklift(first, 20_000).unwrap();
+    for _ in 0..12_000 {
+        sim.step();
+        if sim.wms.completed_putaways == 1 {
+            break;
+        }
+    }
+    assert_eq!(sim.wms.completed_putaways, 1);
+    assert!(
+        sim.engine
+            .forklifts
+            .is_faulted(first.index(), sim.engine.tick)
+    );
+    assert_ne!(sim.wms.tasks[tid.index()].assigned_forklift, first);
+    assert_eq!(sim.engine.total_collisions, 0);
+
+    let mut short = WarehouseSimulation::new(world.clone(), Default::default());
+    let CommandAck::Accepted(tid) = short.submit_command(&WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 1,
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-01".into(),
+        pallet_spec_id: world.pallets[0].id.clone(),
+        target_address: None,
+    }) else {
+        panic!("putaway rejected")
+    };
+    while short.wms.tasks[tid.index()].status != TaskStatus::Assigned {
+        short.step();
+    }
+    let keeper = short.wms.tasks[tid.index()].assigned_forklift;
+    short.fault_forklift(keeper, 400).unwrap();
+    for _ in 0..12_000 {
+        short.step();
+        if short.wms.completed_putaways == 1 {
+            break;
+        }
+    }
+    assert_eq!(short.wms.completed_putaways, 1);
+    assert_eq!(short.wms.tasks[tid.index()].assigned_forklift, keeper);
+}
