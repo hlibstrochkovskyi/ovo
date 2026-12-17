@@ -70,7 +70,36 @@ export interface Kpi {
   free_rack_slots: number;
 }
 
+export interface ShiftPlan {
+  hours: number;
+  start_hour: number;
+  inbound_per_hour: number;
+  outbound_per_hour: number;
+  initial_fill: number;
+  skus: number;
+  seed: number;
+}
+
+export interface ShiftReport {
+  plan: ShiftPlan;
+  start_tick: number;
+  end_tick: number;
+  stopped: boolean;
+  seeded_pallets: number;
+  stats: {
+    inbound_requested: number;
+    outbound_requested: number;
+    inbound_rejected: number;
+    outbound_rejected: number;
+    outbound_without_stock: number;
+  };
+}
+
 export interface Status {
+  // Servers predating physical shift controls omit these fields.
+  shift?: ShiftReport | null;
+  can_seed_inventory?: boolean;
+  tick_seconds?: number;
   running: boolean;
   speed: number;
   pilot: string;
@@ -144,7 +173,26 @@ export interface Obstacle {
   until_tick: number | null;
 }
 
+export interface InboundDock {
+  dock_id: string;
+  waiting: number;
+  capacity: number;
+  active_commands: number[];
+  oldest_wait_ticks: number;
+  completed: number;
+}
+
+export interface OutboundDock {
+  dock_id: string;
+  reserved: number;
+  awaiting_shipment: number;
+  completed: number;
+  blocked: boolean;
+}
+
 export const api = {
+  inboundDocks: () => fetch("/api/sim/inbound").then(r => json<InboundDock[]>(r)),
+  outboundDocks: () => fetch("/api/sim/outbound").then(r => json<OutboundDock[]>(r)),
   obstacles: () => fetch("/api/sim/obstacles").then((r) => json<Obstacle[]>(r)),
   world: () => fetch("/api/world").then((r) => json<World>(r)),
   status: () => fetch("/api/sim/status").then((r) => json<Status>(r)),

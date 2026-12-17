@@ -1,4 +1,5 @@
 import { api, type Obstacle, type Status, type Telemetry, type Trace, type World } from "./api";
+import { ShiftControls } from "./shift";
 import { FLAGS } from "./fleet";
 
 const REASONS: Record<number, string> = {
@@ -87,17 +88,21 @@ export class Panel {
   private nextCommand = Date.now() % 1_000_000_000;
 
   private armed = false;
+  private dockRefresh = 0;
+  private readonly shifts: ShiftControls;
 
   constructor(private readonly world: World, private readonly actions: PanelActions) {
+    this.shifts = new ShiftControls(world, status => this.showStatus(status), message => this.toast(message));
     el("obstacle-drop").onclick = () => this.arm(!this.armed);
     el<HTMLSelectElement>("obstacle-size").onchange = () => this.armed && this.arm(true);
     addEventListener("keydown", (e) => e.key === "Escape" && this.arm(false));
     el("world-name").textContent = world.name;
-    el("fleet-size").textContent = `${world.forklift_archetypes.length} forklifts · ${world.slots.x.length} slots`;
+    const count = world.forklift_archetypes.length;
+    el("fleet-size").textContent = `${count} forklift${count === 1 ? "" : "s"} · ${world.slots.x.length} slots`;
     const speed = el<HTMLSelectElement>("speed");
     speed.innerHTML = SPEEDS.map((s) => `<option value="${s}">${s}×</option>`).join("");
     el("play").onclick = () => this.control({ action: this.status?.running ? "pause" : "resume" });
-    el("step").onclick = () => this.control({ action: "step", ticks: 20 });
+    el("step").onclick = () => this.control({ action: "step", ticks: Math.max(1, Math.round(1 / this.tickSeconds())) });
     speed.onchange = () => this.control({ action: "speed", ticks_per_step: Number(speed.value) });
     const timeline = el<HTMLInputElement>("timeline");
     timeline.oninput = () => {
@@ -140,11 +145,15 @@ export class Panel {
     };
     el("shield").onclick = () => this.control({ action: "set_shield", enabled: !this.status?.shield_enabled });
     for (const n of [6, 24]) el(`inbound-${n}`).onclick = () => this.inbound(n);
+    el("dock-details").ontoggle = () => this.refreshDocks();
     el("find").onsubmit = (e) => {
       e.preventDefault();
       const value = el<HTMLInputElement>("find-id").value.trim();
       const id = Number(value);
-      if (value !== "" && Number.isInteger(id) && id >= 0 && id < world.forklift_archetypes.length) actions.select(id);
+      if (value !== "" && Number.isInteger(id) && id >= 0 && id < world.forklift_archetypes.length) {
+        actions.select(id);
+        actions.focus();
+      }
     };
     const blocker = el<HTMLButtonElement>("agent-blocker");
     blocker.onclick = () => {
@@ -227,11 +236,13 @@ export class Panel {
 
   private tickSeconds() {
     const k = this.status?.kpi;
-    return k && k.tick > 0 ? k.sim_time_s / k.tick : 0.05;
+    return this.status?.tick_seconds ?? (k && k.tick > 0 ? k.sim_time_s / k.tick : 0.05);
   }
 
   showStatus(s: Status) {
     this.status = s;
+    this.shifts.show(s, clock);
+    this.refreshDocks();
     this.setOnline(true);
     const k = s.kpi;
     el("play").textContent = s.running ? "Pause" : "Run";
@@ -257,7 +268,7 @@ export class Panel {
       ["Active tasks", String(s.active_tasks), `${k.awaiting_shipment} to ship`],
       ["Loaded travel", `${(k.loaded_distance_ratio * 100).toFixed(0)}%`],
       ["Avg battery", `${(k.avg_soc * 100).toFixed(0)}%`, `${k.charging_agents} charging`],
-      ["Energy", `${(k.total_energy_wh / 1000).toFixed(1)} kWh`],
+      ["Energy", (k.total_energy_wh / 1000).toFixed(1), "kWh"],
       ["Shield", String(k.safety_shield_triggers), "interventions"],
       ["Deadlocks", String(k.deadlocks_broken), "broken"],
       ["Collisions", String(k.total_collisions), k.faulted_agents ? `${k.faulted_agents} faulted` : undefined],
@@ -303,6 +314,7 @@ export class Panel {
   showAgent(t: Telemetry | null, id: number | null) {
     const card = el("agent");
     card.hidden = id === null;
+    document.body.classList.toggle("inspecting", id !== null);
     this.showFaultControls(t);
     const blocker = el<HTMLButtonElement>("agent-blocker");
     const other = t?.stopped_by ?? t?.waiting_on;
@@ -356,30 +368,62 @@ export class Panel {
     }
   }
 
-  private async inbound(count: number) {
-    const docks = this.world.docks.filter((d) => d.kind === "inbound");
-    if (!docks.length) return this.toast("This layout has no inbound docks");
-    let accepted = 0;
-    for (let i = 0; i < count; i++) {
-      const command = {
-        type: "putaway",
-        command_id: ++this.nextCommand,
-        sku_id: 1 + (this.nextCommand % 500),
-        pallet_spec_id: this.world.pallet.id,
-        mass_kg: 450,
-        velocity_class: ["a", "b", "c"][this.nextCommand % 3],
-        source_dock_id: docks[i % docks.length].id,
-      };
-      let response: Response;
-      try {
-        response = await api.inbound(command);
-      } catch {
-        break;
-      }
-      if (response.ok) accepted++;
-      else if (response.status === 429) break;
+  private async refreshDocks() {
+    const generation = ++this.dockRefresh;
+    if (!el<HTMLDetailsElement>("dock-details").open) return;
+    const root = el("dock-content");
+    try {
+      const [incoming, outgoing] = await Promise.all([api.inboundDocks(), api.outboundDocks()]);
+      if (generation !== this.dockRefresh) return;
+      const table = (heading: string, rows: string[]) => rows.length
+        ? `<table><thead><tr>${heading.split("|").map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>` : "";
+      const dt = this.tickSeconds();
+      root.innerHTML = table("Inbound|Queue|Active|Oldest|Done", incoming.map(d =>
+        `<tr><th>${escape(d.dock_id)}</th><td>${d.waiting}</td><td>${d.active_commands.length}</td><td>${d.waiting ? clock(d.oldest_wait_ticks * dt) : "—"}</td><td>${d.completed}</td></tr>`
+      )) + table("Outbound|Reserved|Ready|Shipped", outgoing.map(d =>
+        `<tr><th>${escape(d.dock_id)}${d.blocked ? " <em>blocked</em>" : ""}</th><td>${d.reserved}</td><td>${d.awaiting_shipment}</td><td>${d.completed}</td></tr>`
+      )) || "No docks in this layout";
+    } catch {
+      if (generation === this.dockRefresh) root.textContent = "Dock data unavailable";
     }
-    this.toast(`${accepted} of ${count} inbound pallets queued`);
+  }
+
+  private async inbound(count: number) {
+    const buttons = [el<HTMLButtonElement>("inbound-6"), el<HTMLButtonElement>("inbound-24")];
+    for (const button of buttons) button.disabled = true;
+    let accepted = 0;
+    try {
+      const docks = await api.inboundDocks();
+      if (!docks.length) return this.toast("This layout has no inbound docks");
+      const load = (d: typeof docks[number]) => d.waiting + d.active_commands.length;
+      while (accepted < count) {
+        const dock = docks.filter(d => d.waiting < d.capacity).sort((a, b) => load(a) - load(b))[0];
+        if (!dock) break;
+        const response = await api.inbound({
+          type: "putaway",
+          command_id: ++this.nextCommand,
+          sku_id: 1 + (this.nextCommand % 500),
+          pallet_spec_id: this.world.pallet.id,
+          mass_kg: 450,
+          velocity_class: ["a", "b", "c"][this.nextCommand % 3],
+          source_dock_id: dock.dock_id,
+        });
+        if (response.status === 429) {
+          // Other clients may have filled the queue after the snapshot.
+          dock.waiting = dock.capacity;
+          continue;
+        }
+        if (!response.ok) throw new Error(await response.text());
+        dock.waiting++;
+        accepted++;
+      }
+      this.toast(`${accepted} of ${count} pallets queued${accepted < count ? " · docks full" : ""}`);
+    } catch (error) {
+      this.toast(`${accepted} confirmed · ${error instanceof Error ? error.message : "Request failed"}`);
+    } finally {
+      for (const button of buttons) button.disabled = false;
+      this.refreshDocks();
+    }
   }
 
   private toast(text: string) {

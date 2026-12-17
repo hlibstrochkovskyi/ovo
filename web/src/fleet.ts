@@ -1,44 +1,17 @@
 import * as THREE from "three";
 import { FRAME_BYTES, type Frames, type Vehicle, type World } from "./api";
+import { chassis, lift, ROOF, shadowMaterial, steeringWheelSet } from "./forklift";
+import { instances, Labels, place, upload, type Cargo } from "./model";
 
-export const FLAGS = {
-  charging: 1,
-  faulted: 2,
-  shield: 4,
-  collided: 8,
-  yielding: 16,
-  evacuating: 32,
-};
-
+export const FLAGS = { charging: 1, faulted: 2, shield: 4, collided: 8, yielding: 16, evacuating: 32 };
 const NO_PALLET = 0xffffffff;
-const FIELDS = 4;
-const GUARD_HEIGHT = 2.15;
-const box = new THREE.BoxGeometry(1, 1, 1);
-const matrix = new THREE.Matrix4();
-const local = new THREE.Matrix4();
-const base = new THREE.Matrix4();
-const size = new THREE.Vector3();
+const FIELDS = 6;
 const color = new THREE.Color();
-const part = new Float32Array(6);
-
-type Layout = (v: Vehicle, mast: number, out: Float32Array) => void;
-
-const PARTS: [number, Layout][] = [
-  [0xf2b705, (v, _, o) => o.set([(v.front_overhang_m - v.wheelbase_m - v.rear_overhang_m) / 2, 0, 0.6, v.front_overhang_m + v.wheelbase_m + v.rear_overhang_m, v.chassis_width_m, 0.95])],
-  [0x2b2f36, (v, _, o) => o.set([-(v.wheelbase_m + v.rear_overhang_m) + v.counterweight_length_m / 2, 0, 0.75, v.counterweight_length_m, v.counterweight_width_m, 1.3])],
-  [0x1f2329, (v, _, o) => o.set([-v.wheelbase_m * 0.45, 0, GUARD_HEIGHT, v.wheelbase_m * 0.9, v.chassis_width_m * 0.95, 0.06])],
-  [0x3a3f47, (v, _, o) => o.set([-v.wheelbase_m * 0.45, 0, GUARD_HEIGHT / 2 + 0.5, 0.06, v.chassis_width_m * 0.9, GUARD_HEIGHT - 1.0])],
-  [0x4b5563, (v, mast, o) => {
-    const h = Math.max(v.collapsed_mast_height_m, mast + 1.4);
-    o.set([v.front_overhang_m - 0.06, 0, h / 2, 0.12, v.fork_spacing_m + 0.2, h]);
-  }],
-  [0x374151, (v, mast, o) => o.set([v.front_overhang_m + 0.02, 0, mast + 0.35, 0.06, v.fork_spacing_m + 0.25, 0.6])],
-  [0x9ca3af, (v, mast, o) => o.set([v.front_overhang_m + v.fork_length_m / 2, v.fork_spacing_m / 2, mast + 0.025, v.fork_length_m, v.fork_width_m, 0.05])],
-  [0x9ca3af, (v, mast, o) => o.set([v.front_overhang_m + v.fork_length_m / 2, -v.fork_spacing_m / 2, mast + 0.025, v.fork_length_m, v.fork_width_m, 0.05])],
-];
+const base = new THREE.Matrix4(), mast = new THREE.Matrix4(), local = new THREE.Matrix4();
+const axis = new THREE.Vector3();
 
 function beaconColor(flags: number) {
-  if (flags & FLAGS.collided || flags & FLAGS.faulted) return 0xff3b30;
+  if (flags & (FLAGS.collided | FLAGS.faulted)) return 0xff3b30;
   if (flags & FLAGS.shield) return 0xffb020;
   if (flags & FLAGS.charging) return 0x22d3ee;
   if (flags & FLAGS.yielding) return 0xa78bfa;
@@ -46,52 +19,66 @@ function beaconColor(flags: number) {
   return 0x34d399;
 }
 
-function setLocal(o: Float32Array) {
-  local.makeTranslation(o[0], o[1], o[2]).scale(size.set(o[3], o[4], o[5]));
+function assembly(parent: THREE.Group, v: Vehicle, count: number, near: boolean) {
+  const part = (g: THREE.BufferGeometry, n = count) => instances(parent, g, n, undefined, true);
+  const { fixed, rails, carriage } = lift(v, near);
+  return {
+    body: part(chassis(v, near)), fixed: part(fixed), rails: part(rails), carriage: part(carriage),
+    wheels: near ? part(steeringWheelSet(v), 2 * count) : null,
+  };
 }
 
 export class Fleet {
   readonly group = new THREE.Group();
+  // Stable instance IDs for picking, independent of the two compact detail batches.
   readonly chassis: THREE.InstancedMesh;
   readonly count: number;
   readonly current: Float32Array;
   hasFrame = false;
   tick = 0;
-  private readonly meshes: THREE.InstancedMesh[];
+  private readonly models;
+  private readonly view = new THREE.Frustum();
+  private readonly bounds = new THREE.Sphere(new THREE.Vector3(), 3);
   private readonly pallet: THREE.InstancedMesh;
   private readonly beacon: THREE.InstancedMesh;
-  private readonly vehicles: Vehicle[];
+  private readonly shadow: THREE.InstancedMesh;
+  private readonly numbers: Labels;
+  private readonly meshes: THREE.InstancedMesh[];
   private prev: Float32Array;
   private next: Float32Array;
   private prevAt = 0;
   private nextAt = 0;
   private readonly flags: Uint16Array;
   private readonly carrying: Uint8Array;
+  private readonly detail: Uint8Array;
+  private needsDraw = false;
+  private interpolating = false;
 
-  constructor(private readonly world: World) {
-    this.count = world.forklift_archetypes.length;
-    this.vehicles = world.forklift_archetypes.map((a) => world.vehicles[a] ?? world.vehicles[0]);
-    const n = this.count;
-    const make = (hex: number) => {
-      const mesh = new THREE.InstancedMesh(box, new THREE.MeshLambertMaterial({ color: hex }), n);
-      mesh.frustumCulled = false;
-      this.group.add(mesh);
-      return mesh;
-    };
-    this.meshes = PARTS.map(([hex]) => make(hex));
-    this.chassis = this.meshes[0];
-    this.pallet = make(0xc9a26b);
-    this.beacon = make(0xffffff);
+  constructor(private readonly world: World, cargo: Cargo) {
+    const n = this.count = world.forklift_archetypes.length;
+    this.models = world.vehicles.map((v, index) => {
+      const count = world.forklift_archetypes.filter(i => i === index).length;
+      return [assembly(this.group, v, count, false), assembly(this.group, v, count, true)];
+    });
+    this.chassis = new THREE.InstancedMesh(new THREE.BoxGeometry(), new THREE.MeshBasicMaterial(), n);
+    this.pallet = instances(this.group, cargo.geometry, n, cargo.material, true);
+    this.shadow = instances(this.group, new THREE.PlaneGeometry(), 2 * n, shadowMaterial(), true);
+    this.beacon = instances(this.group, new THREE.CylinderGeometry(0.064, 0.074, 0.106, 10).rotateX(Math.PI / 2),
+      n, new THREE.MeshBasicMaterial(), true);
     this.beacon.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
+    this.meshes = this.group.children.slice() as THREE.InstancedMesh[];
+    this.numbers = new Labels(this.group, world.forklift_archetypes.map((_, i) => String(i).padStart(3, "0")), "#1c2b37", true);
+    this.group.visible = false;
     this.prev = new Float32Array(n * FIELDS);
     this.next = new Float32Array(n * FIELDS);
-    this.current = new Float32Array(n * FIELDS);
+    this.current = new Float32Array(n * 4);
     this.flags = new Uint16Array(n);
     this.carrying = new Uint8Array(n);
+    this.detail = new Uint8Array(n);
   }
 
   push(frames: Frames, now: number) {
-    if (this.hasFrame && frames.tick === this.tick) return;
+    let changed = !this.hasFrame;
     const rewound = this.hasFrame && frames.tick < this.tick;
     [this.prev, this.next] = [this.next, this.prev];
     this.prevAt = this.nextAt;
@@ -101,62 +88,118 @@ export class Fleet {
       const o = 16 + k * FRAME_BYTES;
       const i = frames.view.getUint16(o, true);
       if (i >= this.count) continue;
-      this.flags[i] = frames.view.getUint16(o + 2, true);
+      const flags = frames.view.getUint16(o + 2, true);
+      const load = frames.view.getUint32(o + 36, true) === NO_PALLET ? 0 : 1;
+      changed ||= flags !== this.flags[i] || load !== this.carrying[i];
+      this.flags[i] = flags;
+      this.carrying[i] = load;
       const f = i * FIELDS;
       this.next[f] = frames.view.getFloat32(o + 4, true);
       this.next[f + 1] = frames.view.getFloat32(o + 8, true);
       this.next[f + 2] = frames.view.getFloat32(o + 12, true);
       this.next[f + 3] = frames.view.getFloat32(o + 24, true);
-      this.carrying[i] = frames.view.getUint32(o + 36, true) === NO_PALLET ? 0 : 1;
+      this.next[f + 4] = frames.view.getFloat32(o + 20, true);
+      this.next[f + 5] = frames.view.getFloat32(o + 28, true) * Math.PI / 180;
+      for (let j = f; !changed && j < f + FIELDS; j++) changed = this.next[j] !== this.prev[j];
     }
-    if (!this.hasFrame || rewound) {
+    const snap = !this.hasFrame || rewound || now - this.prevAt > 250;
+    if (snap) {
       this.prev.set(this.next);
       this.prevAt = now - 1;
     }
-    this.hasFrame = true;
+    this.group.visible = this.hasFrame = true;
+    // A final sample finishes any in-flight motion. Further identical poses
+    // (including repeated paused frames) need no transforms or GPU uploads.
+    this.needsDraw ||= changed || this.interpolating;
+    this.interpolating = changed && !snap;
     this.tick = frames.tick;
   }
 
-  positionOf(i: number): [number, number] {
-    return [this.next[i * FIELDS], this.next[i * FIELDS + 1]];
+  focusOf(i: number) {
+    const f = i * FIELDS;
+    const v = this.world.vehicles[this.world.forklift_archetypes[i]];
+    const height = Math.max(v.collapsed_mast_height_m, this.next[f + 3] + this.world.pallet.height_m);
+    return new THREE.Vector3(this.next[f], this.next[f + 1], height / 2);
   }
 
-  update(now: number) {
-    if (!this.hasFrame) return;
+  update(now: number, camera: THREE.Camera, moved: boolean, viewportHeight: number) {
+    if (moved) this.view.setFromProjectionMatrix(local.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    if (!this.hasFrame || (!this.needsDraw && !moved)) return false;
     const span = Math.max(1, this.nextAt - this.prevAt);
     const a = Math.min(1, Math.max(0, (now - this.nextAt) / span));
+    const lerp = (j: number) => this.prev[j] + (this.next[j] - this.prev[j]) * a;
     const p = this.world.pallet;
+    const ortho = camera instanceof THREE.OrthographicCamera;
+    const height = ortho ? (camera.top - camera.bottom) / camera.zoom : 0;
+    const projectionScale = viewportHeight * camera.projectionMatrix.elements[5] / 2;
+    for (const mesh of this.meshes) mesh.count = 0;
     for (let i = 0; i < this.count; i++) {
-      const v = this.vehicles[i];
+      const type = this.world.forklift_archetypes[i];
+      const v = this.world.vehicles[type];
       const f = i * FIELDS;
-      let dyaw = this.next[f + 2] - this.prev[f + 2];
-      dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
-      const x = this.prev[f] + (this.next[f] - this.prev[f]) * a;
-      const y = this.prev[f + 1] + (this.next[f + 1] - this.prev[f + 1]) * a;
-      const yaw = this.prev[f + 2] + dyaw * a;
-      const mast = this.prev[f + 3] + (this.next[f + 3] - this.prev[f + 3]) * a;
-      this.current[f] = x;
-      this.current[f + 1] = y;
-      this.current[f + 2] = yaw;
-      this.current[f + 3] = mast;
-      base.makeRotationZ(yaw).setPosition(x, y, 0);
-      for (let k = 0; k < PARTS.length; k++) {
-        PARTS[k][1](v, mast, part);
-        setLocal(part);
-        this.meshes[k].setMatrixAt(i, matrix.multiplyMatrices(base, local));
+      const dyaw = this.next[f + 2] - this.prev[f + 2];
+      const x = lerp(f), y = lerp(f + 1), yaw = this.prev[f + 2] + Math.atan2(Math.sin(dyaw), Math.cos(dyaw)) * a;
+      const liftHeight = lerp(f + 3);
+      this.current[4 * i] = x;
+      this.current[4 * i + 1] = y;
+      this.current[4 * i + 2] = yaw;
+      this.current[4 * i + 3] = liftHeight;
+      const center = (v.front_overhang_m - v.wheelbase_m - v.rear_overhang_m) / 2;
+      const length = v.front_overhang_m + v.wheelbase_m + v.rear_overhang_m;
+      const c = Math.cos(yaw), s = Math.sin(yaw), axle = v.wheelbase_m;
+      this.chassis.setMatrixAt(i, local.makeRotationZ(yaw).setPosition(x + center * c, y + center * s, ROOF / 2)
+        .scale(axis.set(length, v.chassis_width_m, ROOF)));
+      const z = Math.max(v.collapsed_mast_height_m, liftHeight + p.height_m) / 2;
+      this.bounds.center.set(x, y, z);
+      this.bounds.radius = Math.hypot(length, z);
+      if (!this.view.intersectsSphere(this.bounds)) {
+        this.numbers.set(i, x, y, 0, 0, 0, 0);
+        continue;
       }
-      const s = this.carrying[i];
-      part.set([v.front_overhang_m + p.length_m / 2, 0, mast + 0.06 + p.height_m / 2, p.length_m * s, p.width_m * s, p.height_m * s]);
-      setLocal(part);
-      this.pallet.setMatrixAt(i, matrix.multiplyMatrices(base, local));
-      part.set([-v.wheelbase_m * 0.45, 0, GUARD_HEIGHT + 0.12, 0.22, 0.22, 0.16]);
-      setLocal(part);
-      this.beacon.setMatrixAt(i, matrix.multiplyMatrices(base, local));
+      const distance = ortho ? height : camera.position.distanceTo(this.bounds.center);
+      // Projected size keeps the same model legible across window sizes.
+      // Hysteresis avoids repeatedly swapping batches at a zoom threshold.
+      const pixels = length * projectionScale / (ortho ? 1 : distance);
+      const near = pixels > (this.detail[i] ? 54 : 64);
+      this.detail[i] = Number(near);
+      const truck = this.models[type][this.detail[i]];
+      base.makeRotationZ(yaw).setPosition(x, y, 0);
+      truck.body.setMatrixAt(truck.body.count++, base);
+      if (truck.wheels) {
+        const pivot = v.chassis_width_m / 2 - 0.132;
+        for (let sign = -1; sign <= 1; sign += 2) {
+          local.makeRotationZ(lerp(f + 4) + (sign < 0 ? Math.PI : 0)).setPosition(-axle, sign * pivot, 0);
+          local.multiply(mast.makeTranslation(0, -pivot, 0));
+          truck.wheels.setMatrixAt(truck.wheels.count++, local.premultiply(base));
+        }
+      }
+      // Positive tilt is forward (+X) from vertical (+Z).
+      mast.makeRotationY(lerp(f + 5)).setPosition(v.front_overhang_m, 0, 0).premultiply(base);
+      truck.fixed.setMatrixAt(truck.fixed.count++, mast);
+      const h = Math.max(v.collapsed_mast_height_m - 0.13, liftHeight + 1.08);
+      truck.rails.setMatrixAt(truck.rails.count++, local.makeScale(1, 1, h - 0.11).setPosition(0, 0, 0.11).premultiply(mast));
+      truck.carriage.setMatrixAt(truck.carriage.count++, local.makeTranslation(0, 0, liftHeight).premultiply(mast));
+      if (this.carrying[i]) {
+        local.makeScale(p.length_m, p.width_m, p.height_m).setPosition(p.length_m / 2, 0, liftHeight + p.height_m / 2);
+        this.pallet.setMatrixAt(this.pallet.count++, local.premultiply(mast));
+        if (liftHeight < 1.5) {
+          const spread = 1.34 + liftHeight * 0.31;
+          place(this.shadow, local.elements[12] + 0.08, local.elements[13] + 0.06, 0.015, yaw,
+            p.length_m * spread, p.width_m * spread);
+        }
+      }
+      place(this.shadow, x + center * c + 0.09, y + center * s + 0.06, 0.014, yaw, length * 1.38, v.chassis_width_m * 1.65);
+      const light = near ? 1 : Math.min(4, Math.max(1, distance / 24));
+      place(this.beacon, x - axle * 0.8 * c - 0.362 * s, y - axle * 0.8 * s + 0.362 * c,
+        ROOF + 0.166, yaw, light, light, light);
       this.beacon.setColorAt(i, color.setHex(beaconColor(this.flags[i])));
+      this.numbers.set(i, x - axle * 0.73 * c + 0.053 * s, y - axle * 0.73 * s - 0.053 * c,
+        ROOF + 0.084, yaw + Math.PI / 2, near ? 0.8 : 0, 0.44);
     }
-    for (const mesh of this.meshes) mesh.instanceMatrix.needsUpdate = true;
-    this.pallet.instanceMatrix.needsUpdate = true;
-    this.beacon.instanceMatrix.needsUpdate = true;
-    if (this.beacon.instanceColor) this.beacon.instanceColor.needsUpdate = true;
+    this.numbers.upload();
+    for (const mesh of this.meshes) upload(mesh);
+    this.beacon.instanceColor!.needsUpdate = true;
+    this.needsDraw = this.interpolating && a < 1;
+    return true;
   }
 }
