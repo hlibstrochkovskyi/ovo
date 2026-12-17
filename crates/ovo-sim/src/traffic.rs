@@ -43,6 +43,23 @@ pub struct RoutePlan {
 }
 
 impl RoutePlan {
+    pub fn needs_exit(&self, graph: &TopologyGraph) -> bool {
+        if self.base_len >= self.nodes.len() {
+            return false;
+        }
+        if self.base_len <= self.cursor + 2 {
+            return true;
+        }
+        if self.base_len > self.cursor + 3 {
+            return false;
+        }
+        let entry = self.nodes[self.cursor + 1];
+        let exit = self.nodes[self.cursor + 2];
+        let node = &graph.nodes[entry.index()];
+        let junction = node.kind == NodeKind::AisleGate || graph.outgoing(entry).len() > 2;
+        junction && node.pos.distance_sq(graph.nodes[exit.index()].pos) < 3.0 * 3.0
+    }
+
     #[inline]
     pub fn is_finished(&self) -> bool {
         self.cursor + 1 >= self.nodes.len()
@@ -955,7 +972,20 @@ impl TrafficCoordinator {
                 };
 
                 let arrive_v = earliest_depart + trav_s;
-                let score_v = arrive_v + (g - ready) + transit_pen + cong_pen;
+                let pressure = if access == RouteAccess::Scheduled && ready < start_time_s + 20.0 {
+                    self.lock_blocker(agent, e.conflict_group)
+                        .or_else(|| self.lock_blocker(agent, graph.nodes[v.index()].conflict_group))
+                        .map_or(0.0, |(holder, _)| {
+                            if self.waiting_on[holder.index()].is_valid() {
+                                8.0
+                            } else {
+                                2.0
+                            }
+                        })
+                } else {
+                    0.0
+                };
+                let score_v = arrive_v + (g - ready) + transit_pen + cong_pen + pressure;
                 let vi = v.index();
                 let prev_best = if self.scratch.node_stamps[vi] == stamp {
                     self.scratch.best_g[vi]
@@ -1169,7 +1199,7 @@ impl TrafficCoordinator {
         agent: ForkliftId,
         plan: &mut RoutePlan,
     ) {
-        let max_base = (plan.cursor + 1 + self.base_horizon_nodes.max(2)).min(plan.nodes.len());
+        let max_base = (plan.cursor + 1 + self.base_horizon_nodes.max(3)).min(plan.nodes.len());
         self.stop_waiting(agent);
         while plan.base_len < max_base {
             if plan
@@ -1202,7 +1232,7 @@ impl TrafficCoordinator {
             self.take_lock(agent, node_group);
             plan.base_len += 1;
         }
-        if plan.base_len > plan.cursor + 2 || plan.base_len >= plan.nodes.len() {
+        if !plan.needs_exit(graph) {
             self.stop_waiting(agent);
         }
     }

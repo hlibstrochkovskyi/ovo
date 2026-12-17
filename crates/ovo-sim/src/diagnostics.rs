@@ -16,10 +16,12 @@ pub enum WaitCause {
     ClosedRoad,
     Schedule,
     NoRoute,
+    SafetyShield,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct AgentTime {
+    pub shield_ticks: u64,
     pub cause: Option<WaitCause>,
     pub blocker: Option<u32>,
     pub current_wait_ticks: u64,
@@ -32,9 +34,17 @@ pub struct AgentTime {
     pub docking_ticks: u64,
 }
 
+#[derive(Default, Copy, Clone, Debug, Serialize)]
+pub struct CellTime {
+    pub waiting: u64,
+    pub moving: u64,
+    pub idle: u64,
+    pub shield: u64,
+}
+
 pub struct Diagnostics {
     pub agents: Vec<AgentTime>,
-    pub cells: FxHashMap<(i32, i32), u64>,
+    pub cells: FxHashMap<(i32, i32), CellTime>,
     pub picks: Vec<u32>,
     pub retrieval_height_m: f64,
     pub retrieval_count: u64,
@@ -56,6 +66,16 @@ impl Diagnostics {
         let tick = engine.tick.saturating_sub(1);
         let now = tick as f32 * engine.config.dt;
         for (i, stats) in self.agents.iter_mut().enumerate() {
+            let key = (
+                (fleet.x[i] / CELL_METRES).floor() as i32,
+                (fleet.y[i] / CELL_METRES).floor() as i32,
+            );
+            let cell = self.cells.entry(key).or_default();
+            let shield = fleet.status_flags[i] & status_flags::SHIELD_ACTIVE != 0;
+            if shield {
+                stats.shield_ticks += 1;
+                cell.shield += 1;
+            }
             stats.cause = None;
             stats.blocker = None;
             if fleet.fault_until_tick[i] > tick {
@@ -64,11 +84,15 @@ impl Diagnostics {
                 stats.charging_ticks += 1;
             } else if fleet.v_rear[i].abs() >= 0.05 {
                 stats.moving_ticks += 1;
+                cell.moving += 1;
             } else if !wms.active_task_by_forklift[i].is_valid() {
                 stats.idle_ticks += 1;
+                cell.idle += 1;
             } else if let Some(other) = engine.stopped_by(i) {
                 stats.cause = Some(WaitCause::Headway);
                 stats.blocker = Some(other.0);
+            } else if shield {
+                stats.cause = Some(WaitCause::SafetyShield);
             } else if fleet.dock_phase[i] != DockPhase::Transit {
                 stats.docking_ticks += 1;
             } else if let Some(plan) = &traffic.routes[i] {
@@ -76,8 +100,7 @@ impl Diagnostics {
                 if holder.is_valid() {
                     stats.cause = Some(WaitCause::Reservation);
                     stats.blocker = Some(holder.0);
-                } else if plan.base_len < plan.nodes.len()
-                    && plan.base_len <= plan.cursor + 2
+                } else if plan.needs_exit(&engine.world.topology)
                     && plan
                         .edges
                         .get(plan.base_len - 1)
@@ -92,6 +115,7 @@ impl Diagnostics {
                     stats.cause = Some(WaitCause::Schedule);
                 } else {
                     stats.idle_ticks += 1;
+                    cell.idle += 1;
                 }
             } else {
                 stats.cause = Some(WaitCause::NoRoute);
@@ -100,11 +124,7 @@ impl Diagnostics {
                 stats.wait_ticks += 1;
                 stats.current_wait_ticks += 1;
                 stats.longest_wait_ticks = stats.longest_wait_ticks.max(stats.current_wait_ticks);
-                let key = (
-                    (fleet.x[i] / CELL_METRES).floor() as i32,
-                    (fleet.y[i] / CELL_METRES).floor() as i32,
-                );
-                *self.cells.entry(key).or_default() += 1;
+                cell.waiting += 1;
             } else {
                 stats.current_wait_ticks = 0;
             }

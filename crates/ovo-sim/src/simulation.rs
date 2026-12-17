@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 pub mod inbound;
 pub mod outbound;
+mod recovery;
 
 fn next_service_tick(engine: &SimEngine, di: usize) -> u64 {
     let rate = engine.world.docks[di].throughput_pallets_per_hr;
@@ -167,10 +168,13 @@ impl DispatchAccess {
         let src = task.source_slot.index();
         let dock = slots.dock_id[src];
         if task.kind != TaskKind::Putaway || !inbound.contains(dock, task.id) {
-            return self.pickup_aisles.get(slots.aisle_id[src].index()) != Some(&true);
+            let aisle = slots.aisle_id[src].index();
+            return self.pickup_aisles.get(aisle) != Some(&true)
+                && self.putaway_aisles.get(aisle) != Some(&true);
         }
         let target_aisle = slots.aisle_id[task.target_slot.index()];
         !self.pickup_docks[dock.index()]
+            && self.pickup_aisles.get(target_aisle.index()) != Some(&true)
             && self.putaway_aisles.get(target_aisle.index()) != Some(&true)
     }
 }
@@ -185,6 +189,7 @@ pub struct WarehouseSimulation {
     inbound: inbound::Inbound,
     outbound: Vec<outbound::Outbox>,
     awaiting_shipment: usize,
+    recovery: Vec<recovery::Recovery>,
     cmd_scratch: Vec<ControlCmd>,
     hold_until_s: Vec<f32>,
     slot_scratch: Vec<SlotCandidateFeatures>,
@@ -192,6 +197,7 @@ pub struct WarehouseSimulation {
     dispatch_access: DispatchAccess,
     reach: ReachCache,
     next_obstacle_id: u32,
+    next_opportunity_charge_s: f32,
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub shift: Option<crate::shift::ShiftDriver>,
 }
@@ -216,6 +222,7 @@ impl WarehouseSimulation {
             dispatcher: Box::new(HeuristicDispatcher),
             slotter: Box::new(AbcCongestionSlotter),
             pilot: Box::new(DeterministicPilot),
+            recovery: vec![recovery::Recovery::default(); n],
             cmd_scratch: vec![ControlCmd::default(); n],
             hold_until_s: vec![0.0; n],
             slot_scratch: Vec::with_capacity(64),
@@ -227,6 +234,7 @@ impl WarehouseSimulation {
             },
             reach: ReachCache::default(),
             next_obstacle_id: 1,
+            next_opportunity_charge_s: 0.0,
             diagnostics: crate::diagnostics::Diagnostics::new(&world),
             shift: None,
         };
@@ -711,7 +719,10 @@ impl WarehouseSimulation {
             let agent = ForkliftId::new(i as u32);
             let charging =
                 self.engine.forklifts.status_flags[blocker.index()] & status_flags::CHARGING != 0;
+            let wait_s =
+                self.diagnostics.agents[i].current_wait_ticks as f32 * self.engine.config.dt;
             if (charging
+                || (wait_s >= 5.0 && self.traffic.waiting_on[blocker.index()].is_valid())
                 || self
                     .engine
                     .forklifts
@@ -812,6 +823,20 @@ impl WarehouseSimulation {
                     &mut |goal, point| check.open(goal, point),
                     &mut self.dispatch_scratch,
                 );
+                if soc > self.wms.mandatory_charge_soc
+                    && (now_s < self.next_opportunity_charge_s
+                        || self.wms.charger_reserved_by.len() > 2
+                            && self
+                                .wms
+                                .charger_reserved_by
+                                .iter()
+                                .filter(|id| !id.is_valid())
+                                .take(2)
+                                .count()
+                                < 2)
+                {
+                    self.dispatch_scratch.retain(|c| !c.is_charger);
+                }
                 let dec = self.dispatcher.select_action(
                     &self.engine.world,
                     &self.wms,
@@ -850,6 +875,8 @@ impl WarehouseSimulation {
                     }
                     DispatchAction::AssignCharger(cid) => {
                         if self.wms.assign_charger(fid, cid, tick).is_some() {
+                            self.next_opportunity_charge_s =
+                                now_s + self.wms.opportunity_interval_s;
                             let goal = self.engine.world.chargers[cid.index()].approach_node;
                             self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
                             self.plan_route_for(i, goal, now_s, spec.max_speed_empty_mps, 2.0);
@@ -922,7 +949,7 @@ impl WarehouseSimulation {
                     self.traffic.routes[i] = None;
                     continue;
                 }
-                if plan.base_len < plan.nodes.len() && plan.base_len <= plan.cursor + 2 {
+                if plan.needs_exit(&self.engine.world.topology) {
                     let mut p = self.traffic.routes[i].take().unwrap();
                     self.traffic
                         .extend_base_locks(&self.engine.world.topology, fid, &mut p);
@@ -1176,7 +1203,7 @@ impl WarehouseSimulation {
             if task.is_some()
                 && view.forklifts.dock_phase[i] == DockPhase::Transit
                 && routes[i].as_ref().is_none_or(|r| {
-                    (r.base_len < r.nodes.len() && r.base_len <= r.cursor + 2)
+                    r.needs_exit(&view.world.topology)
                         || r.departure_times_s
                             .get(r.cursor)
                             .is_some_and(|&t| now_s < t)
@@ -1195,6 +1222,33 @@ impl WarehouseSimulation {
         } else {
             for (i, cmd) in self.cmd_scratch.iter_mut().enumerate() {
                 compute(i, cmd);
+            }
+        }
+        for (i, recovery) in self.recovery.iter_mut().enumerate() {
+            let Some(route) = routes[i].as_ref().filter(|r| {
+                wms.active_task_by_forklift[i].is_valid()
+                    && view.forklifts.dock_phase[i] == DockPhase::Transit
+                    && view.forklifts.status_flags[i] & status_flags::CHARGING == 0
+                    && !view.forklifts.is_faulted(i, self.engine.tick)
+                    && self.engine.config.shield.enabled
+                    && self.engine.stopped_by(i).is_none()
+                    && !r.needs_exit(&view.world.topology)
+                    && r.departure_times_s
+                        .get(r.cursor)
+                        .is_some_and(|&departure| departure <= now_s)
+            }) else {
+                recovery.clear();
+                continue;
+            };
+            if recovery.guide(view, i, route, now_s, dt, &mut self.cmd_scratch[i]) {
+                self.engine.traces.push(DecisionTrace::simple(
+                    self.engine.tick,
+                    ForkliftId::new(i as u32),
+                    DecisionLayer::MotionPilot,
+                    TraceSeverity::Info,
+                    reason::LOCAL_RECOVERY,
+                    route.edges[route.cursor].0,
+                ));
             }
         }
     }

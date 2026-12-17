@@ -77,7 +77,11 @@ fn a_shift_generates_seeded_mixed_demand_and_stops_on_time() {
         assert!(a.longest_wait_ticks <= a.wait_ticks);
     }
     assert_eq!(
-        sim.diagnostics.cells.values().sum::<u64>(),
+        sim.diagnostics
+            .cells
+            .values()
+            .map(|c| c.waiting)
+            .sum::<u64>(),
         sim.diagnostics
             .agents
             .iter()
@@ -207,4 +211,35 @@ fn shift_duration_does_not_round_whole_minutes_up_by_one_tick() {
         );
     }
     assert_eq!(plan(1.025 / 3600.0).duration_ticks(0.05), Ok(21));
+}
+
+#[test]
+fn charging_departures_are_staggered_but_critical_batteries_take_priority() {
+    let mut sim = warehouse(false);
+    let fleet = &mut sim.engine.forklifts;
+    for i in 0..fleet.len() {
+        let v = &sim.engine.world.vehicles[fleet.archetype_idx[i] as usize];
+        fleet.battery_wh[i] = f64::from(v.battery_capacity_wh) * if i == 3 { 0.15 } else { 0.4 };
+    }
+    sim.step();
+    let reserved: Vec<_> = sim
+        .wms
+        .charger_reserved_by
+        .iter()
+        .filter(|id| id.is_valid())
+        .map(|id| id.0)
+        .collect();
+    assert_eq!(reserved.len(), 2);
+    assert!(reserved.contains(&0) && reserved.contains(&3));
+    for _ in 0..240 {
+        sim.step();
+    }
+    assert!(
+        sim.wms
+            .charger_reserved_by
+            .iter()
+            .filter(|id| id.is_valid())
+            .count()
+            >= 3
+    );
 }
