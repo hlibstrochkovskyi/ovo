@@ -49,6 +49,15 @@ export interface World {
 }
 
 export interface Kpi {
+  traffic_wait_s: number;
+  longest_wait_s: number;
+  waiting_agents: number;
+  charging_s: number;
+  reservations_yielded: number;
+  routes_revoked: number;
+  putaways_per_hour: number;
+  avg_retrieval_height_m: number;
+  energy_per_transfer_wh: number;
   tick: number;
   sim_time_s: number;
   completed_orders: number;
@@ -119,7 +128,18 @@ export interface Trace {
   candidates: { label_id: number; score: number; factor_a: number; factor_b: number }[];
 }
 
+export interface Times {
+  current_wait_ticks: number;
+  wait_ticks: number;
+  moving_ticks: number;
+  charging_ticks: number;
+  cause: string | null;
+  blocker: number | null;
+}
 export interface Telemetry {
+  time?: Times;
+  sweep?: Vec2[][];
+  waiting_group?: number | null;
   forklift_id: number;
   tick: number;
   v_front: number;

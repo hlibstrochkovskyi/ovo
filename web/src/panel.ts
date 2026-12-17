@@ -21,6 +21,7 @@ const REASONS: Record<number, string> = {
   400: "Waiting for corridor lock",
   401: "Route revoked",
   402: "Reservation yielded",
+  403: "Local recovery · Hybrid A*",
   500: "Task assigned",
   501: "Slot selected",
   502: "Charger assigned",
@@ -61,7 +62,12 @@ function traceRow(t: Trace, hasBlockerIds: boolean) {
     : t.reason_code === 203 ? ` #${t.chosen_id}` : "";
   const candidates = t.candidates
     .slice(0, t.candidate_count)
-    .map((c) => `<span>#${c.label_id} ${c.score.toFixed(2)}</span>`)
+    .map((c) => {
+      const detail = t.layer === "WmsSlotting"
+        ? `${c.factor_a.toFixed(1)} m to outbound · height ${c.factor_b.toFixed(1)} m`
+        : `${c.factor_a.toFixed(1)} m away · urgency ${c.factor_b.toFixed(2)}`;
+      return `<span title="${detail}">#${c.label_id} ${c.score.toFixed(2)}</span>`;
+    })
     .join("");
   return `<li class="sev-${t.severity.toLowerCase()}"><b>${t.tick}</b><span>${escape(name + other)}</span>${candidates ? `<div class="cands">${candidates}</div>` : ""}</li>`;
 }
@@ -346,6 +352,7 @@ export class Panel {
     el("agent-body").innerHTML = `
       <dl>
         <dt>Task</dt><dd>${task}</dd>
+        ${t.time ? `<dt>Waiting</dt><dd>${(t.time.wait_ticks * (t.tick_seconds ?? 0.05)).toFixed(1)} s total${t.time.cause ? `<br>${escape(words(t.time.cause))} · ${(t.time.current_wait_ticks * (t.tick_seconds ?? 0.05)).toFixed(1)} s` : ""}${t.waiting_group != null ? ` · group #${t.waiting_group}` : ""}</dd>` : ""}
         <dt>Phase</dt><dd>${words(t.dock_phase)}</dd>
         <dt>Pilot</dt><dd>${PILOTS[t.pilot] ?? escape(t.pilot)}</dd>
         <dt>Speed</dt><dd>${t.v_front.toFixed(2)} m/s · steer ${((t.steer * 180) / Math.PI).toFixed(0)}°</dd>

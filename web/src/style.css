@@ -206,3 +206,31 @@ button.primary.on::before { width: 3px; height: 10px; border: solid currentColor
 #dock-content tbody { color: var(--text); }
 #dock-content em { color: var(--warn); font-style: normal; }
 #inbound-6:disabled, #inbound-24:disabled { opacity: 0.6; cursor: wait; }
+
+.tabs:not([hidden]) { display:flex; background:var(--bg); position:sticky; top:0; z-index:2; border-bottom:1px solid var(--line); padding-inline:15px; gap:20px; }
+.tabs button { border:0; border-bottom:2px solid transparent; border-radius:0; padding:11px 1px 9px; color:var(--muted); background:transparent; }
+.tabs button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); }
+#analysis { color:var(--muted); font-size:12px; }
+#analysis h3, #analysis select { color:var(--text); margin:0; }
+#analysis a { color:var(--accent); text-decoration:none; }
+#analysis a:hover { text-decoration:underline; }
+#analysis small { font-size:11px; }
+#layer-key, .sweep-label { display:flex; align-items:center; gap:6px; min-height:18px; font-size:11px; }
+#layer-key i { width:13px; height:3px; border-radius:2px; }
+#layer-key span { flex:1; height:7px; border-radius:2px; }
+.confirmed { background:#1ec6aa; }
+.planned { background:#56a3e6; }
+.denied { background:#f86956; }
+.sweep-label input { margin:0; accent-color:var(--accent); }
+#trend { padding:8px 10px 6px; background:#141e2a; border:1px solid var(--line); border-radius:5px; font-size:11px; }
+#trend b { color:var(--accent); }
+#trend svg { width:100%; display:block; margin-block:2px; }
+#blockers { display:grid; gap:4px; }
+#blockers button { font-size:11px; text-align:left; padding-inline:8px; }
+#blockers b { color:var(--warn); white-space:nowrap; }
+.dist { display:flex; gap:3px; align-items:flex-end; min-height:68px; }
+.dist div { flex:1; text-align:center; font-size:10px; white-space:nowrap; }
+.dist b { display:block; font-size:11px; color:var(--text); font-weight:500; }
+.dist i { display:block; background:#65b5e3; min-height:1px; border-radius:2px 2px 0 0; margin:3px 1px; }
+#battery-dist i { background:#50bc9c; }
+#zone-stats span { max-width:42%; overflow-wrap:anywhere; color:var(--text); }

@@ -691,3 +691,47 @@ async fn physical_shift_records_demand_rewinds_and_preserves_pending_work() {
         end
     );
 }
+
+#[tokio::test]
+async fn analytics_rewind_with_the_physical_state_and_export_numeric_samples() {
+    let state = AppState::new(&driving_school_spec(4.2), SimConfig::default()).unwrap();
+    let app = build_router(state);
+    let ok = StatusCode::OK;
+    let url = "/api/sim/analysis";
+    call(&app, CONTROL, json!({"action":"step","ticks":450}), ok).await;
+    let before = call(&app, url, Value::Null, ok).await;
+    assert_eq!(before["history"].as_array().unwrap().len(), 4);
+    assert_eq!(before["history"][3]["tick"], 450);
+    assert_eq!(before["agents"][0]["idle_ticks"], 450);
+    call(&app, CONTROL, json!({"action":"seek","tick":1}), ok).await;
+    let early = call(&app, url, Value::Null, ok).await;
+    assert_eq!(early["history"].as_array().unwrap().len(), 2);
+    assert_eq!(early["agents"][0]["idle_ticks"], 1);
+    call(&app, CONTROL, json!({"action":"seek","tick":450}), ok).await;
+    assert_eq!(call(&app, url, Value::Null, ok).await, before);
+    let response = app
+        .oneshot(
+            Request::get("/api/sim/history.csv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let csv = String::from_utf8(
+        to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    assert!(header.contains("traffic_wait_s"));
+    let column = header.split(',').position(|k| k == "tick").unwrap();
+    assert_eq!(
+        lines
+            .map(|line| line.split(',').nth(column).unwrap())
+            .collect::<Vec<_>>(),
+        ["0", "200", "400", "450"]
+    );
+}

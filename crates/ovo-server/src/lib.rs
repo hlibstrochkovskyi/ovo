@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+mod analytics;
 mod recording;
 mod web;
 mod world_view;
@@ -44,6 +45,7 @@ struct Session {
     layout: LayoutSpec,
     sim: WarehouseSimulation,
     config: SimConfig,
+    history: analytics::History,
     replay: ReplayRecorder,
     running: bool,
     speed: u32,
@@ -246,6 +248,7 @@ impl Session {
     }
 
     fn step(&mut self) {
+        self.history.record(&self.sim);
         self.sim.step();
         let tick = self.sim.engine.tick;
         if tick <= self.latest_tick {
@@ -265,6 +268,7 @@ impl Session {
         }
         self.running = false;
         if tick < self.sim.engine.tick {
+            self.history = analytics::History::new(self.config.dt);
             self.sim = WarehouseSimulation::new(self.sim.engine.world.clone(), self.config);
             for event in self.inputs.iter().take_while(|e| e.tick == 0) {
                 event.input.apply(&mut self.sim);
@@ -285,6 +289,7 @@ impl Session {
             layout,
             sim,
             config,
+            history: analytics::History::new(config.dt),
             replay,
             running: false,
             speed: 1,
@@ -336,6 +341,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sim/recording", get(recording::export))
         .route("/api/sim/status", get(recording::status))
         .route("/api/layout/validate", post(validate_layout))
+        .route("/api/sim/analysis", get(analytics::analysis))
+        .route("/api/sim/history.csv", get(analytics::csv))
         .route("/api/sim/kpi", get(get_kpi))
         .route("/api/sim/command", post(submit_wms_command))
         .route("/api/sim/outbound", get(outbound_docks))
@@ -610,6 +617,9 @@ struct AgentTelemetryResponse {
     tick_seconds: f32,
     task: Option<TaskView>,
     lidar_ranges: Vec<f32>,
+    time: ovo_sim::diagnostics::AgentTime,
+    sweep: Vec<[[f32; 2]; 4]>,
+    waiting_group: Option<u32>,
     route_points: Vec<[f32; 2]>,
     recent_traces: Vec<DecisionTrace>,
 }
@@ -649,6 +659,7 @@ async fn agent_telemetry(
         .map(|r| {
             r.nodes
                 .iter()
+                .skip(r.cursor + 1)
                 .map(|nid| sim.engine.world.topology.nodes[nid.index()].pos.to_array())
                 .collect()
         })
@@ -698,6 +709,11 @@ async fn agent_telemetry(
         tick_seconds: sim.engine.config.dt,
         task,
         lidar_ranges: lidar.to_vec(),
+        time: sim.diagnostics.agents[idx],
+        sweep: analytics::sweep(sim, idx),
+        waiting_group: Some(sim.traffic.waiting_for_group[idx])
+            .filter(|g| g.is_valid())
+            .map(|g| g.0),
         route_points,
         recent_traces,
     }))

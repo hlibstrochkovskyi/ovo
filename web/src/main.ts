@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { MapControls } from "three/addons/controls/MapControls.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { api, decodeFrames, type Telemetry } from "./api";
+import { Analytics } from "./analysis";
 import { Fleet } from "./fleet";
 import { cargo } from "./model";
 import { Obstacles } from "./obstacles";
@@ -186,6 +187,10 @@ let selected: number | null = null;
 let telemetry: Telemetry | null = null;
 let showLidar = true;
 
+const analytics = new Analytics(world, scene, () => { dirty = true; }, id => {
+  select(id);
+  panel.focusAgent();
+});
 const panel = new Panel(world, {
   select: (id) => select(id),
   toggleView: () => {
@@ -238,6 +243,7 @@ function select(id: number | null) {
   selected = id;
   updateToolsState();
   telemetry = null;
+  analytics.footprint(null);
   routeLine.geometry.setDrawRange(0, 0);
   lidarLines.geometry.setDrawRange(0, 0);
   overlay.visible = id !== null;
@@ -309,6 +315,7 @@ async function poll() {
   try {
     const [status, bits, active] = await Promise.all([api.status(), api.occupancy(), api.obstacles()]);
     panel.showStatus(status);
+    analytics.update(status.kpi);
     if (warehouse.applyOccupancy(bits)) dirty = true;
     if (obstacles.show(active)) dirty = true;
     panel.showObstacles(active);
@@ -325,7 +332,7 @@ async function pollAgent() {
       const id = selected;
       const t = await api.telemetry(id);
       if (selected === id) {
-        if (telemetry?.tick !== t.tick) dirty = true;
+        if (telemetry?.tick !== t.tick) { dirty = true; analytics.footprint(t); }
         telemetry = t;
         panel.showAgent(t, id);
       }

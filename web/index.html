@@ -41,6 +41,51 @@
       </div>
     </header>
     <aside class="side">
+      <nav class="tabs" id="workspace-tabs" hidden aria-label="Workspace">
+        <button id="operations-tab" aria-pressed="true">Operations</button>
+        <button id="analysis-tab" aria-pressed="false">Analysis</button>
+      </nav>
+      <div id="analysis" hidden>
+        <section>
+          <div class="shift-row"><h3>Spatial analysis</h3><small id="sample"></small></div>
+          <select id="layer" aria-label="Map overlay">
+            <option value="route">Reservations &amp; routes</option>
+            <option value="waiting">Waiting time</option>
+            <option value="moving">Travel time</option>
+            <option value="idle">Idle time</option>
+            <option value="shield">Safety interventions</option>
+            <option value="picks">Picks by storage location</option>
+            <option value="none">No overlay</option>
+          </select>
+          <div id="layer-key"></div>
+          <label class="sweep-label"><input type="checkbox" id="sweep" checked /> Selected truck · 1.5 s sweep</label>
+        </section>
+        <section>
+          <div class="shift-row"><h3>Session history</h3><a href="/api/sim/history.csv" download>Export CSV ↓</a></div>
+          <select id="series" aria-label="Chart metric">
+            <option value="waiting_agents">Waiting trucks</option>
+            <option value="orders_per_hour">Orders / h · cumulative</option>
+            <option value="putaways_per_hour">Putaways / h · cumulative</option>
+            <option value="pending_tasks">Pending tasks</option>
+            <option value="avg_order_cycle_s">Mean order cycle · s</option>
+            <option value="charging_agents">Charging trucks</option>
+            <option value="energy_per_transfer_wh">Energy / transfer · Wh</option>
+            <option value="avg_retrieval_height_m">Mean pick height · m</option>
+            <option value="safety_shield_triggers">Safety interventions</option>
+          </select>
+          <div id="trend"></div>
+          <div id="traffic-totals"></div>
+        </section>
+        <section><h3>Longest current waits</h3><div id="blockers"></div></section>
+        <section><h3>Orders by cycle time · min</h3><div id="cycle-dist" class="dist"></div>
+          <h3>Battery distribution · %</h3><div id="battery-dist" class="dist"></div>
+        </section>
+        <section>
+          <h3>Storage zones</h3><div id="zone-stats"></div>
+          <a class="recording" href="/api/sim/analysis" download="ovo-analysis.json">Full report · JSON ↓</a>
+        </section>
+      </div>
+      <div id="operations">
       <section>
         <h3><svg viewBox="0 0 20 20"><path d="M2 16h16M4 13V8m6 5V3m6 10V6"/></svg>Session metrics</h3>
         <div id="kpis" class="kpis"></div>
@@ -103,6 +148,7 @@
         <span><i style="background:#22d3ee"></i>charging</span>
         <span><i style="background:#ff3b30"></i>fault</span>
       </section>
+      </div>
     </aside>
     <dialog id="shift-dialog" aria-labelledby="shift-heading">
       <form id="shift-form">
