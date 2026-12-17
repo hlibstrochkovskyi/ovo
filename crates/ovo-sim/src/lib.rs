@@ -1,4 +1,5 @@
 pub mod collision;
+pub mod diagnostics;
 pub mod engine;
 pub mod kinematics;
 pub mod kpi;

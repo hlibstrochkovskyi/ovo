@@ -42,6 +42,7 @@ pub mod reason {
     pub const PALLET_PLACED: u16 = 301;
     pub const TPG_WAIT_LOCK: u16 = 400;
     pub const TPG_DEADLOCK_BROKEN: u16 = 401;
+    pub const RESERVATION_YIELDED: u16 = 402;
     pub const DISPATCH_ASSIGNED: u16 = 500;
     pub const SLOT_SELECTED: u16 = 501;
     pub const CHARGER_ASSIGNED: u16 = 502;

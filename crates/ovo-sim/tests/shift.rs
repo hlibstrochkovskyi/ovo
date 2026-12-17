@@ -64,6 +64,31 @@ fn a_shift_generates_seeded_mixed_demand_and_stops_on_time() {
     assert_eq!(stats.outbound_without_stock, 0);
     assert!(sim.wms.completed_putaways > 0 && sim.wms.completed_orders > 0);
     assert_eq!(sim.engine.total_collisions, 0);
+    for a in &sim.diagnostics.agents {
+        assert_eq!(
+            a.idle_ticks
+                + a.wait_ticks
+                + a.moving_ticks
+                + a.fault_ticks
+                + a.docking_ticks
+                + a.charging_ticks,
+            sim.engine.tick
+        );
+        assert!(a.longest_wait_ticks <= a.wait_ticks);
+    }
+    assert_eq!(
+        sim.diagnostics.cells.values().sum::<u64>(),
+        sim.diagnostics
+            .agents
+            .iter()
+            .map(|a| a.wait_ticks)
+            .sum::<u64>()
+    );
+    assert_eq!(
+        u64::from(sim.diagnostics.picks.iter().sum::<u32>()),
+        sim.diagnostics.retrieval_count
+    );
+    assert!(sim.diagnostics.retrieval_count >= sim.wms.completed_orders);
     let after = sim.shift.as_ref().unwrap().stats;
     sim.step();
     assert_eq!(sim.shift.as_ref().unwrap().stats, after);

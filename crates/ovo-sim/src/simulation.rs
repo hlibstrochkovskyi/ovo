@@ -192,6 +192,7 @@ pub struct WarehouseSimulation {
     dispatch_access: DispatchAccess,
     reach: ReachCache,
     next_obstacle_id: u32,
+    pub diagnostics: crate::diagnostics::Diagnostics,
     pub shift: Option<crate::shift::ShiftDriver>,
 }
 
@@ -226,6 +227,7 @@ impl WarehouseSimulation {
             },
             reach: ReachCache::default(),
             next_obstacle_id: 1,
+            diagnostics: crate::diagnostics::Diagnostics::new(&world),
             shift: None,
         };
         for i in 0..n {
@@ -631,19 +633,26 @@ impl WarehouseSimulation {
                 .map(|pb| pb.approach_node)
                 .collect();
             self.reroute_blocked_traffic(now_s, &reserved);
+            let before = self.traffic.reservations_yielded;
             let broken = self.traffic.break_deadlocks(&self.engine.world, &reserved);
             for &fid in &broken {
                 self.evade(fid.index(), now_s, &reserved);
             }
             self.traffic
                 .resume_after_evasion(&self.engine.world.topology, &broken);
-            for fid in broken {
+            let revoked = broken.len() - (self.traffic.reservations_yielded - before) as usize;
+            for (index, fid) in broken.into_iter().enumerate() {
+                let (severity, reason) = if index < revoked {
+                    (TraceSeverity::Deadlock, reason::TPG_DEADLOCK_BROKEN)
+                } else {
+                    (TraceSeverity::Yield, reason::RESERVATION_YIELDED)
+                };
                 self.engine.traces.push(DecisionTrace::simple(
                     tick,
                     fid,
                     DecisionLayer::CorridorTpg,
-                    TraceSeverity::Deadlock,
-                    reason::TPG_DEADLOCK_BROKEN,
+                    severity,
+                    reason,
                     0,
                 ));
             }
@@ -662,6 +671,8 @@ impl WarehouseSimulation {
         self.ship_ready();
         self.compute_pilot_commands();
         self.engine.step_physics(&self.cmd_scratch);
+        self.diagnostics
+            .observe(&self.engine, &self.traffic, &self.wms);
     }
 
     fn reroute_blocked_traffic(&mut self, now_s: f32, reserved: &[NodeId]) {
@@ -1044,6 +1055,11 @@ impl WarehouseSimulation {
                 }
                 DockPhase::InsertForks => {
                     if self.engine.try_pick_pallet(i, target_slot) == EngagementOutcome::Success {
+                        if task.kind == TaskKind::Retrieve {
+                            self.diagnostics.picks[target_slot.index()] += 1;
+                            self.diagnostics.retrieval_count += 1;
+                            self.diagnostics.retrieval_height_m += f64::from(slot_z);
+                        }
                         self.wms
                             .slot_index
                             .mark_free(target_slot, Some(task.sku_id));

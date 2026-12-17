@@ -3,7 +3,17 @@ use crate::state::status_flags;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KpiSnapshot {
+    pub traffic_wait_s: f64,
+    pub longest_wait_s: f64,
+    pub waiting_agents: u32,
+    pub charging_s: f64,
+    pub reservations_yielded: u64,
+    pub routes_revoked: u64,
+    pub putaways_per_hour: f64,
+    pub avg_retrieval_height_m: f64,
+    pub energy_per_transfer_wh: f64,
     pub tick: u64,
     pub sim_time_s: f64,
     pub completed_orders: u64,
@@ -80,7 +90,30 @@ impl KpiSnapshot {
                 / sim.traffic.aisle_congestion.len() as f32
         };
 
+        let records = &sim.diagnostics.agents;
+        let seconds = f64::from(sim.engine.config.dt);
+        let transfers =
+            sim.wms.completed_orders + sim.wms.completed_putaways + sim.wms.completed_relocations;
         Self {
+            traffic_wait_s: records.iter().map(|r| r.wait_ticks).sum::<u64>() as f64 * seconds,
+            longest_wait_s: records
+                .iter()
+                .map(|r| r.longest_wait_ticks)
+                .max()
+                .unwrap_or(0) as f64
+                * seconds,
+            waiting_agents: records.iter().filter(|r| r.cause.is_some()).count() as u32,
+            charging_s: records.iter().map(|r| r.charging_ticks).sum::<u64>() as f64 * seconds,
+            reservations_yielded: sim.traffic.reservations_yielded,
+            routes_revoked: sim.traffic.deadlocks_broken - sim.traffic.reservations_yielded,
+            putaways_per_hour: sim.wms.completed_putaways as f64 / hours,
+            avg_retrieval_height_m: sim.diagnostics.retrieval_height_m
+                / sim.diagnostics.retrieval_count.max(1) as f64,
+            energy_per_transfer_wh: if transfers > 0 {
+                energy_wh / transfers as f64
+            } else {
+                0.0
+            },
             tick: sim.engine.tick,
             sim_time_s,
             completed_orders: sim.wms.completed_orders,

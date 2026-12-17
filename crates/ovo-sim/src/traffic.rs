@@ -221,6 +221,7 @@ pub struct TrafficCoordinator {
     pub waiting_for_group: Vec<ConflictGroupId>,
     pub base_horizon_nodes: usize,
     pub deadlocks_broken: u64,
+    pub reservations_yielded: u64,
     pub group_conflicts: Vec<SmallVec<[ConflictGroupId; 6]>>,
     pub footprint_radius_m: f32,
     agent_reserved_groups: Vec<SmallVec<[ConflictGroupId; 16]>>,
@@ -314,6 +315,7 @@ impl TrafficCoordinator {
             waiting_for_group: vec![ConflictGroupId::INVALID; n_agents],
             base_horizon_nodes: 4,
             deadlocks_broken: 0,
+            reservations_yielded: 0,
             group_conflicts: build_group_conflicts(
                 &resources,
                 &resource_grid,
@@ -1341,6 +1343,7 @@ impl TrafficCoordinator {
             }
         }
 
+        self.reservations_yielded += yielders.len() as u64;
         for &v in &yielders {
             self.agent_yields[v.index()] = self.agent_yields[v.index()].saturating_add(1);
             self.release_ahead(&world.topology, v);
