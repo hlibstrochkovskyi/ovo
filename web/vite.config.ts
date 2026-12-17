@@ -6,6 +6,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": server,
+      "/draft": { target: server, ws: true },
       "/ws": { target: server.replace(/^http/, "ws"), ws: true },
     },
   },

@@ -2312,6 +2312,23 @@ fn validate_spec_preflight(spec: &LayoutSpec) -> Result<(), SchemaError> {
         if !seen_vehicles.insert(v.id.as_str()) {
             return Err(SchemaError::DuplicateId(v.id.clone()));
         }
+        if let Some(asset) = &v.asset {
+            use crate::spec::AxisSpec::*;
+            let dimension = |axis| match axis {
+                PosX | NegX => 0,
+                PosY | NegY => 1,
+                PosZ | NegZ => 2,
+            };
+            if dimension(asset.forward_axis) == dimension(asset.up_axis) {
+                return Err(SchemaError::InvalidAssetAxes(v.id.clone()));
+            }
+            check_pos("asset.scale", asset.scale)?;
+            for value in asset.origin_offset_m {
+                if !value.is_finite() {
+                    return Err(SchemaError::NonFiniteValue("asset.origin_offset_m"));
+                }
+            }
+        }
         check_pos("wheelbase_m", v.wheelbase_m)?;
         check_pos("track_width_m", v.track_width_m)?;
         check_nonneg("front_overhang_m", v.front_overhang_m)?;

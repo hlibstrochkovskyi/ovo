@@ -15,7 +15,19 @@ export interface Pose {
   yaw: number;
 }
 
+export interface Manifest {
+  glb_path: string;
+  scale: number;
+  forward_axis: string;
+  up_axis: string;
+  origin_offset_m: [number,number,number];
+  measured_chassis_extents_m: [number,number,number] | null;
+  rig_nodes: Record<string,string|null>;
+}
+
 export interface Vehicle {
+  free_lift_height_m: number;
+  asset?: Manifest | null;
   wheelbase_m: number;
   front_overhang_m: number;
   rear_overhang_m: number;
@@ -210,27 +222,31 @@ export interface OutboundDock {
   blocked: boolean;
 }
 
+const draft = new URLSearchParams(location.search).get("draft");
+export const runPrefix = draft && /^\d+$/.test(draft) ? "/draft/" + draft : "";
+export const request = (path: string, init?: RequestInit) => fetch(runPrefix + path, init);
+
 export const api = {
-  inboundDocks: () => fetch("/api/sim/inbound").then(r => json<InboundDock[]>(r)),
-  outboundDocks: () => fetch("/api/sim/outbound").then(r => json<OutboundDock[]>(r)),
-  obstacles: () => fetch("/api/sim/obstacles").then((r) => json<Obstacle[]>(r)),
-  world: () => fetch("/api/world").then((r) => json<World>(r)),
-  status: () => fetch("/api/sim/status").then((r) => json<Status>(r)),
-  telemetry: (id: number) => fetch(`/api/sim/agent/${id}/telemetry`).then((r) => json<Telemetry>(r)),
+  inboundDocks: () => request("/api/sim/inbound").then(r => json<InboundDock[]>(r)),
+  outboundDocks: () => request("/api/sim/outbound").then(r => json<OutboundDock[]>(r)),
+  obstacles: () => request("/api/sim/obstacles").then((r) => json<Obstacle[]>(r)),
+  world: () => request("/api/world").then((r) => json<World>(r)),
+  status: () => request("/api/sim/status").then((r) => json<Status>(r)),
+  telemetry: (id: number) => request(`/api/sim/agent/${id}/telemetry`).then((r) => json<Telemetry>(r)),
   occupancy: async () => {
-    const response = await fetch("/api/sim/slots");
+    const response = await request("/api/sim/slots");
     if (!response.ok) throw new Error(String(response.status));
     return new Uint8Array(await response.arrayBuffer());
   },
-  shippedPilot: () => fetch("/api/models/pilot").then((r) => json<unknown>(r)),
+  shippedPilot: () => request("/api/models/pilot").then((r) => json<unknown>(r)),
   control: (body: object) =>
-    fetch("/api/sim/control", {
+    request("/api/sim/control", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     }).then((r) => json<{ ok: boolean; tick: number }>(r)),
   inbound: (body: object) =>
-    fetch("/api/sim/inbound", {
+    request("/api/sim/inbound", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),

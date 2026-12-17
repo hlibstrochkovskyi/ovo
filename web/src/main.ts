@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { MapControls } from "three/addons/controls/MapControls.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { api, decodeFrames, type Telemetry } from "./api";
+import { api, decodeFrames, runPrefix, type Telemetry } from "./api";
 import { Analytics } from "./analysis";
 import { Fleet } from "./fleet";
 import { cargo } from "./model";
@@ -12,7 +12,21 @@ import "./style.css";
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 
-const world = await api.world();
+if (runPrefix) {
+  document.querySelectorAll<HTMLAnchorElement>('a[href^="/api/"]').forEach(a => a.href = runPrefix + a.pathname);
+  document.getElementById("return-live")!.hidden = false;
+}
+const world = await api.world().catch(error => {
+  if (runPrefix) {
+    document.body.replaceChildren();
+    const back = document.createElement("a");
+    back.href = "/";
+    back.textContent = "Studio run unavailable · Return to Mission Control";
+    document.body.append(back);
+  }
+  throw error;
+});
+document.getElementById("studio-tab")!.onclick = async () => (await import("./studio")).openStudio();
 const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
@@ -300,7 +314,7 @@ function drawTelemetry(t: Telemetry) {
 }
 
 function connect() {
-  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/frames`);
+  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${runPrefix}/ws/frames`);
   socket.binaryType = "arraybuffer";
   socket.onmessage = (e) => fleet.push(decodeFrames(e.data as ArrayBuffer), performance.now());
   socket.onopen = () => panel.setConnected(true);

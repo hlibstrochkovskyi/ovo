@@ -32,6 +32,7 @@ use tokio::sync::RwLock;
 
 mod analytics;
 mod recording;
+mod studio;
 mod web;
 mod world_view;
 pub use recording::{Recording, RunReport, ShiftReport, TimedInput};
@@ -331,6 +332,10 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    session_router(state).merge(studio::routes())
+}
+
+fn session_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/layout", get(recording::layout))

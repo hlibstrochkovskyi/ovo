@@ -735,3 +735,32 @@ async fn analytics_rewind_with_the_physical_state_and_export_numeric_samples() {
         ["0", "200", "400", "450"]
     );
 }
+
+#[tokio::test]
+async fn studio_runs_have_independent_clocks_inventory_and_telemetry() {
+    let app = build_router(AppState::new(&driving_school_spec(4.2), SimConfig::default()).unwrap());
+    let ok = StatusCode::OK;
+    let layout = call(&app, "/api/studio/preset/hub", Value::Null, ok).await;
+    let inspection = call(&app, "/api/studio/inspect", layout.clone(), ok).await;
+    assert!(inspection["rack_slots"].as_u64().unwrap() > 1000);
+    let id = call(&app, "/api/studio/runs", layout, ok).await;
+    let url = |path: &str| format!("/draft/{id}{path}");
+    call(&app, &url(CONTROL), json!({"action":"step","ticks":20}), ok).await;
+    assert_eq!(call(&app, &url(KPI), Value::Null, ok).await["tick"], 20);
+    assert_eq!(
+        call(&app, &url("/api/sim/agent/3/telemetry"), Value::Null, ok).await["forklift_id"],
+        3
+    );
+    assert_eq!(call(&app, KPI, Value::Null, ok).await["tick"], 0);
+    let closed = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/studio/runs/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), StatusCode::NO_CONTENT);
+    call(&app, &url(KPI), Value::Null, StatusCode::NOT_FOUND).await;
+}

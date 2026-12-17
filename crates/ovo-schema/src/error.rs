@@ -16,6 +16,8 @@ pub enum SchemaError {
     DuplicateId(String),
     #[error("unknown reference '{kind}': {id}")]
     UnknownReference { kind: &'static str, id: String },
+    #[error("vehicle '{0}' needs perpendicular model axes")]
+    InvalidAssetAxes(String),
     #[error("empty vehicle catalog")]
     EmptyVehicleCatalog,
     #[error("empty pallet catalog")]

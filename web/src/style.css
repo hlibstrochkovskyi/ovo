@@ -234,3 +234,4 @@ button.primary.on::before { width: 3px; height: 10px; border: solid currentColor
 .dist i { display:block; background:#65b5e3; min-height:1px; border-radius:2px 2px 0 0; margin:3px 1px; }
 #battery-dist i { background:#50bc9c; }
 #zone-stats span { max-width:42%; overflow-wrap:anywhere; color:var(--text); }
+#model-warning { padding:8px 12px; color:var(--warn); font-size:11px; overflow-wrap:anywhere; }

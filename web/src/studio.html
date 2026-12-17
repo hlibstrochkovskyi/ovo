@@ -1,0 +1,43 @@
+<header>
+  <b>OVO <span>/</span> Studio</b>
+  <input id="project-name" aria-label="Layout name">
+  <select id="preset" aria-label="Load layout">
+    <option value="">Load…</option><option value="live">Current session</option>
+    <option value="school">Driving school</option><option value="hub">Hub · 64</option>
+    <option value="corner">L-shaped hub</option><option value="mega">Mega · 180</option>
+    <option value="large">Large · 320</option>
+  </select>
+  <label class="file">Import<input type="file" id="import-layout" accept=".json,.yaml,.yml"></label>
+  <button id="save-json">JSON ↓</button><button id="save-yaml">YAML ↓</button>
+  <button id="start-draft" class="launch" disabled>Run copy ↗</button>
+  <button id="close-studio" aria-label="Close Studio">×</button>
+</header>
+<div class="studio-content">
+  <div class="drawing">
+    <div class="drawing-tools">
+      <button id="undo" title="Undo">↶</button><button id="redo" title="Redo">↷</button>
+      <button id="fit-draft">Fit</button>
+      <select id="grid" aria-label="Snap to grid"><option value="0.05">5 cm</option><option value="0.25" selected>25 cm</option><option value="1">1 m</option></select>
+      <button id="draw-boundary">Outline</button><button id="draw-zone">+ Storage</button>
+      <button id="draw-exclusion">+ Exclusion</button><button id="draw-highway">+ Road</button>
+      <button id="finish" hidden>Finish</button><button id="cancel-draw" hidden>Cancel</button>
+    </div>
+    <svg id="blueprint" aria-label="Warehouse plan" tabindex="0"></svg>
+    <div class="coord"><span id="pointer-pos"></span><span id="plan-help"></span></div>
+    <section class="review">
+      <div id="engineering"></div>
+      <div id="issues"></div>
+    </section>
+  </div>
+  <aside class="properties">
+    <div class="pick-object">
+      <select id="category" aria-label="Object type"></select>
+      <select id="object" aria-label="Selected object"></select>
+      <div><button id="insert">+ New</button><button id="copy">Duplicate</button><button id="remove">Delete</button></div>
+    </div>
+    <div id="fields"></div>
+    <div id="asset-editor"></div>
+    <details class="runs" open><summary>Independent runs</summary><div id="run-list"></div></details>
+  </aside>
+</div>
+<footer id="studio-state" role="status"></footer>

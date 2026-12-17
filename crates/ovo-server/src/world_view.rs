@@ -73,6 +73,8 @@ struct PoseView {
 
 #[derive(Serialize)]
 struct VehicleView {
+    asset: Option<ovo_schema::spec::VehicleAssetManifest>,
+    free_lift_height_m: f32,
     wheelbase_m: f32,
     front_overhang_m: f32,
     rear_overhang_m: f32,
@@ -223,6 +225,8 @@ impl WorldView {
                 .vehicles
                 .iter()
                 .map(|v| VehicleView {
+                    asset: v.asset.clone(),
+                    free_lift_height_m: v.free_lift_height_m,
                     wheelbase_m: v.wheelbase_m,
                     front_overhang_m: v.front_overhang_m,
                     rear_overhang_m: v.rear_overhang_m,

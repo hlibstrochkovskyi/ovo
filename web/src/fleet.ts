@@ -1,3 +1,4 @@
+import type { buildRig } from "./rig";
 import * as THREE from "three";
 import { FRAME_BYTES, type Frames, type Vehicle, type World } from "./api";
 import { chassis, lift, ROOF, shadowMaterial, steeringWheelSet } from "./forklift";
@@ -5,7 +6,7 @@ import { instances, Labels, place, upload, type Cargo } from "./model";
 
 export const FLAGS = { charging: 1, faulted: 2, shield: 4, collided: 8, yielding: 16, evacuating: 32 };
 const NO_PALLET = 0xffffffff;
-const FIELDS = 6;
+const FIELDS = 7;
 const color = new THREE.Color();
 const base = new THREE.Matrix4(), mast = new THREE.Matrix4(), local = new THREE.Matrix4();
 const axis = new THREE.Vector3();
@@ -37,6 +38,7 @@ export class Fleet {
   hasFrame = false;
   tick = 0;
   private readonly models;
+  private readonly rigs = new Map<number,Awaited<ReturnType<typeof buildRig>>>();
   private readonly view = new THREE.Frustum();
   private readonly bounds = new THREE.Sphere(new THREE.Vector3(), 3);
   private readonly pallet: THREE.InstancedMesh;
@@ -75,6 +77,20 @@ export class Fleet {
     this.flags = new Uint16Array(n);
     this.carrying = new Uint8Array(n);
     this.detail = new Uint8Array(n);
+    world.vehicles.forEach((v,i)=>{
+      if(!v.asset)return;
+      const count=world.forklift_archetypes.filter(index=>index===i).length;
+      if(!count)return;
+      import("./rig").then(({buildRig})=>buildRig(v,count)).then(rig=>{
+        this.rigs.set(i,rig);
+        for(const mesh of rig.meshes){this.group.add(mesh);this.meshes.push(mesh);}
+        this.needsDraw=true;
+      }).catch(error=>{
+        const warning=document.getElementById("model-warning")!;
+        warning.hidden=false;
+        warning.textContent="Using parametric model · "+error;
+      });
+    });
   }
 
   push(frames: Frames, now: number) {
@@ -100,6 +116,8 @@ export class Fleet {
       this.next[f + 3] = frames.view.getFloat32(o + 24, true);
       this.next[f + 4] = frames.view.getFloat32(o + 20, true);
       this.next[f + 5] = frames.view.getFloat32(o + 28, true) * Math.PI / 180;
+      const yaw=this.next[f+2];
+      this.next[f+6]=!this.hasFrame || rewound?0:this.prev[f+6]+(this.next[f]-this.prev[f])*Math.cos(yaw)+(this.next[f+1]-this.prev[f+1])*Math.sin(yaw);
       for (let j = f; !changed && j < f + FIELDS; j++) changed = this.next[j] !== this.prev[j];
     }
     const snap = !this.hasFrame || rewound || now - this.prevAt > 250;
@@ -164,8 +182,10 @@ export class Fleet {
       this.detail[i] = Number(near);
       const truck = this.models[type][this.detail[i]];
       base.makeRotationZ(yaw).setPosition(x, y, 0);
-      truck.body.setMatrixAt(truck.body.count++, base);
-      if (truck.wheels) {
+      const rig=near?this.rigs.get(type):undefined;
+      if(rig)rig.place(base,lerp(f+4),liftHeight,lerp(f+5),lerp(f+6));
+      else truck.body.setMatrixAt(truck.body.count++, base);
+      if (!rig && truck.wheels) {
         const pivot = v.chassis_width_m / 2 - 0.132;
         for (let sign = -1; sign <= 1; sign += 2) {
           local.makeRotationZ(lerp(f + 4) + (sign < 0 ? Math.PI : 0)).setPosition(-axle, sign * pivot, 0);
@@ -175,10 +195,12 @@ export class Fleet {
       }
       // Positive tilt is forward (+X) from vertical (+Z).
       mast.makeRotationY(lerp(f + 5)).setPosition(v.front_overhang_m, 0, 0).premultiply(base);
+      if(!rig){
       truck.fixed.setMatrixAt(truck.fixed.count++, mast);
       const h = Math.max(v.collapsed_mast_height_m - 0.13, liftHeight + 1.08);
       truck.rails.setMatrixAt(truck.rails.count++, local.makeScale(1, 1, h - 0.11).setPosition(0, 0, 0.11).premultiply(mast));
       truck.carriage.setMatrixAt(truck.carriage.count++, local.makeTranslation(0, 0, liftHeight).premultiply(mast));
+      }
       if (this.carrying[i]) {
         local.makeScale(p.length_m, p.width_m, p.height_m).setPosition(p.length_m / 2, 0, liftHeight + p.height_m / 2);
         this.pallet.setMatrixAt(this.pallet.count++, local.premultiply(mast));
