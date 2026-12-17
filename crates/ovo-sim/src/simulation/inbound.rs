@@ -1,6 +1,6 @@
 use super::WarehouseSimulation;
 use crate::wms::{CommandAck, TaskStatus, validate_storage_spec};
-use ovo_schema::ids::{DockId, TaskId};
+use ovo_schema::ids::{DockId, SlotId, TaskId};
 use ovo_schema::spec::{DockKind, WmsCommand};
 use ovo_schema::world::CompiledWorld;
 use rustc_hash::FxHashMap;
@@ -47,7 +47,9 @@ pub struct DockSnapshot<'a> {
     pub waiting: usize,
     pub capacity: usize,
     pub oldest_wait_ticks: u64,
+    /// Oldest unfinished command, retained for existing clients.
     pub active_command: Option<u64>,
+    pub active_commands: Vec<u64>,
     pub next_service_tick: u64,
     pub completed: u64,
 }
@@ -71,8 +73,7 @@ enum RequestState {
 #[derive(Default)]
 struct Dock {
     waiting: VecDeque<u64>,
-    overlaps: Vec<usize>,
-    active: Option<(u64, TaskId)>,
+    active: Vec<(u64, TaskId)>,
     ready_tick: u64,
     completed: u64,
 }
@@ -82,30 +83,24 @@ pub(super) struct Inbound {
     requests: FxHashMap<u64, Request>,
     waiting: usize,
     ready: Vec<(usize, usize)>,
+    projected_congestion: Vec<f32>,
 }
 
 impl Inbound {
-    pub(super) fn new(world: &CompiledWorld, traffic: &crate::traffic::TrafficCoordinator) -> Self {
-        let groups: Vec<_> = world
-            .docks
+    pub(super) fn contains(&self, dock: DockId, task: TaskId) -> bool {
+        self.docks[dock.index()]
+            .active
             .iter()
-            .map(|d| world.topology.nodes[d.approach_node.index()].conflict_group)
-            .collect();
-        let mut docks: Vec<_> = world.docks.iter().map(|_| Dock::default()).collect();
-        for (di, &group) in groups.iter().enumerate() {
-            for (other, &g) in groups.iter().enumerate() {
-                if other != di
-                    && (group == g || traffic.group_conflicts[group.index()].contains(&g))
-                {
-                    docks[di].overlaps.push(other);
-                }
-            }
-        }
+            .any(|&(_, tid)| tid == task)
+    }
+
+    pub(super) fn new(world: &CompiledWorld) -> Self {
         Self {
-            docks,
+            docks: world.docks.iter().map(|_| Dock::default()).collect(),
             requests: FxHashMap::default(),
             waiting: 0,
-            ready: Vec::with_capacity(groups.len()),
+            ready: Vec::with_capacity(world.docks.len()),
+            projected_congestion: Vec::with_capacity(world.topology.aisles.len()),
         }
     }
 }
@@ -232,7 +227,8 @@ impl WarehouseSimulation {
                         .waiting
                         .front()
                         .map_or(0, |id| self.engine.tick - self.inbound.requests[id].tick),
-                    active_command: queue.active.map(|(id, _)| id),
+                    active_command: queue.active.first().map(|&(id, _)| id),
+                    active_commands: queue.active.iter().map(|&(id, _)| id).collect(),
                     next_service_tick: queue.ready_tick,
                     completed: queue.completed,
                 }
@@ -247,8 +243,7 @@ impl WarehouseSimulation {
         let tick = self.engine.tick;
         self.inbound.ready.clear();
         for (di, queue) in self.inbound.docks.iter().enumerate() {
-            if queue.active.is_none()
-                && queue.ready_tick <= tick
+            if queue.ready_tick <= tick
                 && let Some(id) = queue.waiting.front()
             {
                 self.inbound
@@ -256,25 +251,36 @@ impl WarehouseSimulation {
                     .push((self.inbound.requests[id].sequence, di));
             }
         }
+        if self.inbound.ready.is_empty() {
+            return;
+        }
         self.inbound.ready.sort_unstable();
-        for &(_, di) in &self.inbound.ready {
-            let queue = &self.inbound.docks[di];
-            let id = queue.waiting[0];
-            if queue
-                .overlaps
-                .iter()
-                .any(|&j| self.inbound.docks[j].active.is_some())
-            {
-                continue;
+        // Include unfinished deliveries when choosing storage. Traffic only
+        // sees routes after dispatch, so a whole wave could pick one aisle.
+        let projected = &mut self.inbound.projected_congestion;
+        projected.clone_from(&self.traffic.aisle_congestion);
+        let account_for = |load: &mut [f32], slot: SlotId| {
+            let aisle = self.engine.world.slots.aisle_id[slot.index()];
+            if let Some(value) = load.get_mut(aisle.index()) {
+                // Match the weight of one reservation in TrafficCoordinator.
+                *value += 1.0 / 3.0;
             }
+        };
+        for (_, tid) in self.inbound.docks.iter().flat_map(|d| &d.active) {
+            account_for(projected, self.wms.tasks[tid.index()].target_slot);
+        }
+        for &(_, di) in &self.inbound.ready {
             let queue = &mut self.inbound.docks[di];
+            let id = queue.waiting[0];
+            // WMS checks the physical slots. A pickup frees its slot while the
+            // command stays active until delivery to the rack.
             let request = self.inbound.requests.get_mut(&id).unwrap();
             let ack = self.wms.try_admit(
                 &self.engine.world,
                 &mut self.engine.slots,
                 &mut self.engine.pallets,
                 self.slotter.as_ref(),
-                &self.traffic.aisle_congestion,
+                projected,
                 &request.command,
                 tick,
                 &mut self.slot_scratch,
@@ -282,7 +288,8 @@ impl WarehouseSimulation {
             match ack {
                 CommandAck::Accepted(tid) => {
                     queue.ready_tick = super::next_service_tick(&self.engine, di);
-                    queue.active = Some((id, tid));
+                    queue.active.push((id, tid));
+                    account_for(projected, self.wms.tasks[tid.index()].target_slot);
                     request.state = RequestState::Admitted(tid);
                 }
                 CommandAck::RejectedUnavailable | CommandAck::QueuedPendingVacancy => continue,
@@ -299,9 +306,9 @@ impl WarehouseSimulation {
         let task = &self.wms.tasks[tid.index()];
         let dock = self.engine.world.slots.dock_id[task.source_slot.index()];
         if let Some(queue) = self.inbound.docks.get_mut(dock.index())
-            && queue.active.is_some_and(|(_, active)| active == tid)
+            && let Some(index) = queue.active.iter().position(|&(_, active)| active == tid)
         {
-            queue.active = None;
+            queue.active.remove(index);
             queue.completed += 1;
         }
     }

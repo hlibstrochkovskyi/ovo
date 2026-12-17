@@ -134,3 +134,52 @@ fn shifts_replay_identically_and_validate_plans() {
     assert!(quiet.demand_factor(0.0) < quiet.demand_factor(6.0));
     assert!(quiet.demand_factor(17.0) < quiet.demand_factor(6.0));
 }
+
+#[test]
+fn plans_reject_unsupported_streams_and_extreme_rates_before_seeding() {
+    let world = Arc::new(compile_layout(&ovo_schema::generator::driving_school_spec(4.2)).unwrap());
+    let mut sim = WarehouseSimulation::new(world, SimConfig::default());
+    let mut request = plan(0.5);
+    assert!(sim.start_shift(request.clone()).is_err());
+    request.outbound_per_hour = 0.0;
+    request.inbound_per_hour = f32::MAX;
+    assert!(sim.start_shift(request).is_err());
+    assert!(sim.can_seed_inventory());
+    assert!(sim.shift.is_none());
+}
+
+#[test]
+fn high_fill_samples_all_aisles_and_respects_storage_limits() {
+    let mut sim = warehouse(false);
+    sim.start_shift(ShiftPlan {
+        initial_fill: 0.9,
+        ..plan(1.0)
+    })
+    .unwrap();
+    let slots = &sim.engine.world.slots;
+    let n = slots.rack_slot_ids.len();
+    let records = &sim.engine.pallets.records;
+    assert_eq!(records.len(), (n as f32 * 0.9) as usize);
+    assert!(
+        slots.rack_slot_ids[n * 95 / 100..]
+            .iter()
+            .any(|id| sim.engine.slots.pallet_id[id.index()].is_valid())
+    );
+    for record in records {
+        let i = record.holder_slot.index();
+        assert_eq!(sim.engine.slots.pallet_id[i], record.id);
+        assert!(record.mass_kg <= slots.max_weight_kg[i]);
+        assert!(record.mass_kg <= sim.engine.world.pallets[0].max_mass_kg);
+    }
+}
+
+#[test]
+fn shift_duration_does_not_round_whole_minutes_up_by_one_tick() {
+    for minutes in 1..=4320 {
+        assert_eq!(
+            plan(minutes as f32 / 60.0).duration_ticks(0.05),
+            Ok(minutes * 1200)
+        );
+    }
+    assert_eq!(plan(1.025 / 3600.0).duration_ticks(0.05), Ok(21));
+}

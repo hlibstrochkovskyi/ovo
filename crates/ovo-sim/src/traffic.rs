@@ -618,6 +618,30 @@ impl TrafficCoordinator {
         (reversible && can_escape(previous)).then_some(previous)
     }
 
+    // When the cycle has no exit, work back through the waiting trucks
+    // until one can retreat. Each waiter has exactly one blocker, so the
+    // branches cannot overlap once the cycle itself is excluded.
+    fn queue_escape(
+        &self,
+        graph: &TopologyGraph,
+        cycle: &[usize],
+        reserved: &[NodeId],
+    ) -> Option<(usize, NodeId)> {
+        let mut queue = std::collections::VecDeque::from(cycle.to_vec());
+        while let Some(blocker) = queue.pop_front() {
+            for (i, holder) in self.waiting_on.iter().enumerate() {
+                if holder.index() != blocker || cycle.contains(&i) {
+                    continue;
+                }
+                if let Some(origin) = self.escape_origin(graph, i, reserved) {
+                    return Some((i, origin));
+                }
+                queue.push_back(i);
+            }
+        }
+        None
+    }
+
     pub fn escape_node(
         &self,
         graph: &TopologyGraph,
@@ -698,7 +722,12 @@ impl TrafficCoordinator {
         None
     }
 
-    pub(crate) fn route_start(&self, graph: &TopologyGraph, nearest: NodeId, goal: NodeId) -> NodeId {
+    pub(crate) fn route_start(
+        &self,
+        graph: &TopologyGraph,
+        nearest: NodeId,
+        goal: NodeId,
+    ) -> NodeId {
         let goal_aisle = graph.nodes[goal.index()].aisle_id;
         if !goal_aisle.is_valid() || graph.nodes[nearest.index()].aisle_id == goal_aisle {
             return nearest;
@@ -1287,6 +1316,8 @@ impl TrafficCoordinator {
                                 .cmp(&in_aisle(a))
                                 .then(start_time(a).total_cmp(&start_time(b)))
                         });
+                    let evader =
+                        evader.or_else(|| self.queue_escape(&world.topology, cycle, reserved));
                     let (victim, origin) = if let Some(escape) = evader {
                         escape
                     } else if let Some(holder) = newest(&mut ahead_holders.iter().copied()) {
@@ -1573,6 +1604,34 @@ mod tests {
     use super::*;
     use ovo_schema::compiler::compile_layout;
     use ovo_schema::generator::driving_school_spec;
+
+    #[test]
+    fn boxed_in_cycle_can_clear_space_from_the_back_of_the_queue() {
+        use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
+        let spec = mega_warehouse_spec(&MegaWarehouseConfig::hub());
+        let world = compile_layout(&spec).unwrap();
+        let graph = &world.topology;
+        let mut traffic = TrafficCoordinator::from_world(&world);
+        // 0 and 1 wait on each other. 2 waits on 0, and only 3 can back out.
+        for (i, blocker) in [1, 0, 0, 2].into_iter().enumerate() {
+            let agent = ForkliftId::new(i as u32);
+            let start = world.parking_bays[i].approach_node;
+            traffic.routes[i] = traffic.plan_sipp_route(&world, agent, start, start, 0.0, 2.0, 0.0);
+            traffic.waiting_on[i] = ForkliftId::new(blocker);
+            if i < 3 {
+                for &edge in graph.outgoing(start) {
+                    traffic.set_edge_blocked(edge, true);
+                }
+            }
+        }
+        let last = ForkliftId::new(3);
+        assert_eq!(traffic.break_deadlocks(&world, &[]), [last]);
+        assert_eq!(
+            traffic.take_evade_origin(last),
+            Some(world.parking_bays[3].approach_node)
+        );
+        assert!(traffic.routes[..3].iter().all(Option::is_some));
+    }
 
     #[test]
     fn retreat_needs_a_held_footprint_and_a_reversible_edge() {

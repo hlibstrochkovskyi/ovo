@@ -11,7 +11,7 @@ use crate::traits::{
     Slotter,
 };
 use crate::wms::{
-    AbcCongestionSlotter, CommandAck, HeuristicDispatcher, TaskKind, TaskStatus, WmsState,
+    AbcCongestionSlotter, CommandAck, HeuristicDispatcher, Task, TaskKind, TaskStatus, WmsState,
 };
 use ovo_schema::geom::{Obb2, Vec2, angle_diff};
 use ovo_schema::ids::{ChargerId, ForkliftId, NodeId, SlotId};
@@ -115,6 +115,66 @@ const PARKING_TOLERANCE_M: f32 = 0.1;
 const MAX_OBSTACLES: usize = 64;
 const LONG_FAULT_S: f32 = 60.0;
 
+// Rebuilt from live assignments each tick so handoffs and retargeting cannot
+// leave a dock or an aisle permanently claimed.
+struct DispatchAccess {
+    pickup_aisles: Vec<bool>,
+    pickup_docks: Vec<bool>,
+    putaway_aisles: Vec<bool>,
+}
+
+impl DispatchAccess {
+    fn clear(&mut self) {
+        self.pickup_aisles.fill(false);
+        self.pickup_docks.fill(false);
+        self.putaway_aisles.fill(false);
+    }
+
+    fn claim(&mut self, world: &CompiledWorld, traffic: &TrafficCoordinator, task: &Task) {
+        let slots = &world.slots;
+        if task.kind == TaskKind::Putaway {
+            let aisle = slots.aisle_id[task.target_slot.index()];
+            if aisle.is_valid() {
+                self.putaway_aisles[aisle.index()] = true;
+            }
+        }
+        if !task.source_slot.is_valid()
+            || !matches!(task.status, TaskStatus::Assigned | TaskStatus::PickingUp)
+        {
+            return;
+        }
+        let src = task.source_slot.index();
+        let aisle = slots.aisle_id[src];
+        if aisle.is_valid() {
+            self.pickup_aisles[aisle.index()] = true;
+        }
+        // Only serialize approaches that share maneuvering space. Once the
+        // truck is travelling loaded the next pickup can start.
+        if slots.dock_id[src].is_valid() {
+            let nodes = &world.topology.nodes;
+            let group = nodes[slots.approach_node[src].index()].conflict_group;
+            for dock in &world.docks {
+                let other = nodes[dock.approach_node.index()].conflict_group;
+                if group == other || traffic.group_conflicts[group.index()].contains(&other) {
+                    self.pickup_docks[dock.id.index()] = true;
+                }
+            }
+        }
+    }
+
+    fn available(&self, world: &CompiledWorld, inbound: &inbound::Inbound, task: &Task) -> bool {
+        let slots = &world.slots;
+        let src = task.source_slot.index();
+        let dock = slots.dock_id[src];
+        if task.kind != TaskKind::Putaway || !inbound.contains(dock, task.id) {
+            return self.pickup_aisles.get(slots.aisle_id[src].index()) != Some(&true);
+        }
+        let target_aisle = slots.aisle_id[task.target_slot.index()];
+        !self.pickup_docks[dock.index()]
+            && self.putaway_aisles.get(target_aisle.index()) != Some(&true)
+    }
+}
+
 pub struct WarehouseSimulation {
     pub engine: SimEngine,
     pub wms: WmsState,
@@ -129,7 +189,7 @@ pub struct WarehouseSimulation {
     hold_until_s: Vec<f32>,
     slot_scratch: Vec<SlotCandidateFeatures>,
     dispatch_scratch: Vec<DispatchCandidateFeatures>,
-    busy_pickups: Vec<bool>,
+    dispatch_access: DispatchAccess,
     reach: ReachCache,
     next_obstacle_id: u32,
     pub shift: Option<crate::shift::ShiftDriver>,
@@ -144,7 +204,7 @@ impl WarehouseSimulation {
         let mut sim = Self {
             engine,
             wms,
-            inbound: inbound::Inbound::new(&world, &traffic),
+            inbound: inbound::Inbound::new(&world),
             outbound: world
                 .docks
                 .iter()
@@ -159,7 +219,11 @@ impl WarehouseSimulation {
             hold_until_s: vec![0.0; n],
             slot_scratch: Vec::with_capacity(64),
             dispatch_scratch: Vec::with_capacity(64),
-            busy_pickups: vec![false; world.topology.aisles.len()],
+            dispatch_access: DispatchAccess {
+                pickup_aisles: vec![false; world.topology.aisles.len()],
+                pickup_docks: vec![false; world.docks.len()],
+                putaway_aisles: vec![false; world.topology.aisles.len()],
+            },
             reach: ReachCache::default(),
             next_obstacle_id: 1,
             shift: None,
@@ -243,6 +307,14 @@ impl WarehouseSimulation {
         Ok(())
     }
 
+    pub fn can_seed_inventory(&self) -> bool {
+        // Housekeeping (charging or parking) can start on the very first
+        // tick. Only cargo work conflicts with seeding the inventory.
+        self.engine.pallets.records.is_empty()
+            && self.inbound_waiting() == 0
+            && self.wms.waiting_for_vacancy.is_empty()
+    }
+
     pub fn start_shift(&mut self, plan: crate::shift::ShiftPlan) -> Result<(), &'static str> {
         if self
             .shift
@@ -260,6 +332,7 @@ impl WarehouseSimulation {
         match self.shift.as_mut() {
             Some(s) if !s.finished(tick) => {
                 s.end_tick = tick;
+                s.stopped = true;
                 Ok(())
             }
             _ => Err("no shift is running"),
@@ -312,7 +385,8 @@ impl WarehouseSimulation {
                 return false;
             }
             let at = forklifts.pose(i).position();
-            let approach = world.topology.nodes[world.slots.approach_node[slot.index()].index()].pos;
+            let approach =
+                world.topology.nodes[world.slots.approach_node[slot.index()].index()].pos;
             !corridor_clear(&[body], world.slots.position(slot), at, reach)
                 || !corridor_clear(&[body], at, approach, reach)
         });
@@ -438,10 +512,7 @@ impl WarehouseSimulation {
                 self.engine.forklifts.status_flags[i] &= !status_flags::EVACUATING;
                 (DecisionLayer::WmsDispatch, reason::TRIP_CANCELLED, tid.0)
             }
-            (
-                TaskKind::Putaway | TaskKind::Retrieve | TaskKind::Relocate,
-                TaskStatus::Assigned,
-            ) => {
+            (TaskKind::Putaway | TaskKind::Retrieve | TaskKind::Relocate, TaskStatus::Assigned) => {
                 if self.goal_check(i).slot_open(task.source_slot)
                     || self.wms.unassign_task(fid).is_none()
                 {
@@ -480,7 +551,11 @@ impl WarehouseSimulation {
                     return;
                 };
                 self.engine.forklifts.target_slot[i] = chosen;
-                (DecisionLayer::WmsSlotting, reason::SLOT_RETARGETED, chosen.0)
+                (
+                    DecisionLayer::WmsSlotting,
+                    reason::SLOT_RETARGETED,
+                    chosen.0,
+                )
             }
             _ => return,
         };
@@ -644,16 +719,11 @@ impl WarehouseSimulation {
         let n = self.engine.forklifts.len();
         let tick = self.engine.tick;
 
-        self.busy_pickups.fill(false);
+        self.dispatch_access.clear();
         for id in &self.wms.active_task_by_forklift {
-            if let Some(t) = self.wms.tasks.get(id.index())
-                && t.source_slot.is_valid()
-                && matches!(t.status, TaskStatus::Assigned | TaskStatus::PickingUp)
-            {
-                let aisle = self.engine.world.slots.aisle_id[t.source_slot.index()];
-                if aisle.is_valid() {
-                    self.busy_pickups[aisle.index()] = true;
-                }
+            if let Some(task) = self.wms.tasks.get(id.index()) {
+                self.dispatch_access
+                    .claim(&self.engine.world, &self.traffic, task);
             }
         }
         for i in 0..n {
@@ -715,7 +785,7 @@ impl WarehouseSimulation {
                     pos,
                     nearest: None,
                 };
-                self.wms.build_dispatch_candidates_for_aisles(
+                self.wms.build_dispatch_candidates_filtered(
                     &self.engine.world,
                     pos,
                     spec,
@@ -723,7 +793,10 @@ impl WarehouseSimulation {
                     soc,
                     tick,
                     &self.traffic.aisle_congestion,
-                    &self.busy_pickups,
+                    |task| {
+                        self.dispatch_access
+                            .available(&self.engine.world, &self.inbound, task)
+                    },
                     32,
                     &mut |goal, point| check.open(goal, point),
                     &mut self.dispatch_scratch,
@@ -739,11 +812,10 @@ impl WarehouseSimulation {
                 match dec.action.checked(&self.dispatch_scratch) {
                     DispatchAction::AssignTask(tid) => {
                         if self.wms.assign_task(fid, tid, tick) {
-                            let src = self.wms.tasks[tid.index()].source_slot;
-                            let aisle = self.engine.world.slots.aisle_id[src.index()];
-                            if aisle.is_valid() {
-                                self.busy_pickups[aisle.index()] = true;
-                            }
+                            let task = &self.wms.tasks[tid.index()];
+                            self.dispatch_access
+                                .claim(&self.engine.world, &self.traffic, task);
+                            let src = task.source_slot;
                             self.engine.forklifts.target_slot[i] = src;
                             self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
                             let goal = self.engine.world.slots.approach_node[src.index()];

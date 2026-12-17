@@ -50,6 +50,8 @@ pub struct ShiftDriver {
     pub start_tick: u64,
     pub end_tick: u64,
     pub stats: ShiftStats,
+    pub seeded_pallets: usize,
+    pub stopped: bool,
     rng: DeterministicRng,
     next_command: u64,
     inbound_due: f64,
@@ -85,6 +87,24 @@ impl ShiftPlan {
         Ok(())
     }
 
+    pub fn duration_ticks(&self, dt: f32) -> Result<u64, &'static str> {
+        self.validate()?;
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err("invalid simulation step");
+        }
+        // Keep generation bounded even for externally supplied rates. Neither
+        // stream may produce more than one request per tick at peak demand.
+        let peak = PROFILE.into_iter().fold(0.0_f32, f32::max);
+        if self.inbound_per_hour.max(self.outbound_per_hour) * peak * dt > 3600.0 {
+            return Err("shift rate exceeds one request per direction per tick at peak demand");
+        }
+        let ticks = f64::from(self.hours) * 3600.0 / f64::from(dt);
+        // Both inputs are f32. Don't add a whole step when an integral
+        // duration (e.g. two minutes) lands just above the tick boundary.
+        let tolerance = (ticks * f64::from(f32::EPSILON)).min(0.5);
+        Ok((ticks - tolerance).ceil().max(1.0) as u64)
+    }
+
     pub fn demand_factor(&self, elapsed_h: f32) -> f32 {
         let hour = (self.start_hour + elapsed_h).rem_euclid(24.0);
         let i = hour.floor() as usize % 24;
@@ -95,20 +115,39 @@ impl ShiftPlan {
 
 impl ShiftDriver {
     pub fn start(plan: ShiftPlan, sim: &mut WarehouseSimulation) -> Result<Self, &'static str> {
-        plan.validate()?;
-        let dt = sim.engine.config.dt;
-        let ticks = (f64::from(plan.hours) * 3600.0 / f64::from(dt)).ceil() as u64;
+        let ticks = plan.duration_ticks(sim.engine.config.dt)?;
+        let world = &sim.engine.world;
+        if plan.inbound_per_hour > 0.0
+            && !world
+                .docks
+                .iter()
+                .any(|d| matches!(d.kind, DockKind::Inbound | DockKind::AutoConveyorIn))
+        {
+            return Err("inbound demand requires an inbound dock");
+        }
+        if plan.outbound_per_hour > 0.0
+            && !world
+                .docks
+                .iter()
+                .any(|d| matches!(d.kind, DockKind::Outbound | DockKind::AutoConveyorOut))
+        {
+            return Err("outbound demand requires an outbound dock");
+        }
+        if world.pallets.is_empty() && (plan.initial_fill > 0.0 || plan.inbound_per_hour > 0.0) {
+            return Err("initial inventory and inbound demand require a pallet type");
+        }
         let start_tick = sim.engine.tick;
         let end_tick = start_tick
             .checked_add(ticks)
             .ok_or("shift end tick overflow")?;
         let mut rng = DeterministicRng::from_key(plan.seed, 77, start_tick);
+        let mut seeded_pallets = 0;
         if plan.initial_fill > 0.0 {
-            if !sim.wms.tasks.is_empty() || !sim.engine.pallets.records.is_empty() {
+            if !sim.can_seed_inventory() {
                 return Err("inventory can only be seeded before any work");
             }
             let world = sim.engine.world.clone();
-            sim.wms.seed_initial_inventory(
+            seeded_pallets = sim.wms.seed_initial_inventory(
                 &world,
                 &mut sim.engine.slots,
                 &mut sim.engine.pallets,
@@ -116,6 +155,9 @@ impl ShiftDriver {
                 plan.skus,
                 &mut rng,
             );
+            for pallet in &mut sim.engine.pallets.records {
+                pallet.created_tick = start_tick;
+            }
         }
         let docks = sim.engine.world.docks.len();
         Ok(Self {
@@ -123,6 +165,8 @@ impl ShiftDriver {
             start_tick,
             end_tick,
             stats: ShiftStats::default(),
+            seeded_pallets,
+            stopped: false,
             rng,
             next_command: COMMAND_BASE + start_tick * 1000,
             inbound_due: 0.0,

@@ -890,7 +890,7 @@ impl WmsState {
         max_k: usize,
         out: &mut Vec<DispatchCandidateFeatures>,
     ) {
-        self.build_dispatch_candidates_for_aisles(
+        self.build_dispatch_candidates_filtered(
             world,
             agent_pos,
             vehicle,
@@ -898,7 +898,7 @@ impl WmsState {
             soc,
             tick,
             aisle_congestion,
-            &[],
+            |_| true,
             max_k,
             &mut |_, _| true,
             out,
@@ -906,7 +906,7 @@ impl WmsState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_dispatch_candidates_for_aisles(
+    pub(crate) fn build_dispatch_candidates_filtered(
         &self,
         world: &CompiledWorld,
         agent_pos: Vec2,
@@ -915,7 +915,7 @@ impl WmsState {
         soc: f32,
         tick: u64,
         aisle_congestion: &[f32],
-        busy_pickups: &[bool],
+        available: impl Fn(&Task) -> bool,
         max_k: usize,
         open: &mut dyn FnMut(ovo_schema::ids::NodeId, Vec2) -> bool,
         out: &mut Vec<DispatchCandidateFeatures>,
@@ -971,11 +971,14 @@ impl WmsState {
             if !t.can_assign_to(world, vehicle, pallets) {
                 continue;
             }
-            let pickup = world.slots.aisle_id[t.source_slot.index()];
             let fixed_target = t.kind != TaskKind::Putaway || self.pinned_targets.contains(&tid);
-            let mut slot_open =
-                |slot: SlotId| open(world.slots.approach_node[slot.index()], world.slots.position(slot));
-            if busy_pickups.get(pickup.index()) == Some(&true)
+            let mut slot_open = |slot: SlotId| {
+                open(
+                    world.slots.approach_node[slot.index()],
+                    world.slots.position(slot),
+                )
+            };
+            if !available(t)
                 || !slot_open(t.source_slot)
                 || (fixed_target && !slot_open(t.target_slot))
             {
@@ -1062,7 +1065,9 @@ impl WmsState {
                 }
             }
             TaskKind::EvacuateToParking => {
-                if let Some(holder) = self.parking_reserved_by.get_mut(task.parking_bay_id.index())
+                if let Some(holder) = self
+                    .parking_reserved_by
+                    .get_mut(task.parking_bay_id.index())
                 {
                     *holder = ForkliftId::INVALID;
                 }
@@ -1309,23 +1314,26 @@ impl WmsState {
         let target =
             ((world.slots.rack_slot_ids.len() as f32) * fill_ratio.clamp(0.0, 0.95)) as usize;
         let skus = sku_count.max(1);
-        for &sid in &world.slots.rack_slot_ids {
-            if placed >= target {
-                break;
-            }
-            if rng.next_f32() > fill_ratio * 1.15 {
-                continue;
-            }
-            let sku_id = 1 + (rng.next_u32() % skus);
-            if world.slots.pos_z[sid.index()]
-                > world
-                    .vehicles
-                    .iter()
-                    .map(|v| v.max_lift_height_m)
-                    .fold(0.0f32, f32::max)
+        let Some(pallet) = world.pallets.first() else {
+            return 0;
+        };
+        // Sampling without replacement prevents high fills from populating
+        // only the first aisles in layout order.
+        let mut available = world.slots.rack_slot_ids.clone();
+        while placed < target && !available.is_empty() {
+            let sid = available.swap_remove(rng.range_usize(available.len()));
+            let i = sid.index();
+            let limit = pallet
+                .max_mass_kg
+                .min(world.slots.max_weight_kg[i])
+                .min(1200.0);
+            let mass = rng.range_f32(300.0_f32.min(limit), limit);
+            if slots.occupancy[i] != SlotOccupancy::Empty
+                || validate_storage(world, slots, sid, pallet, mass).is_err()
             {
                 continue;
             }
+            let sku_id = 1 + (rng.next_u32() % skus);
             let vel = if sku_id <= skus / 5 {
                 VelocityClass::A
             } else if sku_id <= skus / 2 {
@@ -1333,7 +1341,6 @@ impl WmsState {
             } else {
                 VelocityClass::C
             };
-            let mass = rng.range_f32(300.0, 1200.0);
             let pid = pallets.spawn(0, sku_id, mass, vel, sid, 0);
             if slots.commit_place(sid, pid) {
                 self.slot_index.mark_occupied(sid, sku_id);

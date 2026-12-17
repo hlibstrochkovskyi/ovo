@@ -78,7 +78,8 @@ fn a_burst_larger_than_all_docks_drains_exactly_once() {
             let r = sim.inbound_receipt(id).unwrap();
             assert_eq!(r.status, InboundStatus::Completed);
             assert!(r.admitted_tick.unwrap() >= next);
-            next = (r.admitted_tick.unwrap() + 1600).max(r.completed_tick.unwrap() + 1);
+            next = r.admitted_tick.unwrap() + 1600;
+            assert!(r.completed_tick.unwrap() >= r.admitted_tick.unwrap());
             let task = &sim.wms.tasks[r.task_id.unwrap().index()];
             assert_eq!(task.sku_id, id as u32);
             assert!(targets.insert(task.target_slot));
@@ -179,6 +180,66 @@ fn invalid_full_and_conflicting_requests_do_not_mutate_inventory() {
 }
 
 #[test]
+fn full_dock_reuses_the_picked_slot_before_storage_finishes() {
+    let mut sim = warehouse(1);
+    sim.fault_forklift(ovo_schema::ids::ForkliftId::new(0), 4801)
+        .unwrap();
+    for id in 1..=4 {
+        sim.enqueue_inbound(&put(&sim, id, "IN-00")).unwrap();
+    }
+    for _ in 0..4801 {
+        sim.step();
+    }
+    let dock = &sim.inbound_docks()[0];
+    assert_eq!(dock.active_commands, [1, 2, 3]);
+    assert_eq!(dock.active_command, Some(1));
+    assert_eq!(dock.waiting, 1);
+    assert_eq!(sim.engine.pallets.records.len(), 3);
+    let mut sources = HashSet::new();
+    for id in 1..=3 {
+        let r = sim.inbound_receipt(id).unwrap();
+        assert_eq!(r.admitted_tick, Some((id - 1) * 1600));
+        let task = &sim.wms.tasks[r.task_id.unwrap().index()];
+        assert!(sources.insert(task.source_slot));
+        assert_eq!(
+            sim.engine.slots.pallet_id[task.source_slot.index()],
+            task.pallet_id
+        );
+    }
+
+    for _ in 0..4000 {
+        sim.step();
+        if sim.engine.forklifts.carried_pallet[0].is_valid() {
+            break;
+        }
+    }
+    assert!(sim.engine.forklifts.carried_pallet[0].is_valid());
+    let picked = sim.wms.active_task_by_forklift[0];
+    let source = sim.wms.tasks[picked.index()].source_slot;
+    assert_eq!(
+        sim.engine.slots.occupancy[source.index()],
+        SlotOccupancy::Empty
+    );
+    assert_eq!(sim.inbound_waiting(), 1);
+    let tick = sim.engine.tick;
+    sim.step();
+    let r = sim.inbound_receipt(4).unwrap();
+    assert_eq!(r.admitted_tick, Some(tick));
+    let replacement = &sim.wms.tasks[r.task_id.unwrap().index()];
+    assert_eq!(replacement.source_slot, source);
+    assert_eq!(
+        sim.engine.slots.pallet_id[source.index()],
+        replacement.pallet_id
+    );
+    assert_eq!(sim.inbound_docks()[0].completed, 0);
+    assert_eq!(sim.inbound_docks()[0].active_commands, [1, 2, 3, 4]);
+    run_until_parked(&mut sim, 4, 24000);
+    assert_eq!(sim.inbound_docks()[0].completed, 4);
+    assert!(sim.inbound_docks()[0].active_commands.is_empty());
+    assert_eq!(sim.engine.total_collisions, 0);
+}
+
+#[test]
 fn service_interval_uses_simulation_time_even_when_storage_finishes_early() {
     let mut spec = driving_school_spec(4.2);
     spec.docks[0].throughput_pallets_per_hr = 18.0;
@@ -210,25 +271,52 @@ fn hub() -> WarehouseSimulation {
 }
 
 #[test]
-fn shared_aprons_serve_oldest_requests_and_release_independent_docks() {
+fn shared_aprons_allow_simultaneous_admission() {
     let mut sim = hub();
     for (id, dock) in [(12, "IN-01"), (3, "IN-00"), (1, "IN-02"), (5, "IN-03")] {
         sim.enqueue_inbound(&put(&sim, id, dock)).unwrap();
     }
     sim.step();
-    assert_eq!(sim.inbound_waiting(), 2);
-    for id in [12, 5] {
+    assert_eq!(sim.inbound_waiting(), 0);
+    for id in [12, 3, 1, 5] {
         assert_eq!(
             sim.inbound_receipt(id).unwrap().status,
             InboundStatus::Admitted
         );
     }
-    for id in [1, 3] {
-        assert_eq!(
-            sim.inbound_receipt(id).unwrap().status,
-            InboundStatus::Queued
-        );
+}
+
+#[test]
+fn shared_approach_is_released_when_the_loaded_truck_leaves() {
+    use ovo_sim::wms::TaskStatus;
+    let mut sim = hub();
+    for (id, dock, aisle) in [(1, "IN-00", 0), (2, "IN-01", 1)] {
+        let slots = &sim.engine.world.slots;
+        let slot = slots
+            .rack_slot_ids
+            .iter()
+            .find(|s| slots.aisle_id[s.index()].index() == aisle)
+            .unwrap();
+        let mut command = put(&sim, id, dock);
+        if let WmsCommand::Putaway { target_address, .. } = &mut command {
+            *target_address = Some(slots.addresses[slot.index()].clone());
+        }
+        sim.enqueue_inbound(&command).unwrap();
     }
+    sim.step();
+    let tasks = [1, 2].map(|id| sim.inbound_receipt(id).unwrap().task_id.unwrap());
+    let states = |s: &WarehouseSimulation| tasks.map(|tid| s.wms.tasks[tid.index()].status);
+    assert!(states(&sim).contains(&TaskStatus::Pending));
+    assert!(states(&sim).contains(&TaskStatus::Assigned));
+    for _ in 0..4000 {
+        sim.step();
+        if !states(&sim).contains(&TaskStatus::Pending) {
+            break;
+        }
+    }
+    assert!(states(&sim).contains(&TaskStatus::InTransitLoaded));
+    assert!(states(&sim).contains(&TaskStatus::Assigned));
+    assert_eq!(sim.engine.total_collisions, 0);
 }
 
 fn run_until_parked(sim: &mut WarehouseSimulation, orders: u64, limit: u64) {
@@ -293,6 +381,33 @@ fn mega_fleet_clears_a_wave_through_tight_aisles() {
         sim.wms.slot_index.free_rack_count() + orders as usize,
         sim.engine.world.slots.rack_slot_ids.len()
     );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "long mixed inbound wave")]
+fn mixed_inbound_wave_clears_the_shared_road_to_parking() {
+    let mut sim = hub();
+    let classes = [VelocityClass::A, VelocityClass::B, VelocityClass::C];
+    for id in 1..=48 {
+        let mut command = put(&sim, id, &format!("IN-{:02}", (id - 1) % 6));
+        if let WmsCommand::Putaway {
+            mass_kg,
+            velocity_class,
+            ..
+        } = &mut command
+        {
+            *mass_kg = 450.0;
+            *velocity_class = classes[id as usize % 3];
+        }
+        sim.enqueue_inbound(&command).unwrap();
+    }
+    run_until_parked(&mut sim, 48, 75000);
+    assert_eq!(sim.engine.total_collisions, 0);
+    assert_eq!(sim.inbound_waiting(), 0);
+    for dock in sim.inbound_docks() {
+        assert_eq!(dock.completed, 8);
+        assert!(dock.active_commands.is_empty());
+    }
 }
 
 #[test]
