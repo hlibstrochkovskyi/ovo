@@ -4,6 +4,7 @@ use ovo_schema::spec::LayoutSpec;
 use ovo_server::{AppState, Recording, TimedInput, build_router, with_static_files};
 use ovo_sim::engine::SimConfig;
 use ovo_sim::nn::MlpModel;
+use ovo_sim::shift::ShiftPlan;
 use ovo_sim::surrogate::SurrogateEngine;
 use ovo_sim::wms::{AbcCongestionSlotter, HeuristicDispatcher};
 use std::collections::BTreeMap;
@@ -22,8 +23,8 @@ const DEFAULT_WEB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/dist")
 
 const HELP: &str = r#"OVO warehouse simulator
 
-ovo-server [serve] [--port 8787] [--demo 24] [--recording FILE] [--pilot-model FILE] [--web DIR]
-ovo-server run [--ticks N] [--demo N | --events FILE] [--save FILE] [--recording FILE] [--pilot-model FILE]
+ovo-server [serve] [--port 8787] [--demo 24 | --shift-plan FILE] [--recording FILE] [--pilot-model FILE] [--web DIR]
+ovo-server run [--ticks N] [--demo N | --events FILE | --shift-plan FILE] [--save FILE] [--recording FILE] [--pilot-model FILE]
 ovo-server shift [--hours 8] [--rate 300] [--fill 0.45] [--skus 500] [--seed 42]
 ovo-server layout [--format json|yaml]
 ovo-server validate
@@ -33,6 +34,11 @@ The default hub has 64 forklifts. The server listens on localhost and starts pau
 Serve opens Mission Control at the root URL from web/dist or --web DIR.
 Use --demo to queue inbound pallets across the available inbound docks.
 Run advances the physical simulation by N ticks. Events use absolute ticks in order.
+Use --shift-plan FILE to schedule physical demand from a JSON plan. For example
+{"hours":1,"inbound_per_hour":40,"outbound_per_hour":40,"start_hour":9,"initial_fill":0.3,"skus":400,"seed":7}
+Run defaults to the duration of a new plan when --ticks is omitted. Serve starts paused.
+Events can also use {"tick":0,"action":"start_shift","plan":{...}} and {"tick":100,"action":"stop_shift"}.
+Stopping demand leaves existing orders and inventory intact.
 Shift runs the event-based simulation. Rate is demand arrivals per hour.
 Layout writes the selected layout to stdout. Validate prints its engineering report.
 Pilot model loads a trained driving-school checkpoint (training/train_pilot.py) as
@@ -227,7 +233,17 @@ async fn execute() -> Result<()> {
             Ok(TimedInput::swap_pilot_neural(start, model))
         })
         .transpose()?;
-    let mut events = if command == "run"
+    let mut default_ticks = 0;
+    let mut events = if let Some(path) = options.take("--shift-plan") {
+        if report.latest_tick > start {
+            return Err(
+                "--shift-plan would discard the inputs recorded after the resume tick".into(),
+            );
+        }
+        let plan: ShiftPlan = serde_json::from_slice(&fs::read(path)?)?;
+        default_ticks = plan.duration_ticks(report.tick_seconds)?;
+        vec![TimedInput::start_shift(start, plan)]
+    } else if command == "run"
         && let Some(path) = options.take("--events")
     {
         serde_json::from_slice::<Vec<TimedInput>>(&fs::read(path)?)?
@@ -245,7 +261,7 @@ async fn execute() -> Result<()> {
         state.run_until(events, start).await?;
         return serve(state, port, web).await;
     }
-    let ticks = options.number("--ticks", 0_u64)?;
+    let ticks = options.number("--ticks", default_ticks)?;
     let end = start.checked_add(ticks).ok_or("tick overflow")?;
     let save = options.take("--save");
     options.finish()?;

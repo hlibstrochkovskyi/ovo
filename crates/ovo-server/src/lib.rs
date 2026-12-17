@@ -19,8 +19,9 @@ use ovo_sim::nn::{
 };
 use ovo_sim::pilot::DeterministicPilot;
 use ovo_sim::replay::{PackedForkliftFrame, ReplayRecorder};
-use ovo_sim::simulation::{WarehouseSimulation, check_obstacle_input};
+use ovo_sim::shift::ShiftPlan;
 use ovo_sim::simulation::inbound::{InboundError, InboundReceipt};
+use ovo_sim::simulation::{WarehouseSimulation, check_obstacle_input};
 use ovo_sim::state::DockPhase;
 use ovo_sim::trace::DecisionTrace;
 use ovo_sim::wms::{AbcCongestionSlotter, CommandAck, HeuristicDispatcher, TaskKind, TaskStatus};
@@ -32,7 +33,7 @@ use tokio::sync::RwLock;
 mod recording;
 mod web;
 mod world_view;
-pub use recording::{Recording, RunReport, TimedInput};
+pub use recording::{Recording, RunReport, ShiftReport, TimedInput};
 pub use web::with_static_files;
 
 pub struct AppState {
@@ -53,6 +54,10 @@ struct Session {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Input {
+    StartShift {
+        plan: ShiftPlan,
+    },
+    StopShift,
     Command {
         command: WmsCommand,
     },
@@ -117,6 +122,7 @@ impl Effect {
 impl Input {
     fn validate(&self, fleet_size: usize, tick: u64) -> Result<(), &'static str> {
         match self {
+            Self::StartShift { plan } => plan.validate(),
             Self::FaultForklift { forklift_id, .. } | Self::RepairForklift { forklift_id }
                 if *forklift_id as usize >= fleet_size =>
             {
@@ -152,6 +158,16 @@ impl Input {
 
     fn apply(&self, sim: &mut WarehouseSimulation) -> Effect {
         match self {
+            Self::StartShift { plan } => {
+                if let Err(why) = sim.start_shift(plan.clone()) {
+                    return Effect::Rejected(why);
+                }
+            }
+            Self::StopShift => {
+                if let Err(why) = sim.stop_shift() {
+                    return Effect::Rejected(why);
+                }
+            }
             Self::Command { command } => return Effect::Command(sim.submit_command(command)),
             Self::Enqueue { command } => return Effect::Inbound(sim.enqueue_inbound(command)),
             Self::CancelInbound { command_id } => {

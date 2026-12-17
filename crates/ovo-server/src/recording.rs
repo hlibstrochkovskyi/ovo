@@ -3,6 +3,7 @@ use axum::{Json, extract::State};
 use ovo_schema::spec::{LayoutSpec, VelocityClass, WmsCommand};
 use ovo_sim::engine::SimConfig;
 use ovo_sim::kpi::KpiSnapshot;
+use ovo_sim::shift::{ShiftPlan, ShiftStats};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -16,6 +17,13 @@ pub struct TimedInput {
 }
 
 impl TimedInput {
+    pub fn start_shift(tick: u64, plan: ShiftPlan) -> Self {
+        Self {
+            tick,
+            input: Input::StartShift { plan },
+        }
+    }
+
     pub fn swap_pilot_neural(tick: u64, model: ovo_sim::nn::MlpModel) -> Self {
         Self {
             tick,
@@ -36,7 +44,20 @@ pub struct Recording {
 }
 
 #[derive(Serialize)]
+pub struct ShiftReport {
+    pub plan: ShiftPlan,
+    pub start_tick: u64,
+    pub end_tick: u64,
+    pub stopped: bool,
+    pub seeded_pallets: usize,
+    pub stats: ShiftStats,
+}
+
+#[derive(Serialize)]
 pub struct RunReport {
+    pub shift: Option<ShiftReport>,
+    pub can_seed_inventory: bool,
+    pub tick_seconds: f32,
     pub running: bool,
     pub speed: u32,
     pub pilot: &'static str,
@@ -56,6 +77,16 @@ impl Session {
 
     fn report(&self) -> RunReport {
         RunReport {
+            shift: self.sim.shift.as_ref().map(|driver| ShiftReport {
+                plan: driver.plan.clone(),
+                start_tick: driver.start_tick,
+                end_tick: driver.end_tick,
+                stopped: driver.stopped,
+                seeded_pallets: driver.seeded_pallets,
+                stats: driver.stats,
+            }),
+            can_seed_inventory: self.sim.can_seed_inventory(),
+            tick_seconds: self.config.dt,
             running: self.running,
             speed: self.speed,
             pilot: self.sim.pilot.name(),

@@ -68,3 +68,35 @@ fn seeded_shift_is_reproducible_and_invalid_options_are_errors() {
         assert!(!output.stderr.is_empty());
     }
 }
+
+#[test]
+fn physical_plan_runs_to_duration_and_resumes_mid_shift() {
+    let dir = std::env::temp_dir().join(format!("ovo-shift-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let plan = dir.join("plan.json");
+    let save = dir.join("run.json");
+    std::fs::write(&plan, r#"{"hours":0.01,"inbound_per_hour":120,"outbound_per_hour":0,"seed":31,"initial_fill":0.3}"#).unwrap();
+    let path = plan.to_str().unwrap();
+    let record = save.to_str().unwrap();
+    let whole = run(&["run", "--preset", "school", "--shift-plan", path]);
+    let result: Value = serde_json::from_slice(&whole).unwrap();
+    assert_eq!(result["kpi"]["tick"], 720);
+    assert_eq!(result["shift"]["seeded_pallets"], 27);
+    assert_eq!(result["shift"]["stopped"], false);
+    run(&[
+        "run",
+        "--preset",
+        "school",
+        "--shift-plan",
+        path,
+        "--ticks",
+        "250",
+        "--save",
+        record,
+    ]);
+    assert_eq!(
+        whole,
+        run(&["run", "--recording", record, "--ticks", "470"])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

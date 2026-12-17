@@ -591,3 +591,103 @@ async fn obstacles_are_recorded_listed_replayed_and_cleared() {
     let after = call(&app, "/api/sim/obstacles", Value::Null, StatusCode::OK).await;
     assert!(after.as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn physical_shift_records_demand_rewinds_and_preserves_pending_work() {
+    use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
+    const STATUS: &str = "/api/sim/status";
+    let spec = mega_warehouse_spec(&MegaWarehouseConfig::hub());
+    let state = AppState::new(&spec, SimConfig::default()).unwrap();
+    let app = build_router(state.clone());
+    let initial = call(&app, STATUS, Value::Null, StatusCode::OK).await;
+    assert!(initial["shift"].is_null());
+    assert_eq!(initial["can_seed_inventory"], true);
+    let start = json!({"action":"start_shift", "plan":{
+        "hours":1.0, "inbound_per_hour":360.0, "outbound_per_hour":360.0,
+        "seed":17, "initial_fill":0.3, "start_hour":9, "skus":100
+    }});
+    let stop = json!({"action":"stop_shift"});
+    call(&app, CONTROL, stop.clone(), StatusCode::CONFLICT).await;
+    let mut invalid = start.clone();
+    invalid["plan"]["initial_fill"] = json!(1.1);
+    call(&app, CONTROL, invalid, StatusCode::UNPROCESSABLE_ENTITY).await;
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"step","ticks":5}),
+        StatusCode::OK,
+    )
+    .await;
+    call(&app, CONTROL, start.clone(), StatusCode::OK).await;
+    call(&app, CONTROL, start.clone(), StatusCode::CONFLICT).await;
+    let seeded = call(&app, STATUS, Value::Null, StatusCode::OK).await;
+    assert_eq!(seeded["input_count"], 1);
+    assert_eq!(seeded["running"], false);
+    assert_eq!(seeded["shift"]["start_tick"], 5);
+    assert_eq!(seeded["shift"]["end_tick"], 72005);
+    assert_eq!(seeded["can_seed_inventory"], false);
+    let expected = initial["kpi"]["free_rack_slots"].as_u64().unwrap() * 3 / 10;
+    assert_eq!(seeded["shift"]["seeded_pallets"], expected);
+    let slots = raw(&app, "/api/sim/slots").await.1;
+    assert_eq!(
+        slots[8..]
+            .iter()
+            .map(|b| b.count_ones() as u64)
+            .sum::<u64>(),
+        expected
+    );
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"step","ticks":400}),
+        StatusCode::OK,
+    )
+    .await;
+    let live = call(&app, STATUS, Value::Null, StatusCode::OK).await;
+    assert_eq!(live["shift"]["stats"]["inbound_requested"], 2);
+    assert_eq!(live["shift"]["stats"]["outbound_requested"], 2);
+    call(&app, CONTROL, stop, StatusCode::OK).await;
+    let stopped = call(&app, STATUS, Value::Null, StatusCode::OK).await;
+    assert_eq!(stopped["shift"]["stopped"], true);
+    assert_eq!(stopped["kpi"], live["kpi"]);
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"step","ticks":400}),
+        StatusCode::OK,
+    )
+    .await;
+    let end = call(&app, STATUS, Value::Null, StatusCode::OK).await;
+    assert_eq!(end["shift"], stopped["shift"]);
+    assert_eq!(end["input_count"], 2);
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"seek","tick":4}),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(state.report().await.shift.is_none());
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"seek","tick":5}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(raw(&app, "/api/sim/slots").await.1, slots);
+    call(&app, CONTROL, start, StatusCode::CONFLICT).await;
+    let restored = state.recording().await.restore().unwrap();
+    let replay = build_router(restored);
+    call(
+        &replay,
+        CONTROL,
+        json!({"action":"seek","tick":805}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        call(&replay, STATUS, Value::Null, StatusCode::OK).await,
+        end
+    );
+}
