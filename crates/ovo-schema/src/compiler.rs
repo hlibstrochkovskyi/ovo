@@ -1002,12 +1002,11 @@ fn compile_parametric_storage_zone(
         local_aisle_idx += 1;
     }
 
+    let clear_half_w = connector_half_width(spec);
     let mut zone_cols: Vec<Vec<NodeId>> = Vec::new();
     for mut col in cross_aisle_nodes {
         col.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if col.len() >= 2 {
-            zone_cols.push(col.iter().map(|&(_, nid)| nid).collect());
-        }
+        let mut unbroken = col.len() >= 2;
         for pair in col.windows(2) {
             let n0 = pair[0].1;
             let n1 = pair[1].1;
@@ -1015,6 +1014,19 @@ fn compile_parametric_storage_zone(
             let p1 = topology.nodes[n1.index()].pos;
             let dist = p0.distance(p1);
             if dist < 1e-3 {
+                continue;
+            }
+            if !segment_is_clear(
+                p0,
+                p1,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                &[],
+                clear_half_w,
+            ) {
+                unbroken = false;
                 continue;
             }
             let cg = alloc_cg();
@@ -1043,6 +1055,9 @@ fn compile_parametric_storage_zone(
                 AisleId::INVALID,
                 cg,
             );
+        }
+        if unbroken {
+            zone_cols.push(col.iter().map(|&(_, nid)| nid).collect());
         }
     }
     if !zone_cols.is_empty() {
@@ -1988,7 +2003,7 @@ fn connect_cross_aisle_network(
             continue;
         };
         let d = pu.distance(probe);
-        let blocked = d > 12.0
+        let blocked = d > 14.0
             || junctions.iter().any(|&w| {
                 let pw = topology.nodes[w.index()].pos;
                 w != u
@@ -2008,7 +2023,7 @@ fn connect_cross_aisle_network(
         if blocked {
             continue;
         }
-        if let Some(v) = split_highway_at(topology, pu, Some(12.0), alloc_cg) {
+        if let Some(v) = split_highway_at(topology, pu, Some(14.0), alloc_cg) {
             while parent.len() < topology.nodes.len() {
                 parent.push(parent.len());
             }
@@ -2241,18 +2256,18 @@ fn connect_cross_aisle_network(
     };
     let mut contra_pairs = FxHashSet::default();
     for cols in zone_cross_columns {
-        if cols.len() < 3 {
+        let through_cols: Vec<&Vec<NodeId>> = cols
+            .iter()
+            .filter(|col| {
+                col.len() >= 2
+                    && on_highway(topology, col[0])
+                    && on_highway(topology, *col.last().unwrap())
+            })
+            .collect();
+        if through_cols.len() < 3 {
             continue;
         }
-        let all_through = cols.iter().all(|col| {
-            col.len() >= 2
-                && on_highway(topology, col[0])
-                && on_highway(topology, *col.last().unwrap())
-        });
-        if !all_through {
-            continue;
-        }
-        for (ci, col) in cols.iter().enumerate() {
+        for (ci, col) in through_cols.iter().enumerate() {
             let northbound = ci.is_multiple_of(2);
             for pair in col.windows(2) {
                 if northbound {

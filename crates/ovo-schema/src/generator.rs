@@ -120,12 +120,15 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
     let storage_x1 = w - 8.0;
 
     let rack = default_rack_spec(cfg.levels);
+    let cross_w = 5.0f32;
+    let cross_interval = 12u32;
+    let block_span = cross_interval as f32 * rack.bay_width_m + cross_w;
     let row_pitch = cfg.aisle_width_m + 2.0 * rack.rack_depth_m + rack.flue_gap_m;
     let mut pillars = Vec::new();
     if cfg.include_pillars && row_pitch >= 1.0 && w.is_finite() && d.is_finite() {
-        let mut px = 28.0;
+        let mut px = storage_x0 + cross_w + 0.5 * cross_interval as f32 * rack.bay_width_m;
         let mut pid = 0u32;
-        while px < w - 20.0 {
+        while px < storage_x1 - cross_w - 2.0 {
             let mut py = storage_y0 + 3.0 * row_pitch - 0.5 * rack.flue_gap_m;
             while py < storage_y1 - 14.0 {
                 if !cfg.g_shaped || px < w * 0.60 || py < d * 0.60 {
@@ -140,7 +143,7 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
                 }
                 py += 4.0 * row_pitch;
             }
-            px += 32.0;
+            px += block_span;
         }
     }
 

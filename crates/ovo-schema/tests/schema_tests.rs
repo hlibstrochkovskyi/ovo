@@ -493,3 +493,30 @@ fn divided_highway_intersections_stay_strongly_connected() {
         .count();
     assert!(crossing_junctions >= 4);
 }
+
+#[test]
+fn mega_and_large_pillars_clear_cross_aisles_and_connect_north() {
+    use ovo_schema::topology::EdgeKind;
+    for cfg in [MegaWarehouseConfig::default(), MegaWarehouseConfig::large()] {
+        let world = compile_layout(&mega_warehouse_spec(&cfg)).unwrap();
+        assert!(world.validation.is_valid(), "{:?}", world.validation.issues);
+        let contra_ca = world
+            .topology
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::CrossAisle && e.transit_penalty > 0.0)
+            .count();
+        assert!(contra_ca > 0);
+        for e in world
+            .topology
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::CrossAisle)
+        {
+            let a = world.topology.nodes[e.from.index()].pos;
+            let b = world.topology.nodes[e.to.index()].pos;
+            let mid = (a + b) * 0.5;
+            assert!(world.static_sdf.sample(mid) > 0.7);
+        }
+    }
+}
