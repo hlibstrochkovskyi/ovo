@@ -334,6 +334,47 @@ pub fn build_micro_observation(
     }
 }
 
+fn apply_pilot_action(
+    model: &MlpModel,
+    act: [f32; 2],
+    spec: &ovo_schema::spec::VehicleSpec,
+    max_v: f32,
+    residual_boost: f32,
+    residual_steer_tol: f32,
+    cmd: &mut ControlCmd,
+) {
+    let max_empty = spec.max_speed_empty_mps.max(0.5);
+    let max_steer = spec.max_steer_rad().max(0.1);
+    if let Some(scale) = model.residual_scale {
+        let base_v = (cmd.target_v_rear / max_empty).clamp(-1.0, 1.0);
+        let base_s = (cmd.target_steer_rad / max_steer).clamp(-1.0, 1.0);
+        let speed = (base_v + scale * act[0].clamp(-1.0, 1.0)).clamp(-1.0, 1.0) * max_empty;
+        let steer = (base_s + scale * act[1].clamp(-1.0, 1.0)).clamp(-1.0, 1.0) * max_steer;
+        if speed * cmd.target_v_rear > 0.0
+            && speed.abs() >= 0.35 * cmd.target_v_rear.abs()
+            && (steer - cmd.target_steer_rad).abs() < residual_steer_tol
+        {
+            cmd.target_v_rear = speed.signum()
+                * speed
+                    .abs()
+                    .min(cmd.target_v_rear.abs() * residual_boost)
+                    .min(max_v);
+            cmd.target_steer_rad = steer;
+        }
+    } else {
+        let speed = act[0].clamp(-1.0, 1.0) * max_empty;
+        let steer = act[1].clamp(-1.0, 1.0) * max_steer;
+        if speed * cmd.target_v_rear > 0.0
+            && speed.abs() >= 0.35 * cmd.target_v_rear.abs()
+            && (steer - cmd.target_steer_rad).abs() < 0.25
+        {
+            cmd.target_v_rear = speed.signum()
+                * speed.abs().min(cmd.target_v_rear.abs()).min(max_v);
+            cmd.target_steer_rad = steer;
+        }
+    }
+}
+
 pub struct NeuralPilot {
     pub model: MlpModel,
 }
@@ -359,6 +400,9 @@ impl MotionPilot for NeuralPilot {
     ) -> ControlCmd {
         let mut cmd = DeterministicPilot.compute_command(view, agent_idx, route, active_task, dt);
         let f = view.forklifts;
+        if f.status_flags[agent_idx] & crate::state::status_flags::SHIELD_ACTIVE != 0 {
+            return cmd;
+        }
         let Some(task) = active_task else {
             return cmd;
         };
@@ -417,15 +461,39 @@ impl MotionPilot for NeuralPilot {
             build_micro_observation(view, agent_idx, goal, 0.15, &mut obs);
             let mut act = [0.; 2];
             if self.model.forward_stack::<256>(&obs, &mut act).is_ok() {
-                let speed = act[0].clamp(-1., 1.) * spec.max_speed_empty_mps;
-                let steer = act[1].clamp(-1., 1.) * spec.max_steer_rad();
-                if speed * cmd.target_v_rear > 0.0
-                    && speed.abs() >= 0.35 * cmd.target_v_rear.abs()
-                    && (steer - cmd.target_steer_rad).abs() < 0.25
-                {
-                    cmd.target_v_rear = speed.signum() * speed.abs().min(cmd.target_v_rear.abs());
-                    cmd.target_steer_rad = steer;
+                let mut max_v = if loaded {
+                    spec.max_speed_loaded_mps
+                } else {
+                    spec.max_speed_empty_mps
                 }
+                .min(edge.speed_limit_mps);
+                if f.mast_h[agent_idx] > spec.elevated_threshold_m {
+                    max_v = max_v.min(spec.max_elevated_speed_mps);
+                }
+                let turning = route.nodes.get(route.cursor + 2).is_some_and(|id| {
+                    let out = view.world.topology.nodes[id.index()].pos - node.pos;
+                    delta.dot(out) < 0.92 * delta.norm() * out.norm()
+                });
+                let max_idx = route.base_len.saturating_sub(1).min(route.nodes.len() - 1);
+                let approaching_hold =
+                    route.base_len < route.nodes.len() && max_idx == route.cursor + 2;
+                let min_sdf = obs[14..20].iter().copied().fold(1.0f32, f32::min) * 3.0;
+                let front_clear = obs[20].min(obs[21]).min(obs[51]) * 12.0;
+                let open_corridor = !parking
+                    && cmd.target_v_rear > 0.0
+                    && !turning
+                    && !approaching_hold
+                    && min_sdf > 0.35
+                    && front_clear > 4.0;
+                let boost = if open_corridor { 1.25 } else { 1.0 };
+                let steer_tol = if parking {
+                    0.06
+                } else if open_corridor {
+                    0.12
+                } else {
+                    0.08
+                };
+                apply_pilot_action(&self.model, act, spec, max_v, boost, steer_tol, &mut cmd);
             }
             return cmd;
         }
@@ -459,16 +527,10 @@ impl MotionPilot for NeuralPilot {
             } else {
                 spec.max_speed_empty_mps
             };
-            let speed = act[0].clamp(-1.0, 1.0) * spec.max_speed_empty_mps;
-            let steer = act[1].clamp(-1.0, 1.0) * spec.max_steer_rad();
-            if speed * cmd.target_v_rear > 0.0
-                && speed.abs() >= 0.35 * cmd.target_v_rear.abs()
-                && (steer - cmd.target_steer_rad).abs() < 0.25
-            {
-                cmd.target_v_rear = speed.signum()
-                    * speed.abs().min(cmd.target_v_rear.abs()).min(max_v);
-                cmd.target_steer_rad = steer;
-            }
+            let min_sdf = obs[14..20].iter().copied().fold(1.0f32, f32::min) * 3.0;
+            let aligned = obs[10].abs() < 0.05 && obs[11] > 0.99;
+            let boost = if aligned && min_sdf > 0.18 { 1.20 } else { 1.0 };
+            apply_pilot_action(&self.model, act, spec, max_v, boost, 0.10, &mut cmd);
         }
         cmd
     }

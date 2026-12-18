@@ -80,6 +80,28 @@ pub struct MicroArena {
     eligible_slots: Vec<SlotId>,
 }
 
+fn eval_policy_action(
+    model: &crate::nn::MlpModel,
+    obs: &[f32; MICRO_OBS_DIM],
+    base: impl FnOnce() -> [f32; 2],
+) -> Option<[f32; 2]> {
+    let mut action = [0.; 2];
+    model.forward_stack::<256>(obs, &mut action).ok()?;
+    if let Some(scale) = model.residual_scale {
+        let nom = base();
+        if nom[0].abs() < 1e-4 && nom[1].abs() < 1e-4 {
+            return Some([0.0, 0.0]);
+        }
+        let mut v = (nom[0] + scale * action[0].clamp(-1.0, 1.0)).clamp(-1.0, 1.0);
+        if nom[0].abs() > 0.03 && v * nom[0] < 0.35 * nom[0] * nom[0] {
+            v = 0.35 * nom[0];
+        }
+        action[0] = v;
+        action[1] = (nom[1] + scale * action[1].clamp(-1.0, 1.0)).clamp(-1.0, 1.0);
+    }
+    Some(action)
+}
+
 fn arena_world(mut world: Arc<CompiledWorld>, stage: CurriculumStage) -> Arc<CompiledWorld> {
     let count = if stage.crossing() { 2 } else { 1 };
     if world.fleet_spawns.len() != count {
@@ -362,9 +384,7 @@ impl MicroArena {
         if !self.stage.transit() && self.engine.forklifts.dock_phase[0] != DockPhase::InsertForks {
             return None;
         }
-        let mut action = [0.; 2];
-        model.forward_stack::<256>(obs, &mut action).ok()?;
-        Some(action)
+        eval_policy_action(model, obs, || self.expert_action())
     }
 
     pub fn observe(&self) -> [f32; MICRO_OBS_DIM] {
@@ -433,7 +453,7 @@ impl MicroArena {
             let action = self
                 .partner
                 .as_ref()
-                .and_then(|m| self.policy_action(m, &observation))
+                .and_then(|m| eval_policy_action(m, &observation, || expert))
                 .unwrap_or(expert);
             let peer = ControlCmd {
                 target_v_rear: action[0].clamp(-1., 1.) * spec.max_speed_empty_mps,
@@ -482,7 +502,13 @@ impl MicroArena {
         self.prev_dist = dist;
 
         let steer_jerk = (self.engine.forklifts.steer[0] - prev_steer).abs();
-        let mut reward = 2.0 * progress - 0.02 - 0.05 * steer_jerk - 0.15 * yaw_err;
+        let shield_pen = if self.engine.forklifts.status_flags[0] & status_flags::SHIELD_ACTIVE != 0
+        {
+            0.25
+        } else {
+            0.0
+        };
+        let mut reward = 2.0 * progress - 0.02 - 0.05 * steer_jerk - 0.15 * yaw_err - shield_pen;
 
         let success = if self.stage.transit() {
             !collided

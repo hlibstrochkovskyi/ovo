@@ -134,6 +134,21 @@ class TrainingTests(unittest.TestCase):
                     "--init", str(Path(out, "pilot_v3.json")), "--out", str(ppo_out), "--stages", "2",
                 ], check=True, capture_output=True)
 
+            res_out = Path(out, "res_ppo")
+            subprocess.run([
+                sys.executable, str(Path(__file__).with_name("finetune_ppo.py")),
+                "--out", str(res_out), "--stages", "0", "1", "--eval-stages", "0", "1",
+                "--residual-scale", "0.45", "--layer-norm", "--widths", "4.0", "4.4",
+                "--hidden", "16", "16", "--iterations", "2", "--checkpoint-every", "2",
+                "--envs", "8", "--horizon", "32", "--minibatch", "64", "--eval-episodes", "4",
+            ], check=True, capture_output=True)
+            res_model = json.loads(Path(res_out, "pilot_best.json").read_text())
+            self.assertAlmostEqual(res_model["residual_scale"], 0.45, places=6)
+            self.assertEqual(res_model["layers"][0]["activation"], "silu")
+            self.assertIsNotNone(res_model["layers"][0]["layer_norm_gamma"])
+            ev = json.loads(ovo.evaluate_pilot_json(json.dumps(res_model), 4, 9, 1))
+            self.assertGreater(ev["policy_steps"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
