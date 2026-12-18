@@ -128,6 +128,8 @@ impl DenseLayer {
 struct ModelData {
     #[serde(default)]
     pilot_stages: Option<Vec<u8>>,
+    #[serde(default)]
+    residual_scale: Option<f32>,
     name: String,
     version: u32,
     layers: Vec<DenseLayer>,
@@ -138,6 +140,8 @@ struct ModelData {
 pub struct MlpModel {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pilot_stages: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub residual_scale: Option<f32>,
     pub name: String,
     pub version: u32,
     layers: Vec<DenseLayer>,
@@ -155,7 +159,14 @@ impl TryFrom<ModelData> for MlpModel {
         {
             return Err("unknown pilot stage");
         }
+        if data
+            .residual_scale
+            .is_some_and(|s| !s.is_finite() || s <= 0.0 || s > 100.0)
+        {
+            return Err("invalid residual scale");
+        }
         model.pilot_stages = data.pilot_stages;
+        model.residual_scale = data.residual_scale;
         Ok(model)
     }
 }
@@ -193,6 +204,7 @@ impl MlpModel {
         Ok(Self {
             name: name.into(),
             pilot_stages: None,
+            residual_scale: None,
             version,
             layers,
             max_hidden,
@@ -610,6 +622,26 @@ impl Dispatcher for NeuralDispatcher {
             action,
             top_candidates: top,
             candidate_count: count as u8,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_scale_validates_and_roundtrips() {
+        let mut model =
+            MlpModel::new("res", 1, vec![DenseLayer::zeros(4, 2, Activation::Tanh)]).unwrap();
+        model.residual_scale = Some(0.4);
+        let decoded = MlpModel::from_bytes(&model.to_bytes()).unwrap();
+        assert_eq!(decoded.residual_scale, Some(0.4));
+
+        for bad in [0.0f32, -0.5, 150.0] {
+            let mut raw: serde_json::Value = serde_json::from_slice(&model.to_bytes()).unwrap();
+            raw["residual_scale"] = serde_json::json!(bad);
+            assert!(MlpModel::from_bytes(&serde_json::to_vec(&raw).unwrap()).is_err());
         }
     }
 }

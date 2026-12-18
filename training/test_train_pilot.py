@@ -47,6 +47,43 @@ class TrainingTests(unittest.TestCase):
             down = loss(net.predict(x))[0]
             self.assertAlmostEqual(analytic, (up - down) / (2 * eps), places=5)
 
+    def test_silu_layer_norm_backprop_and_rust_parity(self):
+        rng = np.random.default_rng(7)
+        x = rng.normal(0.5, 1.5, (12, 8))
+        target = rng.normal(0.0, 0.5, (12, 2))
+        for act in ("silu", "relu", "tanh"):
+            for ln in (False, True):
+                net = Mlp(
+                    [8, 12, 12, 2],
+                    seed=9,
+                    activation=act,
+                    layer_norm=ln,
+                    residual_scale=0.35,
+                    orthogonal=True,
+                )
+                net.fit_normalizer(x)
+                loss = lambda out: (float(np.sum((out - target) ** 2)), 2.0 * (out - target))  # noqa: E731
+                captured = []
+                net._adam_update = lambda grads, lr: captured.append(grads)
+                net.step(x, loss, 0.0)
+                eps = 1e-6
+                for idx, param in enumerate(net.params):
+                    flat_i = min(3, param.size - 1)
+                    analytic = captured[0][idx].ravel()[flat_i]
+                    param.ravel()[flat_i] += eps
+                    up = loss(net.predict(x))[0]
+                    param.ravel()[flat_i] -= 2 * eps
+                    down = loss(net.predict(x))[0]
+                    param.ravel()[flat_i] += eps
+                    self.assertAlmostEqual(analytic, (up - down) / (2 * eps), places=4)
+                model = net.export("silu_ln", 2)
+                self.assertAlmostEqual(model["residual_scale"], 0.35, places=6)
+                rust = ovo.mlp_forward(json.dumps(model), x.astype(np.float32))
+                np.testing.assert_allclose(rust, net.predict(x), atol=1e-4)
+                restored = Mlp.from_export(model)
+                self.assertAlmostEqual(restored.residual_scale, 0.35, places=6)
+                np.testing.assert_allclose(restored.predict(x), net.predict(x), atol=1e-4)
+
     def test_perception_noise_leaves_driving_inputs(self):
         x = np.zeros((1000, 52))
         out = perception_noise(1.0)(x.copy(), np.random.default_rng(0))
