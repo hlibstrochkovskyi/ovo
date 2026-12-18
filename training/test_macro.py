@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from train_macro import evaluate, ovo, train
+from train_macro import PhysicalMacroEnv, ROOT, evaluate, ovo, reward, train
 
 
 class MacroTests(unittest.TestCase):
@@ -31,3 +31,26 @@ class MacroTests(unittest.TestCase):
             self.assertEqual(evaluate(env, report["test_seeds"], [pair])[0], report["test"]["both"])
             with self.assertRaises(ValueError):
                 evaluate(env, [2], [pair[::-1]])
+
+    def test_physical_reward_and_env(self):
+        engine = ROOT / "target/release/ovo-server"
+        if not engine.is_file():
+            self.skipTest("release ovo-server not built")
+        plan = {
+            "hours": 0.02,
+            "start_hour": 9,
+            "inbound_per_hour": 40,
+            "outbound_per_hour": 40,
+            "initial_fill": 0.1,
+            "skus": 10,
+            "seed": 1,
+            "operations": {},
+        }
+        env = PhysicalMacroEnv(engine=engine, preset="hub", fleets=(4,), plan=plan, drain_seconds=0, jobs=1, threads=1)
+        out = evaluate(env, [1], [(None, None)])
+        self.assertEqual(len(out), 1)
+        self.assertIn("completed_orders", out[0])
+        self.assertGreater(
+            reward({"completed_orders": 5, "completed_putaways": 5, "late_orders": 0, "traffic_wait_s": 0, "deadlocks_broken": 0, "safety_shield_triggers": 0, "total_collisions": 0}),
+            reward({"completed_orders": 5, "completed_putaways": 5, "late_orders": 0, "traffic_wait_s": 0, "deadlocks_broken": 0, "safety_shield_triggers": 0, "total_collisions": 1}),
+        )
