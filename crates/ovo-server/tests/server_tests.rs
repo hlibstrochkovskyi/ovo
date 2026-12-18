@@ -809,3 +809,62 @@ async fn school_compares_matching_initial_states_without_mutating_the_live_wareh
     trial["episodes"] = json!(0);
     call(&app, url, trial, StatusCode::UNPROCESSABLE_ENTITY).await;
 }
+
+#[tokio::test]
+async fn experiments_api_lists_configs_serves_runs_and_guards_names() {
+    let app = build_router(AppState::new(&driving_school_spec(4.2), SimConfig::default()).unwrap());
+    let index = call(&app, "/api/experiments", Value::Null, StatusCode::OK).await;
+    let configs = index["configs"].as_array().unwrap();
+    assert!(configs.iter().any(|c| c == "experiment.json"));
+    assert!(configs.iter().any(|c| c == "scale-experiment.json"));
+
+    let status = call(&app, "/api/experiments/run", Value::Null, StatusCode::OK).await;
+    assert_eq!(status["state"], "idle");
+
+    call(
+        &app,
+        "/api/experiments/runs/..%2Fsecret/summary",
+        Value::Null,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    call(
+        &app,
+        "/api/experiments/run",
+        json!({"config": "../evil.json", "name": "bad", "jobs": 1}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    call(
+        &app,
+        "/api/experiments/run",
+        json!({"config": "experiment.json", "name": "bad/name", "jobs": 1}),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+
+    for name in [
+        "pilot",
+        "warehouse",
+        "maneuver",
+        "crossing",
+        "dispatcher",
+        "slotter",
+    ] {
+        let model = call(
+            &app,
+            &format!("/api/models/{name}"),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+        assert!(model["layers"].is_array());
+    }
+    call(
+        &app,
+        "/api/models/unknown",
+        Value::Null,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}

@@ -257,6 +257,7 @@ export const api = {
     return new Uint8Array(await response.arrayBuffer());
   },
   shippedPilot: () => request("/api/models/pilot").then((r) => json<unknown>(r)),
+  shippedModel: (name: string) => request(`/api/models/${name}`).then((r) => json<unknown>(r)),
   control: (body: object) =>
     request("/api/sim/control", {
       method: "POST",

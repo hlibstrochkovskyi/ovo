@@ -31,6 +31,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 
 mod analytics;
+mod experiments;
 mod lab;
 mod recording;
 mod studio;
@@ -336,6 +337,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     session_router(state)
         .merge(studio::routes())
         .merge(lab::routes())
+        .merge(experiments::routes())
 }
 
 fn session_router(state: Arc<AppState>) -> Router {
@@ -344,6 +346,7 @@ fn session_router(state: Arc<AppState>) -> Router {
         .route("/api/layout", get(recording::layout))
         .route("/api/world", get(world_view::world))
         .route("/api/models/pilot", get(shipped_pilot))
+        .route("/api/models/{name}", get(shipped_model))
         .route("/api/sim/slots", get(world_view::slot_occupancy))
         .route("/api/sim/obstacles", get(world_view::obstacles))
         .route("/api/sim/recording", get(recording::export))
@@ -366,12 +369,33 @@ fn session_router(state: Arc<AppState>) -> Router {
 }
 
 const SHIPPED_PILOT: &str = include_str!("../../../models/driving_school_pilot.json");
+const SHIPPED_WAREHOUSE_PILOT: &str = include_str!("../../../models/warehouse_pilot.json");
+const SHIPPED_MANEUVER: &str = include_str!("../../../models/maneuver_pilot.json");
+const SHIPPED_CROSSING: &str = include_str!("../../../models/shared_crossing.json");
+const SHIPPED_DISPATCHER: &str = include_str!("../../../models/dispatcher.json");
+const SHIPPED_SLOTTER: &str = include_str!("../../../models/slotter.json");
 
 async fn shipped_pilot() -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         SHIPPED_PILOT,
     )
+}
+
+async fn shipped_model(Path(name): Path<String>) -> Result<impl IntoResponse, StatusCode> {
+    let body = match name.as_str() {
+        "pilot" => SHIPPED_PILOT,
+        "warehouse" => SHIPPED_WAREHOUSE_PILOT,
+        "maneuver" => SHIPPED_MANEUVER,
+        "crossing" => SHIPPED_CROSSING,
+        "dispatcher" => SHIPPED_DISPATCHER,
+        "slotter" => SHIPPED_SLOTTER,
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    ))
 }
 
 #[derive(Serialize)]

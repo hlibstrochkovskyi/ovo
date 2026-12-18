@@ -158,7 +158,14 @@ export class Panel {
     el("pilot-algorithm").onclick = () => this.control({ action: "swap_pilot_deterministic" });
     el("pilot-rl").onclick = async () => {
       try {
-        await this.control({ action: "swap_pilot_neural", model: await api.shippedPilot() });
+        await this.control({ action: "swap_pilot_neural", model: await api.shippedModel("warehouse") });
+      } catch (error) {
+        this.toast(`Pilot unavailable: ${error instanceof Error ? error.message : error}`);
+      }
+    };
+    el("pilot-maneuver").onclick = async () => {
+      try {
+        await this.control({ action: "swap_pilot_neural", model: await api.shippedModel("maneuver") });
       } catch (error) {
         this.toast(`Pilot unavailable: ${error instanceof Error ? error.message : error}`);
       }
