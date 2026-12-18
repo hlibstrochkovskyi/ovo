@@ -280,3 +280,30 @@ fn demonstrations_exclude_collisions_and_timeouts_at_every_stage() {
         }
     }
 }
+
+#[test]
+fn driving_curriculum_completes_loaded_reverse_parking_and_crossing_trials() {
+    use ovo_sim::micro_env::{CurriculumStage, VecMicroEnv};
+    let mut env = VecMicroEnv::new(1, 7, CurriculumStage::DriveAisle, 4.2, true).unwrap();
+    for stage in [4, 5, 6, 7, 8, 0] {
+        env.set_stage(CurriculumStage::from_id(stage).unwrap());
+        let a = &mut env.arenas[0];
+        let mut successes = 0;
+        for _ in 0..12 {
+            assert_eq!(a.engine.forklifts.len(), if stage == 8 { 2 } else { 1 });
+            assert_eq!(
+                a.engine.forklifts.carried_pallet[0].is_valid(),
+                matches!(stage, 5 | 6)
+            );
+            loop {
+                let (_, _, done, timeout) = a.step_action(a.expert_action());
+                if done || timeout {
+                    successes += usize::from(a.last_success);
+                    break;
+                }
+            }
+        }
+        println!("stage {stage} successes {successes}");
+        assert!(successes >= 10, "stage {stage} passed {successes} of 12");
+    }
+}

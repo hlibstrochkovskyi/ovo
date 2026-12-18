@@ -5,7 +5,6 @@ use ovo_schema::compiler::compile_layout;
 use ovo_schema::generator::{MegaWarehouseConfig, mega_warehouse_spec};
 use ovo_sim::micro_env::{CurriculumStage, VecMicroEnv};
 use ovo_sim::nn::{MICRO_OBS_DIM, MlpModel};
-use ovo_sim::state::DockPhase;
 use ovo_sim::surrogate::SurrogateEngine;
 use ovo_sim::wms::{AbcCongestionSlotter, HeuristicDispatcher};
 use pyo3::exceptions::PyValueError;
@@ -13,13 +12,8 @@ use pyo3::prelude::*;
 use std::sync::Arc;
 
 fn stage_from_id(stage: u8) -> PyResult<CurriculumStage> {
-    match stage {
-        0 => Ok(CurriculumStage::StraightInsertion),
-        1 => Ok(CurriculumStage::AngledAlignment),
-        2 => Ok(CurriculumStage::RightAngleStacking),
-        3 => Ok(CurriculumStage::TightAisleRandom),
-        _ => Err(PyValueError::new_err("stage must be between 0 and 3")),
-    }
+    CurriculumStage::from_id(stage)
+        .ok_or_else(|| PyValueError::new_err("stage must be between 0 and 8"))
 }
 
 fn borrow_error(_: numpy::BorrowError) -> PyErr {
@@ -314,13 +308,9 @@ fn evaluate_pilot_json(
         let mut policy_steps = 0u64;
         for _ in 0..episodes {
             loop {
-                let action = if let Some(model) = &model
-                    && arena.engine.forklifts.dock_phase[0] == DockPhase::InsertForks
+                let action = if let Some(action) =
+                    model.as_ref().and_then(|m| arena.policy_action(m, &obs))
                 {
-                    let mut action = [0.0; 2];
-                    model
-                        .forward_stack::<256>(&obs, &mut action)
-                        .map_err(PyValueError::new_err)?;
                     policy_steps += 1;
                     action
                 } else {

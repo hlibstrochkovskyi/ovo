@@ -11,11 +11,15 @@ from ovo_env import evaluate, ovo
 INSERT_PHASE = 2 / 8
 SDF = slice(14, 20)
 LIDAR = slice(20, 52)
-STAGE_NAMES = ["straight", "angled", "right_angle", "tight_random"]
+STAGE_NAMES = ["straight", "angled", "right_angle", "tight_random", "drive", "loaded", "reverse_loaded", "parking", "crossing"]
 
 
 def insert_mask(obs):
     return np.isclose(obs[:, 7], INSERT_PHASE)
+
+
+def policy_mask(obs):
+    return insert_mask(obs) | np.isclose(obs[:, 7], 0.0)
 
 
 def perception_noise(p):
@@ -34,7 +38,7 @@ def record_demos(stages, envs, steps, seed, width):
     for stage in stages:
         env = ovo.PyVecMicroEnv(envs, seed=seed + stage, stage=stage, aisle_width_m=width)
         x, y, _ = env.record_bc(steps)
-        keep = insert_mask(x)
+        keep = policy_mask(x)
         xs.append(x[keep])
         ys.append(y[keep])
     return np.concatenate(xs).astype(np.float64), np.concatenate(ys).astype(np.float64)
@@ -53,7 +57,7 @@ def dagger_rollout(net, stages, envs, steps, seed, beta, width, rng):
         env.reset_into(obs)
         for _ in range(steps):
             env.expert_into(expert)
-            mask = insert_mask(obs)
+            mask = policy_mask(obs)
             xs.append(obs[mask].copy())
             ys.append(expert[mask].copy())
             learner = mask & (rng.random(envs) >= beta)
@@ -87,7 +91,7 @@ def format_row(label, summary):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train the fork-insertion pilot with behavior cloning and DAgger.")
+    parser = argparse.ArgumentParser(description="Train the maneuver pilot with behavior cloning and DAgger.")
     parser.add_argument("--out", type=Path, default=Path("training/runs/pilot"))
     parser.add_argument("--stages", type=int, nargs="+", default=[0, 1, 2, 3])
     parser.add_argument("--rounds", type=int, default=20, help="model versions to train (v1 is pure cloning)")
@@ -106,7 +110,10 @@ def main():
     parser.add_argument("--eval-seed", type=int, default=1_000_003)
     parser.add_argument("--aisle-width", type=float, default=4.2)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--save-demos", action="store_true")
     args = parser.parse_args()
+    if any(s not in range(len(STAGE_NAMES)) for s in args.stages):
+        parser.error("unknown driving exercise")
     if not 1 <= args.rounds or any(c < 1 for c in args.checkpoints):
         parser.error("rounds and checkpoints must be positive")
     checkpoints = {c for c in args.checkpoints if c <= args.rounds} | {args.rounds}
@@ -125,6 +132,8 @@ def main():
     print(format_row("expert", expert), flush=True)
 
     x, y = record_demos(args.stages, args.envs, args.demo_steps, args.seed * 1000, args.aisle_width)
+    if args.save_demos:
+        np.savez_compressed(args.out / "expert.npz", observations=x.astype(np.float32), actions=y.astype(np.float32))
     net = Mlp([x.shape[1], *args.hidden, 2], seed=args.seed)
     net.fit_normalizer(x)
     history = []
@@ -143,6 +152,7 @@ def main():
         epochs = args.epochs if version == 1 else max(1, args.epochs // 3)
         loss = net.fit(x, y, epochs, args.lr, args.batch, rng, augment=augment)
         model = net.export("driving_school_pilot", version)
+        model["pilot_stages"] = args.stages
         summary = eval_model(model)
         entry = {
             "version": version,

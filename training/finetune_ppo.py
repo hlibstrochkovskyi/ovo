@@ -7,7 +7,7 @@ import numpy as np
 
 from mlp import Mlp
 from ovo_env import evaluate, ovo
-from train_pilot import STAGE_NAMES, format_row, insert_mask, summarize
+from train_pilot import STAGE_NAMES, format_row, policy_mask, summarize
 
 LOG_2PI = np.log(2 * np.pi)
 
@@ -83,8 +83,8 @@ def main():
     parser.add_argument("--aisle-width", type=float, default=4.2)
     parser.add_argument("--seed", type=int, default=11)
     args = parser.parse_args()
-    if any(s not in (0, 1) for s in args.stages):
-        parser.error("PPO trains on stages 0 and 1, where the network drives the whole episode")
+    if any(s not in (0, 1, 4, 5, 6, 7, 8) for s in args.stages):
+        parser.error("PPO requires full-policy stages 0, 1 or 4–8")
     if args.iterations < 1 or args.checkpoint_every < 1:
         parser.error("iterations and checkpoint interval must be positive")
 
@@ -129,8 +129,8 @@ def main():
         outcomes = []
         for t in range(t_max):
             obs = roll.obs.astype(np.float64)
-            if not insert_mask(roll.obs).all():
-                raise RuntimeError("PPO stages must stay in the insertion phase")
+            if not policy_mask(roll.obs).all():
+                raise RuntimeError("PPO cannot train on expert-controlled alignment steps")
             mean = policy.predict(obs)
             actions = mean + np.exp(log_std) * rng.standard_normal(mean.shape)
             obs_buf[t], act_buf[t], exp_buf[t] = obs, actions, roll.expert_labels()
@@ -200,6 +200,7 @@ def main():
         if it % args.checkpoint_every == 0 or it == args.iterations:
             version = base_version + it // args.checkpoint_every + (it % args.checkpoint_every > 0)
             model = policy.export("driving_school_pilot", version)
+            model["pilot_stages"] = sorted(set(init.get("pilot_stages", [0, 1, 2, 3])) | set(args.stages))
             entry["version"] = version
             entry["eval"] = eval_model(model)
             path = args.out / f"pilot_v{version}.json"

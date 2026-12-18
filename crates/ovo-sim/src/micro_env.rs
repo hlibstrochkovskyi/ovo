@@ -22,6 +22,33 @@ pub enum CurriculumStage {
     AngledAlignment = 1,
     RightAngleStacking = 2,
     TightAisleRandom = 3,
+    DriveAisle = 4,
+    CarryLoad = 5,
+    ReverseLoaded = 6,
+    Park = 7,
+    YieldCrossing = 8,
+}
+
+impl CurriculumStage {
+    pub fn from_id(id: u8) -> Option<Self> {
+        use CurriculumStage::*;
+        [
+            StraightInsertion,
+            AngledAlignment,
+            RightAngleStacking,
+            TightAisleRandom,
+            DriveAisle,
+            CarryLoad,
+            ReverseLoaded,
+            Park,
+            YieldCrossing,
+        ]
+        .get(id as usize)
+        .copied()
+    }
+    pub fn transit(self) -> bool {
+        (self as u8) >= 4
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +74,24 @@ pub struct MicroArena {
     eligible_slots: Vec<SlotId>,
 }
 
+fn arena_world(mut world: Arc<CompiledWorld>, stage: CurriculumStage) -> Arc<CompiledWorld> {
+    let count = if stage == CurriculumStage::YieldCrossing {
+        2
+    } else {
+        1
+    };
+    if world.fleet_spawns.len() != count {
+        let w = Arc::make_mut(&mut world);
+        w.fleet_spawns.truncate(1);
+        if count == 2 {
+            let mut other = w.fleet_spawns[0].clone();
+            other.spawn_pose = Pose2D::new(3.0, 2.4, std::f32::consts::FRAC_PI_2);
+            w.fleet_spawns.push(other);
+        }
+    }
+    world
+}
+
 impl MicroArena {
     pub fn new(
         world: Arc<CompiledWorld>,
@@ -69,6 +114,7 @@ impl MicroArena {
             .copied()
             .filter(|s| world.slots.level_index[s.index()] == 0)
             .collect();
+        let world = arena_world(world, stage);
         let engine = SimEngine::new(world, cfg);
         let mut arena = Self {
             engine,
@@ -89,6 +135,10 @@ impl MicroArena {
     }
 
     pub fn reset(&mut self) -> [f32; MICRO_OBS_DIM] {
+        if self.stage.transit() {
+            return self.reset_drive();
+        }
+        self.max_steps = 240;
         let slot = self.eligible_slots[self.rng.range_usize(self.eligible_slots.len())];
         if self.goal_slot.is_valid() {
             self.engine.slots.commit_pick(self.goal_slot);
@@ -169,6 +219,7 @@ impl MicroArena {
                         wrap_angle(yaw + self.rng.range_f32(-yaw_noise, yaw_noise)),
                     )
                 }
+                _ => unreachable!(),
             };
 
             let view = SimView {
@@ -216,6 +267,103 @@ impl MicroArena {
         self.observe()
     }
 
+    fn reset_drive(&mut self) -> [f32; MICRO_OBS_DIM] {
+        use CurriculumStage::*;
+        let engine = &mut self.engine;
+        if self.goal_slot.is_valid() {
+            engine.slots.commit_pick(self.goal_slot);
+        }
+        self.goal_slot = SlotId::INVALID;
+        self.goal_z = 0.15;
+        engine.pallets.records.clear();
+        engine.tick = 0;
+        engine.total_collisions = 0;
+        engine.total_shield_interventions = 0;
+        engine.traces.clear();
+        let f = &mut engine.forklifts;
+        let lateral = self.rng.range_f32(-0.25, 0.25);
+        let noise = self.rng.range_f32(-0.06, 0.06);
+        let x = self.rng.range_f32(9., 13.);
+        let (start, goal) = match self.stage {
+            DriveAisle | CarryLoad => (
+                Pose2D::new(x - 5., 8. + lateral, noise),
+                Pose2D::new(19., 8., 0.),
+            ),
+            ReverseLoaded => (
+                Pose2D::new(x + 5., 8. + lateral, noise),
+                Pose2D::new(5., 8., 0.),
+            ),
+            Park => (
+                Pose2D::new(x, 2.8 + 3. * lateral, 2. * noise),
+                Pose2D::new(3.5, 2.8, 0.),
+            ),
+            YieldCrossing => (
+                Pose2D::new(x + 1., 8. + lateral, std::f32::consts::PI + noise),
+                Pose2D::new(2.6, 8., std::f32::consts::PI),
+            ),
+            _ => unreachable!(),
+        };
+        for i in 0..f.len() {
+            let pose = if i == 0 {
+                start
+            } else {
+                engine.world.fleet_spawns[i].spawn_pose
+            };
+            f.x[i] = pose.x;
+            f.y[i] = pose.y;
+            f.yaw[i] = pose.yaw;
+            f.v_rear[i] = 0.;
+            f.v_front[i] = 0.;
+            f.omega[i] = 0.;
+            f.steer[i] = 0.;
+            f.mast_h[i] = self.goal_z;
+            f.mast_tilt_deg[i] = 0.;
+            f.carried_pallet[i] = PalletId::INVALID;
+            f.target_slot[i] = SlotId::INVALID;
+            f.status_flags[i] = 0;
+            f.dock_phase[i] = DockPhase::Transit;
+            f.odometer_empty_m[i] = 0.;
+            f.odometer_loaded_m[i] = 0.;
+            f.energy_consumed_wh[i] = 0.;
+            f.battery_wh[i] = f64::from(engine.world.vehicles[0].battery_capacity_wh);
+        }
+        if matches!(self.stage, CarryLoad | ReverseLoaded) {
+            let id = engine.pallets.spawn(
+                0,
+                1,
+                self.rng.range_f32(350., 1200.),
+                VelocityClass::A,
+                SlotId::INVALID,
+                0,
+            );
+            let record = &mut engine.pallets.records[id.index()];
+            record.location = crate::state::PalletLocation::Carried;
+            record.holder_forklift = ovo_schema::ids::ForkliftId::new(0);
+            f.carried_pallet[0] = id;
+        }
+        engine.spatial.rebuild(&f.x, &f.y);
+        self.goal_pose = goal;
+        self.prev_dist = start.position().distance(goal.position());
+        self.max_steps = 400;
+        self.step_count = 0;
+        self.last_success = false;
+        self.final_observation = None;
+        self.observe()
+    }
+
+    pub fn policy_action(
+        &self,
+        model: &crate::nn::MlpModel,
+        obs: &[f32; MICRO_OBS_DIM],
+    ) -> Option<[f32; 2]> {
+        if !self.stage.transit() && self.engine.forklifts.dock_phase[0] != DockPhase::InsertForks {
+            return None;
+        }
+        let mut action = [0.; 2];
+        model.forward_stack::<256>(obs, &mut action).ok()?;
+        Some(action)
+    }
+
     pub fn observe(&self) -> [f32; MICRO_OBS_DIM] {
         let mut obs = [0.0f32; MICRO_OBS_DIM];
         let view = SimView {
@@ -231,6 +379,14 @@ impl MicroArena {
     }
 
     pub fn step_action(&mut self, action: [f32; 2]) -> ([f32; MICRO_OBS_DIM], f32, bool, bool) {
+        self.advance(action, true)
+    }
+
+    pub fn advance(
+        &mut self,
+        action: [f32; 2],
+        auto_reset: bool,
+    ) -> ([f32; MICRO_OBS_DIM], f32, bool, bool) {
         let spec = &self.engine.world.vehicles[0];
         let cmd = ControlCmd {
             target_v_rear: action[0].clamp(-1.0, 1.0) * spec.max_speed_empty_mps,
@@ -240,7 +396,17 @@ impl MicroArena {
             emergency_stop: false,
         };
         let prev_steer = self.engine.forklifts.steer[0];
-        self.engine.step_physics(&[cmd]);
+        if self.stage == CurriculumStage::YieldCrossing {
+            let remaining = 13.0 - self.engine.forklifts.y[1];
+            let cross = ControlCmd {
+                target_v_rear: (remaining * 1.4).clamp(0., 1.35),
+                target_mast_h: 0.15,
+                ..Default::default()
+            };
+            self.engine.step_physics(&[cmd, cross]);
+        } else {
+            self.engine.step_physics(&[cmd]);
+        }
         self.step_count += 1;
 
         let pose = self.engine.forklifts.pose(0);
@@ -261,15 +427,22 @@ impl MicroArena {
         let steer_jerk = (self.engine.forklifts.steer[0] - prev_steer).abs();
         let mut reward = 2.0 * progress - 0.02 - 0.05 * steer_jerk - 0.15 * yaw_err;
 
-        let success = !collided
-            && self.engine.forklifts.v_rear[0].abs() < 0.5
-            && self.engine.check_engagement_alignment(
-                0,
-                self.goal_slot,
-                self.engine.world.pallets[0].length_m,
-                self.goal_z,
-            )
-            && self.engine.try_pick_pallet(0, self.goal_slot) == EngagementOutcome::Success;
+        let success = if self.stage.transit() {
+            !collided
+                && dist < 0.18
+                && yaw_err < 0.15
+                && self.engine.forklifts.v_rear[0].abs() < 0.22
+        } else {
+            !collided
+                && self.engine.forklifts.v_rear[0].abs() < 0.5
+                && self.engine.check_engagement_alignment(
+                    0,
+                    self.goal_slot,
+                    self.engine.world.pallets[0].length_m,
+                    self.goal_z,
+                )
+                && self.engine.try_pick_pallet(0, self.goal_slot) == EngagementOutcome::Success
+        };
         let truncated = self.step_count >= self.max_steps && !success && !collided;
         let mut terminated = false;
 
@@ -284,7 +457,7 @@ impl MicroArena {
         let mut obs = self.observe();
         self.final_observation = None;
         self.last_success = success;
-        if terminated || truncated {
+        if auto_reset && (terminated || truncated) {
             let final_obs = obs;
             obs = self.reset();
             self.final_observation = Some(final_obs);
@@ -303,7 +476,25 @@ impl MicroArena {
     pub fn expert_action(&self) -> [f32; 2] {
         let spec = &self.engine.world.vehicles[0];
         let f = &self.engine.forklifts;
-        let (speed, steer) = if f.dock_phase[0] == DockPhase::ApproachAlign {
+        let (speed, steer) = if self.stage.transit() {
+            if matches!(
+                self.stage,
+                CurriculumStage::ReverseLoaded | CurriculumStage::Park
+            ) {
+                crate::pilot::park_in_bay(spec, f.pose(0), self.goal_pose, f.steer[0])
+            } else {
+                let target = if self.stage == CurriculumStage::YieldCrossing && f.y[1] < 10.6 {
+                    Vec2::new(6.6, 8.)
+                } else {
+                    self.goal_pose.position()
+                };
+                let distance = f.pose(0).position().distance(target);
+                let mut control =
+                    crate::pilot::follow_pose_rear_steer(spec, f.pose(0), target, 2.3, true);
+                control.0 = control.0.min(distance * 1.3);
+                if distance < 0.14 { (0., 0.) } else { control }
+            }
+        } else if f.dock_phase[0] == DockPhase::ApproachAlign {
             align_for_insertion(
                 spec,
                 f.pose(0),
@@ -343,6 +534,7 @@ impl VecMicroEnv {
         if !world.validation.is_valid() {
             return Err("unreachable driving school layout");
         }
+        let world = arena_world(world, stage);
         let arenas = (0..num_envs)
             .map(|i| MicroArena::new(world.clone(), seed, i as u64, stage, shield))
             .collect();
@@ -456,8 +648,17 @@ impl VecMicroEnv {
     }
 
     pub fn set_stage(&mut self, stage: CurriculumStage) {
+        let Some(first) = self.arenas.first() else {
+            return;
+        };
+        let world = arena_world(first.engine.world.clone(), stage);
         for a in &mut self.arenas {
+            if !Arc::ptr_eq(&world, &a.engine.world) {
+                a.engine = SimEngine::new(world.clone(), a.engine.config);
+                a.goal_slot = SlotId::INVALID;
+            }
             a.stage = stage;
+            a.reset();
         }
     }
 }

@@ -35,6 +35,16 @@ class ExtensionTests(unittest.TestCase):
             self.assertEqual(len(obs), self.env.obs_dim)
             self.assertFalse(np.array_equal(obs, self.obs[i]))
 
+    def test_motion_checkpoint_runs_driving_stages_in_rust(self):
+        checkpoint = (Path(__file__).resolve().parents[3] / "models/maneuver_pilot.json").read_text()
+        for stage in range(4, 9):
+            report = json.loads(ovo.evaluate_pilot_json(checkpoint, 8, 1937, stage))
+            self.assertGreater(report["policy_steps"], 0)
+            self.assertGreaterEqual(report["successes"], 7)
+            self.assertEqual(report["successes"] + report["collisions"] + report["timeouts"], 8)
+        with self.assertRaises(ValueError):
+            self.env.set_stage(9)
+
     def test_invalid_buffers(self):
         for actions, rewards, truncated in [
             (self.actions, self.rewards[:3], self.truncated),

@@ -52,7 +52,12 @@ pub fn follow_pose_rear_steer(
     (v_rear, steer)
 }
 
-fn park_in_bay(spec: &VehicleSpec, pose: Pose2D, bay: Pose2D, current_steer: f32) -> (f32, f32) {
+pub(crate) fn park_in_bay(
+    spec: &VehicleSpec,
+    pose: Pose2D,
+    bay: Pose2D,
+    current_steer: f32,
+) -> (f32, f32) {
     let err = bay.to_local(pose.position());
     if err.x < 0.0 {
         return follow_pose_rear_steer(spec, pose, bay.position(), 1.0, true);

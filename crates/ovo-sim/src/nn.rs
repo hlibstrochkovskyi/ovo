@@ -126,6 +126,8 @@ impl DenseLayer {
 
 #[derive(Deserialize)]
 struct ModelData {
+    #[serde(default)]
+    pilot_stages: Option<Vec<u8>>,
     name: String,
     version: u32,
     layers: Vec<DenseLayer>,
@@ -134,6 +136,8 @@ struct ModelData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "ModelData")]
 pub struct MlpModel {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pilot_stages: Option<Vec<u8>>,
     pub name: String,
     pub version: u32,
     layers: Vec<DenseLayer>,
@@ -143,7 +147,16 @@ pub struct MlpModel {
 impl TryFrom<ModelData> for MlpModel {
     type Error = &'static str;
     fn try_from(data: ModelData) -> Result<Self, Self::Error> {
-        Self::new(data.name, data.version, data.layers)
+        let mut model = Self::new(data.name, data.version, data.layers)?;
+        if data
+            .pilot_stages
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.iter().any(|&v| v > 8))
+        {
+            return Err("unknown pilot stage");
+        }
+        model.pilot_stages = data.pilot_stages;
+        Ok(model)
     }
 }
 
@@ -179,6 +192,7 @@ impl MlpModel {
         }
         Ok(Self {
             name: name.into(),
+            pilot_stages: None,
             version,
             layers,
             max_hidden,
@@ -336,7 +350,73 @@ impl MotionPilot for NeuralPilot {
         let Some(task) = active_task else {
             return cmd;
         };
-        if f.dock_phase[agent_idx] != DockPhase::InsertForks || !task.source_slot.is_valid() {
+        let stages = self.model.pilot_stages.as_deref();
+        if f.dock_phase[agent_idx] == DockPhase::Transit {
+            let Some(stages) = stages else {
+                return cmd;
+            };
+            let Some(route) = route else {
+                return cmd;
+            };
+            let Some(target) = route.next_base_node() else {
+                return cmd;
+            };
+            let node = &view.world.topology.nodes[target.index()];
+            let loaded = f.carried_pallet[agent_idx].is_valid();
+            let parking = matches!(
+                node.kind,
+                ovo_schema::topology::NodeKind::ParkingApproach
+                    | ovo_schema::topology::NodeKind::ChargerApproach
+            );
+            let stage = match (loaded, cmd.target_v_rear < 0.0, parking) {
+                (true, true, _) => 6,
+                (true, false, _) => 5,
+                (false, true, true) => 7,
+                (false, true, false) => return cmd,
+                _ if view.world.topology.outgoing(target).len() > 2 && stages.contains(&8) => 8,
+                _ => 4,
+            };
+            if !stages.contains(&stage)
+                || cmd.target_v_rear.abs() < 0.1
+                || route.needs_exit(&view.world.topology)
+            {
+                return cmd;
+            }
+            let edge = &view.world.topology.edges[route.edges[route.cursor].index()];
+            let delta = node.pos - view.world.topology.nodes[edge.from.index()].pos;
+            let yaw = if parking && node.has_yaw_hint {
+                node.yaw_hint
+            } else {
+                ovo_schema::geom::atan2_f32(delta.y, delta.x)
+                    + if cmd.target_v_rear < 0.0 {
+                        std::f32::consts::PI
+                    } else {
+                        0.0
+                    }
+            };
+            let pose = f.pose(agent_idx);
+            if angle_diff(yaw, pose.yaw).abs() > 0.45 || pose.position().distance(node.pos) < 1.2 {
+                return cmd;
+            }
+            let goal = ovo_schema::geom::Pose2D::new(node.pos.x, node.pos.y, yaw);
+            let spec = &view.world.vehicles[f.archetype_idx[agent_idx] as usize];
+            let mut obs = [0.; MICRO_OBS_DIM];
+            build_micro_observation(view, agent_idx, goal, 0.15, &mut obs);
+            let mut act = [0.; 2];
+            if self.model.forward_stack::<256>(&obs, &mut act).is_ok() {
+                let speed = act[0].clamp(-1., 1.) * spec.max_speed_empty_mps;
+                let steer = act[1].clamp(-1., 1.) * spec.max_steer_rad();
+                if speed * cmd.target_v_rear > 0.0 && (steer - cmd.target_steer_rad).abs() < 0.25 {
+                    cmd.target_v_rear = speed.signum() * speed.abs().min(cmd.target_v_rear.abs());
+                    cmd.target_steer_rad = steer;
+                }
+            }
+            return cmd;
+        }
+        if stages.is_some_and(|s| !s.iter().any(|&v| v < 4))
+            || f.dock_phase[agent_idx] != DockPhase::InsertForks
+            || !task.source_slot.is_valid()
+        {
             return cmd;
         }
         let world = view.world;
