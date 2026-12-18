@@ -36,7 +36,7 @@ const fields={orders_per_hour:"Orders/h",putaways_per_hour:"Putaways/h",unfulfil
 if(Object.keys(data.costs).length) fields.cost_per_completion="Cost per completion";
 for(const [key,name] of Object.entries(fields)) $("metric").add(new Option(name,key));
 for(const policy of new Set(data.groups.map(g=>g.policy))) $("policy").add(new Option(policy,policy));
-$("info").textContent=data.groups.length+" complete groups · "+data.seeds.length+" seeds · "+data.failed+" failed runs · "+data.duration+" min of demand + "+data.drain+" s drain";
+$("info").textContent=data.groups.length+" complete groups · "+data.seeds.length+" seeds · "+data.failed+" failed runs · "+data.duration+" min of demand + "+data.drain+" s drain · "+data.pillars+" pillars";
 if(data.failed)$("info").className="warn";
 const fmt=v=>v==null?"—":v.toLocaleString("en",{maximumFractionDigits:2});
 $("note").textContent=data.smallest_fleet_at_95pct_peak_orders==null?"No qualifying group.":"Smallest fleet reaching 95% of peak mean orders/h among collision-free groups · "+data.smallest_fleet_at_95pct_peak_orders+" trucks";

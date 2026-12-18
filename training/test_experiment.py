@@ -43,6 +43,12 @@ class Experiments(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())["tick"], 380)
             self.assertEqual(run(config, out, engine), result)
             self.assertEqual(path.stat().st_mtime_ns, stamp)
+            generated = dict(settings, fleet=[20], aisle_m=[4.2], preset="mega", regenerate_pillars=True)
+            config.write_text(json.dumps(generated))
+            design = run(config, out / "new-building", engine)
+            self.assertEqual(design["failed"], 0)
+            self.assertEqual(design["pillars"], "regenerated")
+            self.assertEqual(design["demand_hashes"], result["demand_hashes"])
             config.write_text(json.dumps(dict(settings, seeds=[8])))
             with self.assertRaisesRegex(ValueError, "inputs or binary"):
                 run(config, out, engine)

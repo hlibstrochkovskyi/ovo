@@ -1,0 +1,11 @@
+{
+  "plan": "waves.json",
+  "preset": "mega",
+  "fleet": [20, 100],
+  "aisle_m": [3.9, 4.2],
+  "regenerate_pillars": true,
+  "chargers": ["original", "distributed"],
+  "seeds": [7],
+  "drain_seconds": 300,
+  "threads": 2
+}

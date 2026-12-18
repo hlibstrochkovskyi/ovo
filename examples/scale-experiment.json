@@ -1,0 +1,8 @@
+{
+  "plan": "peak-shift.json",
+  "preset": "large",
+  "fleet": [320],
+  "chargers": ["original"],
+  "seeds": [7],
+  "threads": 4
+}

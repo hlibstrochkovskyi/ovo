@@ -92,6 +92,12 @@ def summary(rows, seeds):
 def run(config, out, engine, jobs=1):
     root = config.parent
     cfg = json.loads(config.read_text())
+    if set(cfg) - {"layout", "preset", "plan", "fleet", "aisle_m", "chargers", "policies", "seeds",
+                   "drain_seconds", "threads", "costs", "timeout_seconds", "regenerate_pillars"}:
+        raise ValueError("unrecognized experiment parameters")
+    regenerate = cfg.get("regenerate_pillars", False)
+    if not isinstance(regenerate, bool) or ("layout" in cfg and ("preset" in cfg or regenerate)):
+        raise ValueError("pillar regeneration is available only for generated presets")
     plan = json.loads((root / cfg["plan"]).read_text())
     if not isinstance(plan.get("operations"), dict):
         raise ValueError("paired runs require a fixed schedule, set operations to {} in the shift plan")
@@ -115,13 +121,15 @@ def run(config, out, engine, jobs=1):
     base = invoke("layout", "--layout", root / cfg["layout"]) if "layout" in cfg else invoke(
         "layout", "--preset", cfg.get("preset", "mega"))
     variants = cfg.get("policies", {"heuristic": {}})
-    inputs = {"engine": digest(engine.read_bytes()), "plan": plan, "config": cfg,
+    inputs = {"runner": digest(Path(__file__).read_bytes()), "engine": digest(engine.read_bytes()), "plan": plan, "config": cfg,
               "base": digest(json.dumps(base, sort_keys=True).encode()), "models": {}}
     for name, models in variants.items():
         if not set(models) <= {"dispatcher", "slotter", "pilot"}:
             raise ValueError("unknown policy role")
         inputs["models"][name] = {k: digest((root / path).read_bytes()) for k, path in models.items()}
     manifest = out / "manifest.json"
+    if not manifest.exists() and any(out.glob("run-*.json")):
+        raise ValueError("cannot reuse results without a manifest")
     if manifest.exists() and json.loads(manifest.read_text()) != inputs:
         raise ValueError("inputs or binary changed, choose a new output directory")
     write(manifest, inputs)
@@ -132,11 +140,15 @@ def run(config, out, engine, jobs=1):
     if not variants or not layouts or len(set(layouts)) != len(layouts):
         raise ValueError("sweep axes must be nonempty and distinct")
     tasks = []
+    generated = {}
     for i, (fleet, aisle, placement) in enumerate(layouts):
         layout_file = out / f"layout-{i}.json"
         spec = {"fleet": fleet or sum(f["count"] for f in base["fleet"]), "aisle_m": aisle, "chargers": placement}
         try:
-            layout = layout_variant(base, fleet, aisle, placement)
+            if regenerate and aisle is not None and aisle not in generated:
+                generated[aisle] = invoke("layout", "--preset", cfg.get("preset", "mega"),
+                                          "--aisle-width", str(aisle))
+            layout = layout_variant(generated.get(aisle, base), fleet, aisle, placement)
             write(layout_file, layout)
             validation = invoke("validate", "--layout", layout_file)
             spec["warnings"] = validation["warning_count"]
@@ -185,6 +197,7 @@ def run(config, out, engine, jobs=1):
     report["costs"] = costs
     if not costs:
         report["lowest_unit_cost_at_95pct_peak_orders"] = None
+    report["pillars"] = "regenerated" if regenerate else "fixed"
     report["duration"] = round(plan["hours"] * 60, 3)
     report["drain"] = cfg.get("drain_seconds", 0)
     write(out / "summary.json", report)
