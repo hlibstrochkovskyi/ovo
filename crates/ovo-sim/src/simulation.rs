@@ -121,6 +121,7 @@ const LONG_FAULT_S: f32 = 60.0;
 struct DispatchAccess {
     pickup_aisles: Vec<bool>,
     pickup_docks: Vec<bool>,
+    delivery_docks: Vec<bool>,
     putaway_aisles: Vec<bool>,
 }
 
@@ -128,7 +129,24 @@ impl DispatchAccess {
     fn clear(&mut self) {
         self.pickup_aisles.fill(false);
         self.pickup_docks.fill(false);
+        self.delivery_docks.fill(false);
         self.putaway_aisles.fill(false);
+    }
+
+    fn claim_dock_cluster(
+        flags: &mut [bool],
+        world: &CompiledWorld,
+        traffic: &TrafficCoordinator,
+        slot_idx: usize,
+    ) {
+        let nodes = &world.topology.nodes;
+        let group = nodes[world.slots.approach_node[slot_idx].index()].conflict_group;
+        for dock in &world.docks {
+            let other = nodes[dock.approach_node.index()].conflict_group;
+            if group == other || traffic.group_conflicts[group.index()].contains(&other) {
+                flags[dock.id.index()] = true;
+            }
+        }
     }
 
     fn claim(&mut self, world: &CompiledWorld, traffic: &TrafficCoordinator, task: &Task) {
@@ -137,6 +155,21 @@ impl DispatchAccess {
             let aisle = slots.aisle_id[task.target_slot.index()];
             if aisle.is_valid() {
                 self.putaway_aisles[aisle.index()] = true;
+            }
+        }
+        if task.kind == TaskKind::Retrieve
+            && task.target_slot.is_valid()
+            && matches!(
+                task.status,
+                TaskStatus::Assigned
+                    | TaskStatus::PickingUp
+                    | TaskStatus::InTransitLoaded
+                    | TaskStatus::DroppingOff
+            )
+        {
+            let dst = task.target_slot.index();
+            if slots.dock_id[dst].is_valid() {
+                Self::claim_dock_cluster(&mut self.delivery_docks, world, traffic, dst);
             }
         }
         if !task.source_slot.is_valid()
@@ -149,17 +182,8 @@ impl DispatchAccess {
         if aisle.is_valid() {
             self.pickup_aisles[aisle.index()] = true;
         }
-        // Only serialize approaches that share maneuvering space. Once the
-        // truck is travelling loaded the next pickup can start.
         if slots.dock_id[src].is_valid() {
-            let nodes = &world.topology.nodes;
-            let group = nodes[slots.approach_node[src].index()].conflict_group;
-            for dock in &world.docks {
-                let other = nodes[dock.approach_node.index()].conflict_group;
-                if group == other || traffic.group_conflicts[group.index()].contains(&other) {
-                    self.pickup_docks[dock.id.index()] = true;
-                }
-            }
+            Self::claim_dock_cluster(&mut self.pickup_docks, world, traffic, src);
         }
     }
 
@@ -167,15 +191,21 @@ impl DispatchAccess {
         let slots = &world.slots;
         let src = task.source_slot.index();
         let dock = slots.dock_id[src];
-        if task.kind != TaskKind::Putaway || !inbound.contains(dock, task.id) {
-            let aisle = slots.aisle_id[src].index();
-            return self.pickup_aisles.get(aisle) != Some(&true)
-                && self.putaway_aisles.get(aisle) != Some(&true);
+        if task.kind == TaskKind::Putaway && inbound.contains(dock, task.id) {
+            let target_aisle = slots.aisle_id[task.target_slot.index()];
+            return !self.pickup_docks[dock.index()]
+                && self.pickup_aisles.get(target_aisle.index()) != Some(&true)
+                && self.putaway_aisles.get(target_aisle.index()) != Some(&true);
         }
-        let target_aisle = slots.aisle_id[task.target_slot.index()];
-        !self.pickup_docks[dock.index()]
-            && self.pickup_aisles.get(target_aisle.index()) != Some(&true)
-            && self.putaway_aisles.get(target_aisle.index()) != Some(&true)
+        if task.kind == TaskKind::Retrieve && task.target_slot.is_valid() {
+            let dst_dock = slots.dock_id[task.target_slot.index()];
+            if dst_dock.is_valid() && self.delivery_docks[dst_dock.index()] {
+                return false;
+            }
+        }
+        let aisle = slots.aisle_id[src].index();
+        self.pickup_aisles.get(aisle) != Some(&true)
+            && self.putaway_aisles.get(aisle) != Some(&true)
     }
 }
 
@@ -231,6 +261,7 @@ impl WarehouseSimulation {
             dispatch_access: DispatchAccess {
                 pickup_aisles: vec![false; world.topology.aisles.len()],
                 pickup_docks: vec![false; world.docks.len()],
+                delivery_docks: vec![false; world.docks.len()],
                 putaway_aisles: vec![false; world.topology.aisles.len()],
             },
             reach: ReachCache::default(),
@@ -644,8 +675,25 @@ impl WarehouseSimulation {
                 .map(|pb| pb.approach_node)
                 .collect();
             self.reroute_blocked_traffic(now_s, &reserved);
+            let mut headway_links = Vec::new();
+            for i in 0..self.engine.forklifts.len() {
+                if !self.traffic.waiting_on[i].is_valid()
+                    && self.diagnostics.agents[i].cause
+                        == Some(crate::diagnostics::WaitCause::Headway)
+                    && self.diagnostics.agents[i].current_wait_ticks >= 40
+                    && let Some(blocker) = self.engine.stopped_by(i)
+                {
+                    self.traffic.waiting_on[i] = blocker;
+                    headway_links.push(i);
+                }
+            }
             let before = self.traffic.reservations_yielded;
             let broken = self.traffic.break_deadlocks(&self.engine.world, &reserved);
+            for i in headway_links {
+                if !self.traffic.waiting_for_group[i].is_valid() {
+                    self.traffic.waiting_on[i] = ForkliftId::INVALID;
+                }
+            }
             for &fid in &broken {
                 self.evade(fid.index(), now_s, &reserved);
             }
@@ -751,6 +799,12 @@ impl WarehouseSimulation {
                     .claim(&self.engine.world, &self.traffic, task);
             }
         }
+
+        let mut active_idle = Vec::new();
+        let mut parked_idle = Vec::new();
+        let mut preemptable = Vec::new();
+        let mut active_cargo = 0usize;
+
         for i in 0..n {
             let fid = ForkliftId::new(i as u32);
             self.refresh_occupancy(i);
@@ -796,146 +850,47 @@ impl WarehouseSimulation {
 
             let active_tid = self.wms.active_task_by_forklift[i];
             if !active_tid.is_valid() {
+                if self.is_in_active_corridor(i) {
+                    active_idle.push(i);
+                } else {
+                    parked_idle.push(i);
+                }
+                continue;
+            }
+
+            let task = self.wms.tasks[active_tid.index()];
+            if matches!(
+                task.kind,
+                TaskKind::Putaway | TaskKind::Retrieve | TaskKind::Relocate
+            ) {
+                active_cargo += 1;
+            }
+            if task.kind == TaskKind::EvacuateToParking
+                && task.status == TaskStatus::Assigned
+                && self.engine.forklifts.dock_phase[i] == DockPhase::Transit
+            {
                 let pos = self.engine.forklifts.pose(i).position();
-                let spec =
-                    &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
-                let soc = self.engine.forklifts.soc(&self.engine.world, i);
-
-                let mut check = GoalCheck {
-                    world: &self.engine.world,
-                    bodies: &self.engine.obstacle_bodies,
-                    traffic: &self.traffic,
-                    reach: &mut self.reach,
-                    reach_m: closure_reach(&self.engine.world, &self.engine.config),
-                    pos,
-                    nearest: None,
-                };
-                self.wms.build_dispatch_candidates_filtered(
-                    &self.engine.world,
-                    pos,
-                    spec,
-                    &self.engine.pallets,
-                    soc,
-                    tick,
-                    &self.traffic.aisle_congestion,
-                    |task| {
-                        self.dispatch_access
-                            .available(&self.engine.world, &self.inbound, task)
-                    },
-                    32,
-                    &mut |goal, point| check.open(goal, point),
-                    &mut self.dispatch_scratch,
-                );
-                if soc > self.wms.mandatory_charge_soc
-                    && (now_s < self.next_opportunity_charge_s
-                        || self.wms.charger_reserved_by.len() > 2
-                            && self
-                                .wms
-                                .charger_reserved_by
-                                .iter()
-                                .filter(|id| !id.is_valid())
-                                .take(2)
-                                .count()
-                                < 2)
+                let bay_pos = self.engine.world.parking_bays[task.parking_bay_id.index()]
+                    .pose
+                    .position();
+                let near_node = self.traffic.routes[i]
+                    .as_ref()
+                    .and_then(|r| r.current_node())
+                    .is_none_or(|nid| {
+                        self.engine.world.topology.nodes[nid.index()]
+                            .pos
+                            .distance_sq(pos)
+                            < 1.0
+                    });
+                if near_node
+                    && self.engine.forklifts.v_rear[i].abs() < 0.35
+                    && pos.distance_sq(bay_pos) > 2.5 * 2.5
                 {
-                    self.dispatch_scratch.retain(|c| !c.is_charger);
+                    preemptable.push(i);
                 }
-                let dec = self.dispatcher.select_action(
-                    &self.engine.world,
-                    &self.wms,
-                    fid,
-                    soc,
-                    &self.dispatch_scratch,
-                );
+            }
 
-                match dec.action.checked(&self.dispatch_scratch) {
-                    DispatchAction::AssignTask(tid) => {
-                        if self.wms.assign_task(fid, tid, tick) {
-                            let task = &self.wms.tasks[tid.index()];
-                            self.dispatch_access
-                                .claim(&self.engine.world, &self.traffic, task);
-                            let src = task.source_slot;
-                            self.engine.forklifts.target_slot[i] = src;
-                            self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
-                            let goal = self.engine.world.slots.approach_node[src.index()];
-                            let dwell = calibrated_dock_time_s(
-                                spec,
-                                self.engine.world.slots.pos_z[src.index()],
-                                0.0,
-                            );
-                            self.plan_route_for(i, goal, now_s, spec.max_speed_empty_mps, dwell);
-                            self.engine.traces.push(DecisionTrace {
-                                tick,
-                                forklift_id: fid,
-                                layer: DecisionLayer::WmsDispatch,
-                                severity: TraceSeverity::Info,
-                                reason_code: reason::DISPATCH_ASSIGNED,
-                                chosen_id: tid.0,
-                                candidate_count: dec.candidate_count,
-                                candidates: dec.top_candidates,
-                            });
-                        }
-                    }
-                    DispatchAction::AssignCharger(cid) => {
-                        if self.wms.assign_charger(fid, cid, tick).is_some() {
-                            self.next_opportunity_charge_s = now_s
-                                + self
-                                    .shift
-                                    .as_ref()
-                                    .filter(|s| !s.finished(tick))
-                                    .and_then(|s| s.plan.operations?.charge_interval_s)
-                                    .unwrap_or(self.wms.opportunity_interval_s);
-                            let goal = self.engine.world.chargers[cid.index()].approach_node;
-                            self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
-                            self.plan_route_for(i, goal, now_s, spec.max_speed_empty_mps, 2.0);
-                            self.engine.traces.push(DecisionTrace {
-                                tick,
-                                forklift_id: fid,
-                                layer: DecisionLayer::WmsDispatch,
-                                severity: TraceSeverity::Info,
-                                reason_code: reason::CHARGER_ASSIGNED,
-                                chosen_id: cid.0,
-                                candidate_count: dec.candidate_count,
-                                candidates: dec.top_candidates,
-                            });
-                        }
-                    }
-                    DispatchAction::EvacuateToParking => {
-                        let in_corridor = self.is_in_active_corridor(i);
-                        let mut check = GoalCheck {
-                            world: &self.engine.world,
-                            bodies: &self.engine.obstacle_bodies,
-                            traffic: &self.traffic,
-                            reach: &mut self.reach,
-                            reach_m: closure_reach(&self.engine.world, &self.engine.config),
-                            pos,
-                            nearest: None,
-                        };
-                        if in_corridor
-                            && let Some(tid) = self.wms.assign_available_parking(
-                                &self.engine.world,
-                                fid,
-                                pos,
-                                tick,
-                                |pb| {
-                                    self.traffic.parking_available(
-                                        &self.engine.world.topology,
-                                        fid,
-                                        pb.approach_node,
-                                    ) && check.open(pb.approach_node, pb.pose.position())
-                                },
-                            )
-                        {
-                            let pbid = self.wms.tasks[tid.index()].parking_bay_id;
-                            let goal = self.engine.world.parking_bays[pbid.index()].approach_node;
-                            self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
-                            self.engine.forklifts.status_flags[i] |= status_flags::EVACUATING;
-                            self.plan_route_for(i, goal, now_s, spec.max_speed_empty_mps, 0.0);
-                        }
-                    }
-                    DispatchAction::Hold => {}
-                }
-            } else if self.engine.forklifts.dock_phase[i] == DockPhase::Transit
+            if self.engine.forklifts.dock_phase[i] == DockPhase::Transit
                 && self.traffic.routes[i].is_none()
                 && tick.is_multiple_of(20)
                 && now_s >= self.hold_until_s[i]
@@ -974,15 +929,372 @@ impl WarehouseSimulation {
                     } else {
                         1.1
                     };
-                    if now_s >= plan.departure_times_s[plan.cursor]
-                        && self.engine.forklifts.pose(i).position().distance(node.pos) < tolerance
-                    {
+                    if self.engine.forklifts.pose(i).position().distance(node.pos) < tolerance {
                         self.traffic
                             .advance_cursor(&self.engine.world.topology, fid);
                     }
                 }
             }
         }
+
+        let mut sources = Vec::new();
+        self.collect_available_sources(&mut sources);
+
+        if !sources.is_empty() && active_idle.len() > 1 {
+            let f = &self.engine.forklifts;
+            active_idle.sort_by_cached_key(|&i| {
+                let pos = f.pose(i).position();
+                sources
+                    .iter()
+                    .map(|&s| s.distance_sq(pos).to_bits())
+                    .min()
+                    .unwrap_or(u32::MAX)
+            });
+        }
+        for i in active_idle {
+            if self.dispatch_forklift(i, now_s, false) {
+                active_cargo += 1;
+                self.collect_available_sources(&mut sources);
+            }
+        }
+
+        if !sources.is_empty() && !preemptable.is_empty() {
+            let f = &self.engine.forklifts;
+            preemptable.sort_by_cached_key(|&i| {
+                let pos = f.pose(i).position();
+                sources
+                    .iter()
+                    .map(|&s| s.distance_sq(pos).to_bits())
+                    .min()
+                    .unwrap_or(u32::MAX)
+            });
+            for i in preemptable {
+                if sources.is_empty() {
+                    break;
+                }
+                if self.preempt_evacuation_for_task(i, now_s) {
+                    active_cargo += 1;
+                    self.collect_available_sources(&mut sources);
+                }
+            }
+        }
+
+        if !sources.is_empty() && !parked_idle.is_empty() {
+            let mut tried = vec![false; parked_idle.len()];
+            loop {
+                if sources.is_empty() {
+                    break;
+                }
+                let require_clear_exit = n > 4 && active_cargo > 0;
+                let mut best: Option<(f32, usize)> = None;
+                for (slot_idx, &i) in parked_idle.iter().enumerate() {
+                    if tried[slot_idx] {
+                        continue;
+                    }
+                    let soc = self.engine.forklifts.soc(&self.engine.world, i);
+                    if soc <= self.wms.mandatory_charge_soc {
+                        continue;
+                    }
+                    let pos = self.engine.forklifts.pose(i).position();
+                    if require_clear_exit
+                        && let Some(node) = self.engine.world.topology.nearest_node(pos)
+                        && !self.traffic.parking_exit_clear(
+                            &self.engine.world.topology,
+                            ForkliftId::new(i as u32),
+                            node,
+                        )
+                    {
+                        continue;
+                    }
+                    let d2 = sources
+                        .iter()
+                        .map(|&s| s.distance_sq(pos))
+                        .fold(f32::INFINITY, f32::min);
+                    if best.is_none_or(|(bd2, _)| d2 < bd2) {
+                        best = Some((d2, slot_idx));
+                    }
+                }
+                let Some((_, slot_idx)) = best else {
+                    break;
+                };
+                tried[slot_idx] = true;
+                let i = parked_idle[slot_idx];
+                if self.dispatch_forklift(i, now_s, true) {
+                    active_cargo += 1;
+                    self.collect_available_sources(&mut sources);
+                }
+            }
+        }
+
+        for i in parked_idle {
+            if self.wms.active_task_by_forklift[i].is_valid() {
+                continue;
+            }
+            let soc = self.engine.forklifts.soc(&self.engine.world, i);
+            let mandatory = soc <= self.wms.mandatory_charge_soc;
+            let opportunity = soc <= self.wms.opportunity_charge_soc
+                && now_s >= self.next_opportunity_charge_s
+                && sources.is_empty();
+            if mandatory || opportunity {
+                self.dispatch_forklift(i, now_s, false);
+            }
+        }
+    }
+
+    fn collect_available_sources(&self, out: &mut Vec<Vec2>) {
+        out.clear();
+        let world = &self.engine.world;
+        for &id in &self.wms.pending_task_ids {
+            let task = &self.wms.tasks[id.index()];
+            if self.dispatch_access.available(world, &self.inbound, task) {
+                out.push(world.slots.position(task.source_slot));
+            }
+        }
+    }
+
+    fn dispatch_forklift(&mut self, i: usize, now_s: f32, cargo_only: bool) -> bool {
+        let fid = ForkliftId::new(i as u32);
+        let tick = self.engine.tick;
+        let pos = self.engine.forklifts.pose(i).position();
+        let spec = &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
+        let soc = self.engine.forklifts.soc(&self.engine.world, i);
+
+        let mut check = GoalCheck {
+            world: &self.engine.world,
+            bodies: &self.engine.obstacle_bodies,
+            traffic: &self.traffic,
+            reach: &mut self.reach,
+            reach_m: closure_reach(&self.engine.world, &self.engine.config),
+            pos,
+            nearest: None,
+        };
+        self.wms.build_dispatch_candidates_filtered(
+            &self.engine.world,
+            pos,
+            spec,
+            &self.engine.pallets,
+            soc,
+            tick,
+            &self.traffic.aisle_congestion,
+            |task| {
+                self.dispatch_access
+                    .available(&self.engine.world, &self.inbound, task)
+            },
+            32,
+            &mut |goal, point| check.open(goal, point),
+            &mut self.dispatch_scratch,
+        );
+        let has_cargo_candidate = self.dispatch_scratch.iter().any(|c| !c.is_charger);
+        if soc > self.wms.mandatory_charge_soc
+            && (cargo_only
+                || has_cargo_candidate
+                || now_s < self.next_opportunity_charge_s
+                || self.wms.charger_reserved_by.len() > 2
+                    && self
+                        .wms
+                        .charger_reserved_by
+                        .iter()
+                        .filter(|id| !id.is_valid())
+                        .take(2)
+                        .count()
+                        < 2)
+        {
+            self.dispatch_scratch.retain(|c| !c.is_charger);
+        }
+        let dec = self.dispatcher.select_action(
+            &self.engine.world,
+            &self.wms,
+            fid,
+            soc,
+            &self.dispatch_scratch,
+        );
+
+        match dec.action.checked(&self.dispatch_scratch) {
+            DispatchAction::AssignTask(tid) => {
+                if self.wms.assign_task(fid, tid, tick) {
+                    let task = &self.wms.tasks[tid.index()];
+                    self.dispatch_access
+                        .claim(&self.engine.world, &self.traffic, task);
+                    let src = task.source_slot;
+                    self.engine.forklifts.target_slot[i] = src;
+                    self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
+                    let goal = self.engine.world.slots.approach_node[src.index()];
+                    let dwell = calibrated_dock_time_s(
+                        spec,
+                        self.engine.world.slots.pos_z[src.index()],
+                        0.0,
+                    );
+                    self.plan_route_for(i, goal, now_s, spec.max_speed_empty_mps, dwell);
+                    self.engine.traces.push(DecisionTrace {
+                        tick,
+                        forklift_id: fid,
+                        layer: DecisionLayer::WmsDispatch,
+                        severity: TraceSeverity::Info,
+                        reason_code: reason::DISPATCH_ASSIGNED,
+                        chosen_id: tid.0,
+                        candidate_count: dec.candidate_count,
+                        candidates: dec.top_candidates,
+                    });
+                    return true;
+                }
+            }
+            DispatchAction::AssignCharger(cid) => {
+                if self.wms.assign_charger(fid, cid, tick).is_some() {
+                    self.next_opportunity_charge_s = now_s
+                        + self
+                            .shift
+                            .as_ref()
+                            .filter(|s| !s.finished(tick))
+                            .and_then(|s| s.plan.operations?.charge_interval_s)
+                            .unwrap_or(self.wms.opportunity_interval_s);
+                    let goal = self.engine.world.chargers[cid.index()].approach_node;
+                    self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
+                    self.plan_route_for(i, goal, now_s, spec.max_speed_empty_mps, 2.0);
+                    self.engine.traces.push(DecisionTrace {
+                        tick,
+                        forklift_id: fid,
+                        layer: DecisionLayer::WmsDispatch,
+                        severity: TraceSeverity::Info,
+                        reason_code: reason::CHARGER_ASSIGNED,
+                        chosen_id: cid.0,
+                        candidate_count: dec.candidate_count,
+                        candidates: dec.top_candidates,
+                    });
+                }
+            }
+            DispatchAction::EvacuateToParking => {
+                if cargo_only {
+                    return false;
+                }
+                let in_corridor = self.is_in_active_corridor(i);
+                let mut check = GoalCheck {
+                    world: &self.engine.world,
+                    bodies: &self.engine.obstacle_bodies,
+                    traffic: &self.traffic,
+                    reach: &mut self.reach,
+                    reach_m: closure_reach(&self.engine.world, &self.engine.config),
+                    pos,
+                    nearest: None,
+                };
+                if in_corridor
+                    && let Some(tid) = self.wms.assign_available_parking(
+                        &self.engine.world,
+                        fid,
+                        pos,
+                        tick,
+                        |pb| {
+                            self.traffic.parking_available(
+                                &self.engine.world.topology,
+                                fid,
+                                pb.approach_node,
+                            ) && check.open(pb.approach_node, pb.pose.position())
+                        },
+                    )
+                {
+                    let pbid = self.wms.tasks[tid.index()].parking_bay_id;
+                    let goal = self.engine.world.parking_bays[pbid.index()].approach_node;
+                    self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
+                    self.engine.forklifts.status_flags[i] |= status_flags::EVACUATING;
+                    self.plan_route_for(i, goal, now_s, spec.max_speed_empty_mps, 0.0);
+                }
+            }
+            DispatchAction::Hold => {}
+        }
+        false
+    }
+
+    fn preempt_evacuation_for_task(&mut self, i: usize, now_s: f32) -> bool {
+        let fid = ForkliftId::new(i as u32);
+        let tick = self.engine.tick;
+        let pos = self.engine.forklifts.pose(i).position();
+        let spec = &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];
+        let soc = self.engine.forklifts.soc(&self.engine.world, i);
+        if soc <= self.wms.mandatory_charge_soc {
+            return false;
+        }
+        let mut check = GoalCheck {
+            world: &self.engine.world,
+            bodies: &self.engine.obstacle_bodies,
+            traffic: &self.traffic,
+            reach: &mut self.reach,
+            reach_m: closure_reach(&self.engine.world, &self.engine.config),
+            pos,
+            nearest: None,
+        };
+        self.wms.build_dispatch_candidates_filtered(
+            &self.engine.world,
+            pos,
+            spec,
+            &self.engine.pallets,
+            soc,
+            tick,
+            &self.traffic.aisle_congestion,
+            |task| {
+                self.dispatch_access
+                    .available(&self.engine.world, &self.inbound, task)
+            },
+            32,
+            &mut |goal, point| check.open(goal, point),
+            &mut self.dispatch_scratch,
+        );
+        self.dispatch_scratch.retain(|c| !c.is_charger);
+        if self.dispatch_scratch.is_empty() {
+            return false;
+        }
+        let dec = self.dispatcher.select_action(
+            &self.engine.world,
+            &self.wms,
+            fid,
+            soc,
+            &self.dispatch_scratch,
+        );
+        let DispatchAction::AssignTask(tid) = dec.action.checked(&self.dispatch_scratch) else {
+            return false;
+        };
+        if !self
+            .wms
+            .tasks
+            .get(tid.index())
+            .is_some_and(|t| t.status == TaskStatus::Pending)
+        {
+            return false;
+        }
+        if self.wms.cancel_trip(fid).is_none() {
+            return false;
+        }
+        self.engine.forklifts.status_flags[i] &= !status_flags::EVACUATING;
+        self.release_route_keep_footprint(i);
+        if !self.wms.assign_task(fid, tid, tick) {
+            self.engine.forklifts.target_slot[i] = SlotId::INVALID;
+            self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
+            return false;
+        }
+        let task = &self.wms.tasks[tid.index()];
+        self.dispatch_access
+            .claim(&self.engine.world, &self.traffic, task);
+        let src = task.source_slot;
+        self.engine.forklifts.target_slot[i] = src;
+        self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
+        let goal = self.engine.world.slots.approach_node[src.index()];
+        let arch = self.engine.forklifts.archetype_idx[i] as usize;
+        let max_speed = self.engine.world.vehicles[arch].max_speed_empty_mps;
+        let dwell = calibrated_dock_time_s(
+            &self.engine.world.vehicles[arch],
+            self.engine.world.slots.pos_z[src.index()],
+            0.0,
+        );
+        self.plan_route_for(i, goal, now_s, max_speed, dwell);
+        self.engine.traces.push(DecisionTrace {
+            tick,
+            forklift_id: fid,
+            layer: DecisionLayer::WmsDispatch,
+            severity: TraceSeverity::Info,
+            reason_code: reason::DISPATCH_ASSIGNED,
+            chosen_id: tid.0,
+            candidate_count: dec.candidate_count,
+            candidates: dec.top_candidates,
+        });
+        true
     }
 
     fn step_docking_transitions(&mut self, now_s: f32) {
@@ -1210,12 +1522,9 @@ impl WarehouseSimulation {
             *cmd = pilot.compute_command(view, i, routes[i].as_ref(), task, dt);
             if task.is_some()
                 && view.forklifts.dock_phase[i] == DockPhase::Transit
-                && routes[i].as_ref().is_none_or(|r| {
-                    r.needs_exit(&view.world.topology)
-                        || r.departure_times_s
-                            .get(r.cursor)
-                            .is_some_and(|&t| now_s < t)
-                })
+                && routes[i]
+                    .as_ref()
+                    .is_none_or(|r| r.needs_exit(&view.world.topology))
             {
                 cmd.target_v_rear = 0.0;
                 cmd.target_steer_rad = 0.0;
@@ -1347,10 +1656,21 @@ impl WarehouseSimulation {
         else {
             return;
         };
-        let Some(spot) = self
-            .traffic
-            .escape_node_avoiding(graph, fid, from, reserved)
-        else {
+        let loaded = self.engine.forklifts.carried_pallet[i].is_valid();
+        let all_parking: Vec<NodeId>;
+        let avoid = if loaded {
+            all_parking = self
+                .engine
+                .world
+                .parking_bays
+                .iter()
+                .map(|pb| pb.approach_node)
+                .collect();
+            all_parking.as_slice()
+        } else {
+            reserved
+        };
+        let Some(spot) = self.traffic.escape_node_avoiding(graph, fid, from, avoid) else {
             return;
         };
         let spec = &self.engine.world.vehicles[self.engine.forklifts.archetype_idx[i] as usize];

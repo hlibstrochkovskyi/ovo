@@ -681,3 +681,164 @@ fn approaching_a_partial_reservation_leaves_room_to_stop() {
     assert!(approach > 0.0 && approach < cruise);
     assert!(stopping_distance_m(spec, approach) < 0.3);
 }
+
+#[test]
+fn stationary_start_rolls_back_unusable_ahead_locks() {
+    let world = compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap();
+    let graph = &world.topology;
+    let mut traffic = TrafficCoordinator::from_world(&world);
+    let bay = &world.parking_bays[0];
+    let goal = world.slots.approach_node[world.slots.rack_slot_ids[0].index()];
+    let mut route = traffic
+        .plan_sipp_route(&world, ForkliftId::new(0), bay.approach_node, goal, 0.0, 3.0, 0.0)
+        .unwrap();
+    assert!(route.nodes.len() >= 3);
+    let first = route.nodes[1];
+    let second = route.nodes[2];
+    traffic.clear_agent_reservations(ForkliftId::new(0));
+    traffic.hold_footprint(graph, ForkliftId::new(0), bay.approach_node);
+    traffic.hold_footprint(graph, ForkliftId::new(1), second);
+    route.base_len = 1;
+    route.cursor = 0;
+    traffic.extend_base_locks(graph, ForkliftId::new(0), &mut route);
+    assert_eq!(route.base_len, 1);
+    assert_eq!(traffic.waiting_on[0], ForkliftId::new(1));
+    assert_ne!(
+        traffic.group_active_lock[graph.nodes[first.index()].conflict_group.index()],
+        ForkliftId::new(0)
+    );
+    assert_eq!(
+        traffic.group_active_lock[graph.nodes[bay.approach_node.index()].conflict_group.index()],
+        ForkliftId::new(0)
+    );
+}
+
+#[test]
+fn stationary_start_from_bay_preserves_aisle_lock() {
+    let world = compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap();
+    let graph = &world.topology;
+    let mut traffic = TrafficCoordinator::from_world(&world);
+    let start_slot = world.slots.rack_slot_ids[0];
+    let start_node = world.slots.approach_node[start_slot.index()];
+    let goal = world.docks[0].approach_node;
+    let mut route = traffic
+        .plan_sipp_route(&world, ForkliftId::new(0), start_node, goal, 0.0, 3.0, 0.0)
+        .unwrap();
+    let start_cg = graph.nodes[start_node.index()].conflict_group;
+    let blocker_idx = route
+        .nodes
+        .iter()
+        .position(|&n| graph.nodes[n.index()].conflict_group != start_cg)
+        .unwrap();
+    let blocker_node = route.nodes[blocker_idx.max(2)];
+    traffic.clear_agent_reservations(ForkliftId::new(0));
+    traffic.hold_footprint(graph, ForkliftId::new(0), start_node);
+    traffic.hold_footprint(graph, ForkliftId::new(1), blocker_node);
+    route.base_len = 1;
+    route.cursor = 0;
+    traffic.extend_base_locks(graph, ForkliftId::new(0), &mut route);
+    assert_eq!(
+        traffic.group_active_lock[start_cg.index()],
+        ForkliftId::new(0)
+    );
+}
+
+#[test]
+fn dispatch_prefers_nearest_forklift_and_preempts_evacuation() {
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap());
+    let mut sim = WarehouseSimulation::new(
+        world.clone(),
+        SimConfig {
+            parallel: false,
+            ..Default::default()
+        },
+    );
+    let east_dock = world
+        .docks
+        .iter()
+        .find(|d| d.spec_id == "IN-05")
+        .unwrap();
+    let nearest_idx = world
+        .fleet_spawns
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            a.spawn_pose
+                .position()
+                .distance_sq(east_dock.position)
+                .total_cmp(&b.spawn_pose.position().distance_sq(east_dock.position))
+        })
+        .unwrap()
+        .0;
+    let ack = sim.submit_command(&WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 1,
+        pallet_spec_id: world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-05".into(),
+        target_address: None,
+    });
+    let CommandAck::Accepted(tid) = ack else {
+        panic!("putaway rejected: {ack:?}");
+    };
+    sim.step();
+    assert_eq!(
+        sim.wms.tasks[tid.index()].assigned_forklift,
+        ForkliftId::new(nearest_idx as u32)
+    );
+
+    let active_idx = (0..world.fleet_spawns.len())
+        .find(|&i| !sim.wms.active_task_by_forklift[i].is_valid())
+        .unwrap();
+    let mid_node = world
+        .topology
+        .nodes
+        .iter()
+        .find(|n| {
+            n.kind == ovo_schema::topology::NodeKind::HighwayJunction
+                && world
+                    .parking_bays
+                    .iter()
+                    .all(|pb| pb.pose.position().distance(n.pos) > 8.0)
+        })
+        .unwrap()
+        .id;
+    let mid_pos = world.topology.nodes[mid_node.index()].pos;
+    sim.engine.forklifts.x[active_idx] = mid_pos.x;
+    sim.engine.forklifts.y[active_idx] = mid_pos.y;
+    sim.engine.forklifts.battery_wh[active_idx] = f64::from(world.vehicles[0].battery_capacity_wh);
+    sim.wms.release_parking(ForkliftId::new(active_idx as u32));
+    sim.step();
+    let evac_tid = sim.wms.active_task_by_forklift[active_idx];
+    assert!(evac_tid.is_valid());
+    assert_eq!(
+        sim.wms.tasks[evac_tid.index()].kind,
+        ovo_sim::wms::TaskKind::EvacuateToParking
+    );
+    let CommandAck::Accepted(tid2) = sim.submit_command(&WmsCommand::Putaway {
+        command_id: 2,
+        sku_id: 2,
+        pallet_spec_id: world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-02".into(),
+        target_address: None,
+    }) else {
+        panic!("second putaway rejected");
+    };
+    for _ in 0..40 {
+        sim.step();
+        if sim.wms.tasks[tid2.index()].assigned_forklift.is_valid() {
+            break;
+        }
+    }
+    assert_eq!(
+        sim.wms.tasks[tid2.index()].assigned_forklift,
+        ForkliftId::new(active_idx as u32)
+    );
+    assert_eq!(
+        sim.wms.tasks[evac_tid.index()].status,
+        ovo_sim::wms::TaskStatus::Cancelled
+    );
+}
