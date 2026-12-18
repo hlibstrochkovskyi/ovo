@@ -42,7 +42,7 @@ impl Recovery {
         let edge = &world.topology.edges[id.index()];
         let start = world.topology.nodes[edge.from.index()].pos;
         let node = world.topology.nodes[edge.to.index()];
-        let radius = (0.5 * (edge.width_m - spec.chassis_width_m)).clamp(0.0, 1.5);
+        let radius = (0.5 * (edge.width_m - spec.chassis_width_m)).clamp(0.75, 2.2);
         let in_lane = |p| point_segment_distance_sq(p, start, node.pos) <= radius * radius;
         if !in_lane(pose.position())
             || cmd.emergency_stop

@@ -787,6 +787,11 @@ fn approach_rack(
     if err.abs() < 0.03 && (pose.position() - pre).dot(axis).abs() < 0.05 {
         return pivot(0.04);
     }
+    let opposite_turn = err.abs() > 2.2
+        || (err.abs() > 1.85 && current_v >= -0.01 && (current_steer - turn).abs() < 0.25);
+    if opposite_turn && pose.position().distance(pre) < 1.2 {
+        return pivot(settle(0.35));
+    }
     let r = pivot_radius_m(spec);
     let (sn, cs) = sincos_f32(pose.yaw);
     let heading = Vec2::new(cs, sn);
@@ -811,10 +816,11 @@ fn approach_rack(
     let misaligned = lateral.abs() > tolerance || skew.abs() > 0.12;
     let backing = current_v < -0.01;
     if misaligned && (ahead < 0.5 || (backing && ahead < 1.5)) {
-        return if current_steer.abs() > 0.1 {
-            (0.0, 0.0)
+        let back_steer = (skew * 1.5).clamp(-0.5, 0.5);
+        return if (current_steer - back_steer).abs() > 0.15 {
+            (0.0, back_steer)
         } else {
-            (-0.5, 0.0)
+            (-0.5, back_steer)
         };
     }
     let foot = start - along * ahead;

@@ -459,3 +459,109 @@ fn pilot_backs_into_every_crowded_mega_parking_and_charging_bay() {
         }
     }
 }
+
+#[test]
+fn opposite_rack_turnaround_aligns_without_shield_stall() {
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap());
+    let mut sim = WarehouseSimulation::new(
+        world.clone(),
+        ovo_sim::engine::SimConfig {
+            parallel: false,
+            ..Default::default()
+        },
+    );
+    let slot = world
+        .slots
+        .rack_slot_ids
+        .iter()
+        .copied()
+        .find(|&s| world.slots.level_index[s.index()] == 0 && world.slots.pos_x[s.index()] > 30.0)
+        .unwrap();
+    let approach = world.topology.nodes[world.slots.approach_node[slot.index()].index()].pos;
+    let target_yaw = world.slots.approach_yaw[slot.index()];
+    sim.engine.forklifts.x[0] = approach.x;
+    sim.engine.forklifts.y[0] = approach.y;
+    sim.engine.forklifts.yaw[0] = ovo_schema::geom::wrap_angle(target_yaw + std::f32::consts::PI);
+    let pid = sim
+        .engine
+        .pallets
+        .spawn(0, 99, 500.0, VelocityClass::A, slot, 0);
+    sim.engine.slots.commit_place(slot, pid);
+    sim.wms.slot_index.mark_occupied(slot, 99);
+    let CommandAck::Accepted(_) = sim.submit_command(&WmsCommand::Retrieve {
+        command_id: 1,
+        sku_id: 99,
+        pallet_id: Some(pid),
+        target_dock_id: "OUT-00".into(),
+        sequence_index: 0,
+        deadline_tick: 12000,
+    }) else {
+        panic!("retrieve rejected");
+    };
+    for _ in 0..8000 {
+        sim.step();
+        if sim.wms.completed_orders == 1 {
+            break;
+        }
+    }
+    assert_eq!(sim.wms.completed_orders, 1);
+    assert_eq!(sim.engine.total_collisions, 0);
+}
+
+#[test]
+fn loaded_opposite_rack_turnaround_completes_without_collision() {
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap());
+    let mut sim = WarehouseSimulation::new(
+        world.clone(),
+        ovo_sim::engine::SimConfig {
+            parallel: false,
+            ..Default::default()
+        },
+    );
+    let slot = world
+        .slots
+        .rack_slot_ids
+        .iter()
+        .copied()
+        .find(|&s| world.slots.level_index[s.index()] == 0 && world.slots.pos_x[s.index()] > 30.0)
+        .unwrap();
+    let approach = world.topology.nodes[world.slots.approach_node[slot.index()].index()].pos;
+    let target_yaw = world.slots.approach_yaw[slot.index()];
+    sim.engine.forklifts.x[0] = approach.x;
+    sim.engine.forklifts.y[0] = approach.y;
+    sim.engine.forklifts.yaw[0] = ovo_schema::geom::wrap_angle(target_yaw + std::f32::consts::PI);
+    let addr = world.slots.addresses[slot.index()].clone();
+    let CommandAck::Accepted(tid) = sim.submit_command(&WmsCommand::Putaway {
+        command_id: 1,
+        sku_id: 77,
+        pallet_spec_id: world.pallets[0].id.clone(),
+        mass_kg: 500.0,
+        velocity_class: VelocityClass::A,
+        source_dock_id: "IN-00".into(),
+        target_address: Some(addr),
+    }) else {
+        panic!("putaway rejected");
+    };
+    let pid = sim.wms.tasks[tid.index()].pallet_id;
+    let src_slot = sim.wms.tasks[tid.index()].source_slot;
+    let fid = ovo_schema::ids::ForkliftId::new(0);
+    assert!(sim.wms.assign_task(fid, tid, 0));
+    sim.engine.slots.commit_pick(src_slot);
+    if let Some(rec) = sim.engine.pallets.get_mut(pid) {
+        rec.location = ovo_sim::state::PalletLocation::Carried;
+        rec.holder_slot = ovo_schema::ids::SlotId::INVALID;
+        rec.holder_forklift = fid;
+    }
+    sim.engine.forklifts.carried_pallet[0] = pid;
+    sim.wms.tasks[tid.index()].status = ovo_sim::wms::TaskStatus::InTransitLoaded;
+    sim.engine.forklifts.target_slot[0] = slot;
+    sim.engine.forklifts.dock_phase[0] = ovo_sim::state::DockPhase::ApproachAlign;
+    for _ in 0..4000 {
+        sim.step();
+        if sim.wms.completed_putaways == 1 {
+            break;
+        }
+    }
+    assert_eq!(sim.wms.completed_putaways, 1);
+    assert_eq!(sim.engine.total_collisions, 0);
+}
