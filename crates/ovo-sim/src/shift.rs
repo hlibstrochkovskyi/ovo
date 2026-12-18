@@ -1,7 +1,9 @@
+pub mod operations;
 use crate::rng::DeterministicRng;
 use crate::simulation::WarehouseSimulation;
 use crate::state::PalletLocation;
 use crate::wms::CommandAck;
+use operations::{Demand, OperationsPlan, Program};
 use ovo_schema::spec::{DockKind, VelocityClass, WmsCommand};
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +27,8 @@ pub struct ShiftPlan {
     pub initial_fill: f32,
     #[serde(default = "default_skus")]
     pub skus: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operations: Option<OperationsPlan>,
 }
 
 fn default_start_hour() -> f32 {
@@ -42,10 +46,15 @@ pub struct ShiftStats {
     pub outbound_requested: u64,
     pub outbound_rejected: u64,
     pub outbound_without_stock: u64,
+    pub waves_released: u64,
+    pub replenishments: u64,
+    pub reslots: u64,
+    pub consolidations: u64,
 }
 
 #[derive(Clone, Debug)]
 pub struct ShiftDriver {
+    pub program: Option<Program>,
     pub plan: ShiftPlan,
     pub start_tick: u64,
     pub end_tick: u64,
@@ -63,6 +72,9 @@ pub struct ShiftDriver {
 
 impl ShiftPlan {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(policy) = self.operations {
+            policy.validate()?;
+        }
         let finite = [
             self.hours,
             self.inbound_per_hour,
@@ -136,6 +148,10 @@ impl ShiftDriver {
         if world.pallets.is_empty() && (plan.initial_fill > 0.0 || plan.inbound_per_hour > 0.0) {
             return Err("initial inventory and inbound demand require a pallet type");
         }
+        let program = plan
+            .operations
+            .map(|_| Program::compile(&plan, sim.engine.config.dt))
+            .transpose()?;
         let start_tick = sim.engine.tick;
         let end_tick = start_tick
             .checked_add(ticks)
@@ -161,6 +177,7 @@ impl ShiftDriver {
         }
         let docks = sim.engine.world.docks.len();
         Ok(Self {
+            program,
             plan,
             start_tick,
             end_tick,
@@ -190,6 +207,11 @@ impl ShiftDriver {
         if self.finished(tick) {
             return;
         }
+        if let Some(mut program) = self.program.take() {
+            program.step(self, sim);
+            self.program = Some(program);
+            return;
+        }
         let dt = sim.engine.config.dt;
         let factor = f64::from(self.plan.demand_factor(self.elapsed_hours(tick, dt)));
         let per_tick = f64::from(dt) / 3600.0 * factor;
@@ -197,11 +219,11 @@ impl ShiftDriver {
         self.outbound_due += f64::from(self.plan.outbound_per_hour) * per_tick;
         while self.inbound_due >= 1.0 {
             self.inbound_due -= 1.0;
-            self.request_inbound(sim);
+            self.request_inbound(sim, None);
         }
         while self.outbound_due >= 1.0 {
             self.outbound_due -= 1.0;
-            self.request_outbound(sim);
+            self.request_outbound(sim, None);
         }
     }
 
@@ -218,7 +240,7 @@ impl ShiftDriver {
         }
     }
 
-    fn request_inbound(&mut self, sim: &mut WarehouseSimulation) {
+    fn request_inbound(&mut self, sim: &mut WarehouseSimulation, event: Option<Demand>) {
         let world = sim.engine.world.clone();
         let docks: Vec<_> = world
             .docks
@@ -233,10 +255,23 @@ impl ShiftDriver {
         let pallet = &world.pallets[0];
         let command = WmsCommand::Putaway {
             command_id: self.command_id(),
-            sku_id: 1 + self.rng.next_u32() % self.plan.skus,
+            sku_id: event.map_or_else(|| 1 + self.rng.next_u32() % self.plan.skus, |e| e.sku_id),
             pallet_spec_id: pallet.id.clone(),
-            mass_kg: self.rng.range_f32(250.0, pallet.max_mass_kg.min(1000.0)),
-            velocity_class: self.velocity(),
+            mass_kg: event.map_or_else(
+                || self.rng.range_f32(250.0, pallet.max_mass_kg.min(1000.0)),
+                |e| e.mass_kg,
+            ),
+            velocity_class: if let Some(e) = event {
+                if e.sku_id <= self.plan.skus / 5 {
+                    VelocityClass::A
+                } else if e.sku_id <= self.plan.skus / 2 {
+                    VelocityClass::B
+                } else {
+                    VelocityClass::C
+                }
+            } else {
+                self.velocity()
+            },
             source_dock_id: dock.spec_id.clone(),
             target_address: None,
         };
@@ -246,7 +281,7 @@ impl ShiftDriver {
         }
     }
 
-    fn request_outbound(&mut self, sim: &mut WarehouseSimulation) {
+    fn request_outbound(&mut self, sim: &mut WarehouseSimulation, scheduled: Option<u32>) {
         let world = sim.engine.world.clone();
         let docks: Vec<_> = world
             .docks
@@ -257,19 +292,23 @@ impl ShiftDriver {
             return;
         }
         self.stats.outbound_requested += 1;
-        let stock: Vec<u32> = sim
-            .engine
-            .pallets
-            .records
-            .iter()
-            .filter(|p| p.location == PalletLocation::InSlot && !p.reserved_by_task.is_valid())
-            .map(|p| p.sku_id)
-            .collect();
-        if stock.is_empty() {
-            self.stats.outbound_without_stock += 1;
-            return;
-        }
-        let sku_id = stock[self.rng.next_u32() as usize % stock.len()];
+        let sku_id = if let Some(sku) = scheduled {
+            sku
+        } else {
+            let stock: Vec<u32> = sim
+                .engine
+                .pallets
+                .records
+                .iter()
+                .filter(|p| p.location == PalletLocation::InSlot && !p.reserved_by_task.is_valid())
+                .map(|p| p.sku_id)
+                .collect();
+            if stock.is_empty() {
+                self.stats.outbound_without_stock += 1;
+                return;
+            }
+            stock[self.rng.next_u32() as usize % stock.len()]
+        };
         let dock = docks[self.outbound_cursor % docks.len()];
         self.outbound_cursor += 1;
         let sequence_index = self.sequence[dock.id.index()];
@@ -284,7 +323,25 @@ impl ShiftDriver {
             deadline_tick: deadline,
         };
         if !matches!(sim.submit_command(&command), CommandAck::Accepted(_)) {
-            self.stats.outbound_rejected += 1;
+            if scheduled.is_some() {
+                let available = sim.engine.pallets.records.iter().any(|p| {
+                    p.sku_id == sku_id
+                        && ((!p.reserved_by_task.is_valid()
+                            && p.location == PalletLocation::InSlot)
+                            || sim
+                                .wms
+                                .tasks
+                                .get(p.reserved_by_task.index())
+                                .is_some_and(|t| t.kind == crate::wms::TaskKind::Relocate))
+                });
+                if available {
+                    sim.orders.pending.push_back((sim.engine.tick, command));
+                } else {
+                    self.stats.outbound_without_stock += 1;
+                }
+            } else {
+                self.stats.outbound_rejected += 1;
+            }
         }
     }
 }

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KpiSnapshot {
+    pub queued_orders: usize,
+    pub expired_orders: u64,
     pub traffic_wait_s: f64,
     pub longest_wait_s: f64,
     pub waiting_agents: u32,
@@ -95,6 +97,8 @@ impl KpiSnapshot {
         let transfers =
             sim.wms.completed_orders + sim.wms.completed_putaways + sim.wms.completed_relocations;
         Self {
+            queued_orders: sim.orders.pending(),
+            expired_orders: sim.orders.expired,
             traffic_wait_s: records.iter().map(|r| r.wait_ticks).sum::<u64>() as f64 * seconds,
             longest_wait_s: records
                 .iter()

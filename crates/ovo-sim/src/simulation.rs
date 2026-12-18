@@ -199,6 +199,7 @@ pub struct WarehouseSimulation {
     next_obstacle_id: u32,
     next_opportunity_charge_s: f32,
     pub diagnostics: crate::diagnostics::Diagnostics,
+    pub orders: crate::shift::operations::OrderQueue,
     pub shift: Option<crate::shift::ShiftDriver>,
 }
 
@@ -236,6 +237,7 @@ impl WarehouseSimulation {
             next_obstacle_id: 1,
             next_opportunity_charge_s: 0.0,
             diagnostics: crate::diagnostics::Diagnostics::new(&world),
+            orders: Default::default(),
             shift: None,
         };
         for i in 0..n {
@@ -626,6 +628,7 @@ impl WarehouseSimulation {
         let now_s = tick as f32 * self.engine.config.dt;
 
         self.expire_obstacles();
+        self.release_orders();
         if let Some(mut shift) = self.shift.take() {
             shift.step(self);
             self.shift = Some(shift);
@@ -875,8 +878,13 @@ impl WarehouseSimulation {
                     }
                     DispatchAction::AssignCharger(cid) => {
                         if self.wms.assign_charger(fid, cid, tick).is_some() {
-                            self.next_opportunity_charge_s =
-                                now_s + self.wms.opportunity_interval_s;
+                            self.next_opportunity_charge_s = now_s
+                                + self
+                                    .shift
+                                    .as_ref()
+                                    .filter(|s| !s.finished(tick))
+                                    .and_then(|s| s.plan.operations?.charge_interval_s)
+                                    .unwrap_or(self.wms.opportunity_interval_s);
                             let goal = self.engine.world.chargers[cid.index()].approach_node;
                             self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
                             self.plan_route_for(i, goal, now_s, spec.max_speed_empty_mps, 2.0);

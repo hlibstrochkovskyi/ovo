@@ -45,6 +45,7 @@ pub struct Recording {
 
 #[derive(Serialize)]
 pub struct ShiftReport {
+    pub demand_hash: Option<String>,
     pub plan: ShiftPlan,
     pub start_tick: u64,
     pub end_tick: u64,
@@ -78,6 +79,10 @@ impl Session {
     fn report(&self) -> RunReport {
         RunReport {
             shift: self.sim.shift.as_ref().map(|driver| ShiftReport {
+                demand_hash: driver
+                    .program
+                    .as_ref()
+                    .map(|p| format!("{:016x}", p.fingerprint)),
                 plan: driver.plan.clone(),
                 start_tick: driver.start_tick,
                 end_tick: driver.end_tick,

@@ -27,6 +27,7 @@ fn main() {
         seed: 7,
         initial_fill: 0.3,
         skus: 400,
+        operations: None,
     })
     .unwrap();
     let started = Instant::now();

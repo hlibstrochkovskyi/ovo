@@ -14,6 +14,7 @@ fn plan(hours: f32) -> ShiftPlan {
         seed: 3,
         initial_fill: 0.3,
         skus: 200,
+        operations: None,
     }
 }
 
@@ -242,4 +243,130 @@ fn charging_departures_are_staggered_but_critical_batteries_take_priority() {
             .count()
             >= 3
     );
+}
+
+use ovo_sim::shift::operations::{OperationsPlan, Program};
+use ovo_sim::wms::TaskKind;
+
+fn waves() -> ShiftPlan {
+    ShiftPlan {
+        initial_fill: 0.45,
+        skus: 60,
+        inbound_per_hour: 0.,
+        outbound_per_hour: 180.,
+        operations: Some(OperationsPlan {
+            wave_minutes: 5,
+            burst_share: 1.,
+            replenish: true,
+            ..Default::default()
+        }),
+        ..plan(0.12)
+    }
+}
+
+#[test]
+fn scheduled_demand_is_independent_of_stock_and_policy() {
+    let a = Program::compile(&waves(), 0.05).unwrap();
+    let mut other = waves();
+    other.initial_fill = 0.;
+    other.operations.as_mut().unwrap().replenish = false;
+    let b = Program::compile(&other, 0.05).unwrap();
+    assert_eq!(a.events, b.events);
+    assert_eq!(a.fingerprint, b.fingerprint);
+    assert_eq!(a.events.first().unwrap().tick, 5999);
+    assert_eq!(a.events.last().unwrap().tick, 8639);
+    other.seed += 1;
+    assert_ne!(
+        a.fingerprint,
+        Program::compile(&other, 0.05).unwrap().fingerprint
+    );
+    let mut sim = warehouse(false);
+    other.initial_fill = 0.3;
+    other.operations.as_mut().unwrap().burst_share = 1.1;
+    assert!(sim.start_shift(other).is_err());
+    assert!(sim.engine.pallets.records.is_empty());
+}
+
+#[test]
+fn replenish_before_release_and_drain_the_order_queue() {
+    let mut sim = warehouse(false);
+    sim.start_shift(waves()).unwrap();
+    while sim.engine.tick < 5999 {
+        sim.step();
+    }
+    let stats = sim.shift.as_ref().unwrap().stats;
+    assert_eq!(stats.outbound_requested, 0);
+    assert!(stats.replenishments > 0, "{stats:?}");
+    let levels = &sim.engine.world.slots.level_index;
+    for t in sim
+        .wms
+        .tasks
+        .iter()
+        .filter(|t| t.kind == TaskKind::Relocate)
+    {
+        assert!(levels[t.source_slot.index()] > 0);
+        assert_eq!(levels[t.target_slot.index()], 0);
+    }
+    sim.step();
+    assert!(sim.orders.pending() > 0);
+    while sim.engine.tick < 20000 {
+        sim.step();
+    }
+    let stats = sim.shift.as_ref().unwrap().stats;
+    assert_eq!(stats.waves_released, 2);
+    assert!(sim.wms.completed_relocations > 0);
+    assert!(sim.wms.completed_orders > 0);
+    assert_eq!(sim.engine.total_collisions, 0);
+    assert_eq!(
+        stats.outbound_requested,
+        stats.outbound_without_stock
+            + sim.orders.expired
+            + sim.orders.pending() as u64
+            + sim
+                .wms
+                .tasks
+                .iter()
+                .filter(|t| t.kind == TaskKind::Retrieve)
+                .count() as u64
+    );
+}
+
+#[test]
+fn consolidate_only_overnight_and_reslot_repeated_orders() {
+    for start_hour in [2., 10.] {
+        let mut sim = warehouse(false);
+        sim.start_shift(ShiftPlan {
+            start_hour,
+            initial_fill: 0.08,
+            inbound_per_hour: 0.,
+            outbound_per_hour: 0.,
+            operations: Some(OperationsPlan {
+                night_consolidation: true,
+                ..Default::default()
+            }),
+            ..plan(0.1)
+        })
+        .unwrap();
+        sim.step();
+        assert_eq!(
+            sim.shift.as_ref().unwrap().stats.consolidations,
+            u64::from(start_hour == 2.)
+        );
+    }
+    let mut sim = warehouse(false);
+    sim.start_shift(ShiftPlan {
+        skus: 2,
+        operations: Some(OperationsPlan {
+            reslot: true,
+            burst_share: 1.,
+            wave_minutes: 1,
+            ..Default::default()
+        }),
+        ..waves()
+    })
+    .unwrap();
+    while sim.engine.tick < 3500 {
+        sim.step();
+    }
+    assert!(sim.shift.as_ref().unwrap().stats.reslots > 0);
 }

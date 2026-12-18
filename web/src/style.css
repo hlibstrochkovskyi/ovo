@@ -235,3 +235,10 @@ button.primary.on::before { width: 3px; height: 10px; border: solid currentColor
 #battery-dist i { background:#50bc9c; }
 #zone-stats span { max-width:42%; overflow-wrap:anywhere; color:var(--text); }
 #model-warning { padding:8px 12px; color:var(--warn); font-size:11px; overflow-wrap:anywhere; }
+#shift-policy { border-block: 1px solid var(--line); padding-block: 12px; }
+#shift-policy label { font-size: 12px; }
+#shift-policy input[type=checkbox] { accent-color: var(--accent); vertical-align: middle; }
+#shift-options { border: 0; padding: 0; margin: 12px 0 0; min-width: 0; }
+#shift-options:not([hidden]) { display: grid; gap: 8px; }
+#shift-options p { align-self: center; }
+#shift-operations { white-space: pre-line; font-variant-numeric: tabular-nums; color: var(--muted); line-height: 1.5; }

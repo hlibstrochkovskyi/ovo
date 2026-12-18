@@ -35,6 +35,10 @@ export class ShiftControls {
       this.error.hidden = true;
       this.dialog.showModal();
     };
+    this.input("scheduled").onchange = () => {
+      const options = document.querySelector<HTMLFieldSetElement>("#shift-options")!;
+      options.hidden = options.disabled = !this.input("scheduled").checked;
+    };
     this.form.onsubmit = (e) => {
       e.preventDefault();
       const value = (name: string) => this.input(name).valueAsNumber;
@@ -47,6 +51,16 @@ export class ShiftControls {
         skus: value("skus"),
         seed: value("seed"),
       };
+      if (this.status?.kpi.queued_orders != null && this.input("scheduled").checked) {
+        plan.operations = {
+          wave_minutes: value("wave"),
+          burst_share: value("burst") / 100,
+          replenish: this.input("replenish").checked,
+          reslot: this.input("reslot").checked,
+          night_consolidation: this.input("night").checked,
+          charge_interval_s: this.input("spacing").value ? value("spacing") : null,
+        };
+      }
       this.submit({ action: "start_shift", plan });
     };
   }
@@ -83,6 +97,7 @@ export class ShiftControls {
     this.action.hidden = shift === undefined;
     this.action.textContent = active ? "Stop demand" : "New shift";
     document.getElementById("shift-summary")!.hidden = !shift;
+    document.getElementById("shift-policy")!.hidden = kpi.queued_orders == null;
     if (!shift) return;
     const { stats, plan, start_tick, end_tick } = shift;
     const elapsed = Math.min(end_tick, kpi.tick) - start_tick;
@@ -96,6 +111,11 @@ export class ShiftControls {
     set("parameters", `${plan.inbound_per_hour} in/h · ${plan.outbound_per_hour} out/h · Seed ${plan.seed} · ${shift.seeded_pallets} seeded`);
     set("in", `${stats.inbound_requested} · ${stats.inbound_rejected} rejected`);
     set("out", `${stats.outbound_requested} · ${stats.outbound_rejected} rejected`);
+    set("operations", plan.operations
+      ? `${stats.waves_released} waves · ${kpi.queued_orders} queued · ${kpi.expired_orders} expired
+Planned moves · ${stats.replenishments} replenishment · ${stats.reslots} reslot · ${stats.consolidations} consolidation
+Demand ${shift.demand_hash}`
+      : "");
     set("shortage", stats.outbound_without_stock ? `${stats.outbound_without_stock} without stock` : "");
   }
 }

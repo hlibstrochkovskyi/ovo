@@ -100,6 +100,7 @@
           <div class="shift-row"><span>Inbound requests</span><b id="shift-in"></b></div>
           <div class="shift-row"><span>Outbound requests</span><b id="shift-out"></b></div>
           <div id="shift-shortage"></div>
+          <div id="shift-operations"></div>
         </div>
         <div class="seg">
           <button id="shift-action" hidden>New shift</button>
@@ -169,6 +170,20 @@
           <label>SKU count<input name="skus" type="number" min="1" max="4294967295" value="400" required></label>
           <label>Random seed<input name="seed" type="number" min="0" max="9007199254740991" value="7" required></label>
         </div>
+        <section id="shift-policy" hidden>
+          <label><input type="checkbox" name="scheduled"> Fixed demand schedule</label>
+          <fieldset id="shift-options" disabled hidden>
+            <div class="shift-fields">
+              <label>Wave interval (min)<input type="number" name="wave" min="0" max="720" required value="10"></label>
+              <label>Hot SKU share (%)<input type="number" name="burst" min="0" max="100" required value="60"></label>
+              <label>Charge spacing (s)<input type="number" name="spacing" min="0" max="3600" placeholder="Auto"></label>
+              <p>A zero wave interval releases orders immediately. Critical charging always takes priority.</p>
+            </div>
+            <label><input type="checkbox" name="replenish" checked> Replenish lower levels before waves</label>
+            <label><input type="checkbox" name="reslot"> Lower heavy loads and bring frequent picks closer</label>
+            <label><input type="checkbox" name="night"> Consolidate stock from 22:00 to 06:00</label>
+          </fieldset>
+        </section>
         <p id="shift-note"></p>
         <p id="shift-error" role="alert" hidden></p>
         <footer><span id="shift-playback"></span><button class="primary" type="submit">Start shift</button></footer>

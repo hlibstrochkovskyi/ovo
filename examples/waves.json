@@ -1,0 +1,17 @@
+{
+  "hours": 0.25,
+  "start_hour": 9,
+  "inbound_per_hour": 40,
+  "outbound_per_hour": 80,
+  "initial_fill": 0.3,
+  "skus": 200,
+  "seed": 7,
+  "operations": {
+    "wave_minutes": 5,
+    "burst_share": 0.7,
+    "replenish": true,
+    "reslot": true,
+    "night_consolidation": false,
+    "charge_interval_s": 30
+  }
+}

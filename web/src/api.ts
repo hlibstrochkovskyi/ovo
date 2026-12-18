@@ -61,6 +61,8 @@ export interface World {
 }
 
 export interface Kpi {
+  queued_orders: number;
+  expired_orders: number;
   traffic_wait_s: number;
   longest_wait_s: number;
   waiting_agents: number;
@@ -92,6 +94,14 @@ export interface Kpi {
 }
 
 export interface ShiftPlan {
+  operations?: {
+    wave_minutes: number;
+    burst_share: number;
+    replenish: boolean;
+    reslot: boolean;
+    night_consolidation: boolean;
+    charge_interval_s?: number | null;
+  };
   hours: number;
   start_hour: number;
   inbound_per_hour: number;
@@ -102,12 +112,17 @@ export interface ShiftPlan {
 }
 
 export interface ShiftReport {
+  demand_hash?: string;
   plan: ShiftPlan;
   start_tick: number;
   end_tick: number;
   stopped: boolean;
   seeded_pallets: number;
   stats: {
+    waves_released: number;
+    replenishments: number;
+    reslots: number;
+    consolidations: number;
     inbound_requested: number;
     outbound_requested: number;
     inbound_rejected: number;
