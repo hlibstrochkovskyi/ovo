@@ -151,7 +151,7 @@ impl TryFrom<ModelData> for MlpModel {
         if data
             .pilot_stages
             .as_ref()
-            .is_some_and(|s| s.is_empty() || s.iter().any(|&v| v > 8))
+            .is_some_and(|s| s.is_empty() || s.iter().any(|&v| v > 9))
         {
             return Err("unknown pilot stage");
         }
@@ -373,6 +373,7 @@ impl MotionPilot for NeuralPilot {
                 (true, false, _) => 5,
                 (false, true, true) => 7,
                 (false, true, false) => return cmd,
+                _ if view.world.topology.outgoing(target).len() > 2 && stages.contains(&9) => 9,
                 _ if view.world.topology.outgoing(target).len() > 2 && stages.contains(&8) => 8,
                 _ => 4,
             };

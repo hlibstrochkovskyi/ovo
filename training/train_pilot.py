@@ -11,7 +11,7 @@ from ovo_env import evaluate, ovo
 INSERT_PHASE = 2 / 8
 SDF = slice(14, 20)
 LIDAR = slice(20, 52)
-STAGE_NAMES = ["straight", "angled", "right_angle", "tight_random", "drive", "loaded", "reverse_loaded", "parking", "crossing"]
+STAGE_NAMES = ["straight", "angled", "right_angle", "tight_random", "drive", "loaded", "reverse_loaded", "parking", "crossing", "shared_crossing"]
 
 
 def insert_mask(obs):
@@ -37,7 +37,7 @@ def record_demos(stages, envs, steps, seed, width):
     xs, ys = [], []
     for stage in stages:
         env = ovo.PyVecMicroEnv(envs, seed=seed + stage, stage=stage, aisle_width_m=width)
-        x, y, _ = env.record_bc(steps)
+        x, y, _ = env.record_bc(steps * (2 if stage == 9 else 1))
         keep = policy_mask(x)
         xs.append(x[keep])
         ys.append(y[keep])
@@ -55,7 +55,13 @@ def dagger_rollout(net, stages, envs, steps, seed, beta, width, rng):
         terminated = np.empty(envs, dtype=np.uint8)
         truncated = np.empty(envs, dtype=np.uint8)
         env.reset_into(obs)
+        if stage == 9:
+            env.set_partner(json.dumps(net.export("partner", 0)))
         for _ in range(steps):
+            if stage == 9:
+                inputs, labels = zip(*env.partner_labels())
+                xs.append(np.asarray(inputs))
+                ys.append(np.asarray(labels))
             env.expert_into(expert)
             mask = policy_mask(obs)
             xs.append(obs[mask].copy())

@@ -83,8 +83,8 @@ def main():
     parser.add_argument("--aisle-width", type=float, default=4.2)
     parser.add_argument("--seed", type=int, default=11)
     args = parser.parse_args()
-    if any(s not in (0, 1, 4, 5, 6, 7, 8) for s in args.stages):
-        parser.error("PPO requires full-policy stages 0, 1 or 4–8")
+    if any(s not in (0, 1, 4, 5, 6, 7, 8, 9) for s in args.stages):
+        parser.error("PPO requires full-policy stages 0, 1 or 4–9")
     if args.iterations < 1 or args.checkpoint_every < 1:
         parser.error("iterations and checkpoint interval must be positive")
 
@@ -123,6 +123,9 @@ def main():
     exp_buf = np.empty((t_max, n, 2))
 
     for it in range(1, args.iterations + 1):
+        for stage, env in zip(args.stages, roll.envs):
+            if stage == 9:
+                env.set_partner(json.dumps(policy.export("partner", it)))
         frac = (it - 1) / max(1, args.iterations - 1)
         log_std = args.log_std[0] + frac * (args.log_std[1] - args.log_std[0])
         bc_coef = args.bc_coef * (1.0 - frac)

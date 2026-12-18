@@ -782,6 +782,12 @@ async fn school_compares_matching_initial_states_without_mutating_the_live_wareh
     assert_eq!(candidate["frames"][0], reference["frames"][0]);
     assert_eq!(candidate["goal"], reference["goal"]);
     assert_eq!(call(&app, KPI, Value::Null, ok).await["tick"], 0);
+    trial["stage"] = json!(9);
+    trial["model"] =
+        serde_json::from_str(include_str!("../../../models/shared_crossing.json")).unwrap();
+    let pair = call(&app, url, trial.clone(), ok).await;
+    assert_eq!(pair["success"], 3);
+    assert_eq!(pair["partner_goal"]["y"], 13.);
     trial["episodes"] = json!(0);
     call(&app, url, trial, StatusCode::UNPROCESSABLE_ENTITY).await;
 }

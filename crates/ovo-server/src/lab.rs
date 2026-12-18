@@ -94,6 +94,10 @@ fn run_trial(trial: Trial, stage: CurriculumStage) -> Result<Json<Value>, Error>
     let world =
         world_view::WorldView::build(&a.engine.world, &layout, &a.engine.forklifts.archetype_idx);
     let goal = a.goal_pose;
+    let partner_goal = a.partner_goal();
+    if partner_goal.is_some() {
+        a.partner = trial.model.clone().map(Arc::new);
+    }
     let slot = a.goal_slot.is_valid().then_some(a.goal_slot.0);
     let mut frames = vec![Frame::capture(a, &a.observe(), 0.)];
     let mut success = 0;
@@ -138,7 +142,7 @@ fn run_trial(trial: Trial, stage: CurriculumStage) -> Result<Json<Value>, Error>
         }
     }
     Ok(Json(
-        json!({"world":world,"goal":goal,"slot":slot,"dt":a.engine.config.dt,"frames":frames,"outcome":outcome,"success":success,"collisions":collisions,"timeouts":timeout,"shield":shield,"episodes":trial.episodes,"mean_steps":steps as f64/trial.episodes as f64,"mean_reward":reward/trial.episodes as f64}),
+        json!({"world":world,"goal":goal,"partner_goal":partner_goal,"slot":slot,"dt":a.engine.config.dt,"frames":frames,"outcome":outcome,"success":success,"collisions":collisions,"timeouts":timeout,"shield":shield,"episodes":trial.episodes,"mean_steps":steps as f64/trial.episodes as f64,"mean_reward":reward/trial.episodes as f64}),
     ))
 }
 
@@ -202,7 +206,7 @@ async fn start(State(lab): State<Lab>, Json(settings): Json<Train>) -> Result<Js
     stages.dedup();
     if !(1..=40).contains(&settings.rounds)
         || (settings.strategy && settings.init.is_some())
-        || (!settings.strategy && (stages.is_empty() || stages.iter().any(|&v| v > 8)))
+        || (!settings.strategy && (stages.is_empty() || stages.iter().any(|&v| v > 9)))
     {
         return Err(invalid("Choose exercises and 1–40 training rounds"));
     }
@@ -210,7 +214,7 @@ async fn start(State(lab): State<Lab>, Json(settings): Json<Train>) -> Result<Js
         model.check_shape(MICRO_OBS_DIM, 2, 256).map_err(invalid)?;
         if stages.iter().any(|v| matches!(v, 2 | 3)) {
             return Err(invalid(
-                "PPO requires full-policy exercises. Choose 0, 1 or 4–8.",
+                "PPO requires full-policy exercises. Choose 0, 1 or 4–9.",
             ));
         }
     }

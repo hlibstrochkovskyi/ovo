@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 fn stage_from_id(stage: u8) -> PyResult<CurriculumStage> {
     CurriculumStage::from_id(stage)
-        .ok_or_else(|| PyValueError::new_err("stage must be between 0 and 8"))
+        .ok_or_else(|| PyValueError::new_err("stage must be between 0 and 9"))
 }
 
 fn borrow_error(_: numpy::BorrowError) -> PyErr {
@@ -146,6 +146,38 @@ impl PyVecMicroEnv {
             *dst = arena.expert_action();
         }
         Ok(())
+    }
+
+    fn set_partner(&mut self, model_json: &str) -> PyResult<()> {
+        let model = Arc::new(
+            MlpModel::from_bytes(model_json.as_bytes())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        );
+        model
+            .check_shape(MICRO_OBS_DIM, 2, 256)
+            .map_err(PyValueError::new_err)?;
+        if self.inner.arenas[0].partner_goal().is_none() {
+            return Err(PyValueError::new_err(
+                "partner policy requires the shared crossing",
+            ));
+        }
+        for arena in &mut self.inner.arenas {
+            arena.partner = Some(model.clone());
+        }
+        Ok(())
+    }
+
+    fn partner_labels(&self) -> PyResult<Vec<(Vec<f32>, [f32; 2])>> {
+        self.inner
+            .arenas
+            .iter()
+            .map(|arena| {
+                let (o, a) = arena
+                    .partner_sample()
+                    .ok_or_else(|| PyValueError::new_err("no trainable partner"))?;
+                Ok((o.to_vec(), a))
+            })
+            .collect()
     }
 
     fn episode_ends(&self) -> Vec<(usize, bool, Vec<f32>)> {
@@ -300,6 +332,9 @@ fn evaluate_pilot_json(
         let mut env = VecMicroEnv::new(1, seed, stage, aisle_width_m, shield)
             .map_err(PyValueError::new_err)?;
         let arena = &mut env.arenas[0];
+        if arena.partner_goal().is_some() {
+            arena.partner=model.clone().map(Arc::new);
+        }
         let mut obs = arena.observe();
         let mut steps = 0u64;
         let mut successes = 0u32;
@@ -334,7 +369,7 @@ fn evaluate_pilot_json(
             "episodes":episodes, "stage":stage as u8, "seed":seed, "shield":shield,
             "successes":successes, "collisions":collisions, "timeouts":timeouts,
             "mean_reward":total_reward/count, "mean_steps":steps as f64/count,
-            "policy_steps":policy_steps,
+            "policy_steps":policy_steps, "partner_steps":if arena.partner.is_some(){policy_steps}else{0},
         })
         .to_string())
     })

@@ -4,6 +4,7 @@ import { api, FRAME_BYTES, type World } from "./api";
 import { Fleet } from "./fleet";
 import { Warehouse } from "./warehouse";
 import { cargo, paint } from "./model";
+import partnerUrl from "../../models/shared_crossing.json?url";
 import dispatcher from "../../models/dispatcher.json?url";
 import slotter from "../../models/slotter.json?url";
 import html from "./lab.html?raw";
@@ -16,6 +17,7 @@ type Trial = {
   world: World;
   slot: number | null;
   goal: { x: number; y: number; yaw: number };
+  partner_goal?: { x: number; y: number } | null;
   episodes: number;
   mean_reward: number;
   mean_steps: number;
@@ -65,6 +67,7 @@ const names = [
   "Reverse with load",
   "Reverse parking",
   "Yield at crossing",
+  "Shared policy · two trucks",
 ];
 names.forEach((s, i) => select("exercise").add(new Option(s, String(i))));
 select("exercise").value = "8";
@@ -123,6 +126,17 @@ class Replay {
       ),
       new THREE.LineBasicMaterial({ color }),
     );
+    if (trial.partner_goal) {
+      const destination = ring.clone();
+      destination.position.set(trial.partner_goal.x, trial.partner_goal.y, 0.08);
+      const path = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(
+          frames.map((f) => new THREE.Vector3(f.trucks[1][0], f.trucks[1][1], 0.07)),
+        ),
+        new THREE.LineBasicMaterial({ color: 0x136957 }),
+      );
+      this.scene.add(destination, path);
+    }
     this.lidar.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(32 * 6), 3));
     this.lidar.frustumCulled = false;
     this.scene.background = new THREE.Color(0x1b2532);
@@ -301,7 +315,7 @@ async function compare() {
     fit();
     play(true);
     el("lab-result").innerHTML =
-      `<table><thead><tr><th>Pilot</th><th>Success</th><th>Collisions</th><th>Timeouts</th><th>Shield events</th><th>Mean time</th><th>Mean reward</th></tr></thead><tbody>${trials.map((t, i) => `<tr><th>${i ? "B" : "A"}</th><td>${t.success} / ${t.episodes}</td><td>${t.collisions}</td><td>${t.timeouts}</td><td>${t.shield}</td><td>${(t.mean_steps * t.dt).toFixed(2)} s</td><td>${t.mean_reward.toFixed(2)}</td></tr>`).join("")}</tbody></table><small>Replaying trial 1 · Shared seed ${settings.seed} · Shield ${settings.shield ? "on" : "off"} · ${settings.width} m aisle</small>`;
+      `<table><thead><tr><th>Pilot</th><th>Success</th><th>Collisions</th><th>Timeouts</th><th>Shield events</th><th>Mean time</th><th>Mean reward</th></tr></thead><tbody>${trials.map((t, i) => `<tr><th>${i ? "B" : "A"}</th><td>${t.success} / ${t.episodes}</td><td>${t.collisions}</td><td>${t.timeouts}</td><td>${t.shield}</td><td>${(t.mean_steps * t.dt).toFixed(2)} s</td><td>${t.mean_reward.toFixed(2)}</td></tr>`).join("")}</tbody></table><small>Replaying trial 1 · ${settings.stage === 9 ? "Both trucks use the selected policy · " : ""}Shared seed ${settings.seed} · Shield ${settings.shield ? "on" : "off"} · ${settings.width} m aisle</small>`;
     message("Drag to orbit · Scroll to zoom · Both views use the same camera and clock");
   } catch (e) {
     if (id === requestId) message(e);
@@ -513,7 +527,7 @@ button("train").onclick = async () => {
   }
   const options: Record<string, number[]> = {
     single: [Number(select("exercise").value)],
-    driving: [4, 5, 6, 7, 8],
+    driving: [4, 5, 6, 7, 8, 9],
     insertion: [0, 1, 2, 3],
     all: names.map((_, i) => i),
   };
@@ -555,7 +569,9 @@ export async function openLab() {
   void refresh();
   if (!models.size) {
     const [motion, pilot] = await Promise.all([request<Model>("motion"), api.shippedPilot() as Promise<Model>]);
+    const partner = await (await fetch(partnerUrl)).json();
     register("algorithm", "Algorithm", null);
+    register("partner", "Shared crossing · v" + partner.version, partner);
     register("motion", "Maneuvers · v" + motion.version, motion);
     register("insertion", "Fork insertion · v" + pilot.version, pilot);
     select("model-b").value = "motion";

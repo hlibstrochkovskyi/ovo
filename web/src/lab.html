@@ -38,7 +38,7 @@
     <section>
       <h3>Local training</h3>
       <select id="method" aria-label="Training algorithm"><option value="bc">Cloning + DAgger</option><option value="ppo">PPO from pilot B</option><option value="macro">Warehouse · policy search</option></select>
-      <select id="syllabus" aria-label="Training exercises"><option value="single">Selected exercise</option><option value="driving">All five driving exercises</option><option value="insertion">Insertion &amp; alignment</option><option value="all">Full curriculum</option></select>
+      <select id="syllabus" aria-label="Training exercises"><option value="single">Selected exercise</option><option value="driving">All six driving exercises</option><option value="insertion">Insertion &amp; alignment</option><option value="all">Full curriculum</option></select>
       <label>Rounds <input id="rounds" type="number" min="1" max="40" value="4"></label>
       <div class="seg"><button class="run" id="train">Start training</button><button id="stop-train" disabled>Stop</button></div>
       <small id="train-note">Training runs separately from the warehouse. Select any saved version to replay it.</small>

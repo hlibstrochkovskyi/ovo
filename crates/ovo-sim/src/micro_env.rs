@@ -27,9 +27,13 @@ pub enum CurriculumStage {
     ReverseLoaded = 6,
     Park = 7,
     YieldCrossing = 8,
+    SharedCrossing = 9,
 }
 
 impl CurriculumStage {
+    pub fn crossing(self) -> bool {
+        matches!(self, Self::YieldCrossing | Self::SharedCrossing)
+    }
     pub fn from_id(id: u8) -> Option<Self> {
         use CurriculumStage::*;
         [
@@ -42,6 +46,7 @@ impl CurriculumStage {
             ReverseLoaded,
             Park,
             YieldCrossing,
+            SharedCrossing,
         ]
         .get(id as usize)
         .copied()
@@ -71,15 +76,12 @@ pub struct MicroArena {
     pub rng: DeterministicRng,
     pub last_success: bool,
     pub final_observation: Option<[f32; MICRO_OBS_DIM]>,
+    pub partner: Option<Arc<crate::nn::MlpModel>>,
     eligible_slots: Vec<SlotId>,
 }
 
 fn arena_world(mut world: Arc<CompiledWorld>, stage: CurriculumStage) -> Arc<CompiledWorld> {
-    let count = if stage == CurriculumStage::YieldCrossing {
-        2
-    } else {
-        1
-    };
+    let count = if stage.crossing() { 2 } else { 1 };
     if world.fleet_spawns.len() != count {
         let w = Arc::make_mut(&mut world);
         w.fleet_spawns.truncate(1);
@@ -128,6 +130,7 @@ impl MicroArena {
             rng: DeterministicRng::from_key(seed, 901, env_id),
             last_success: false,
             final_observation: None,
+            partner: None,
             eligible_slots,
         };
         arena.reset();
@@ -297,7 +300,7 @@ impl MicroArena {
                 Pose2D::new(x, 2.8 + 3. * lateral, 2. * noise),
                 Pose2D::new(3.5, 2.8, 0.),
             ),
-            YieldCrossing => (
+            YieldCrossing | SharedCrossing => (
                 Pose2D::new(x + 1., 8. + lateral, std::f32::consts::PI + noise),
                 Pose2D::new(2.6, 8., std::f32::consts::PI),
             ),
@@ -365,6 +368,36 @@ impl MicroArena {
     }
 
     pub fn observe(&self) -> [f32; MICRO_OBS_DIM] {
+        self.observation(0, self.goal_pose)
+    }
+
+    pub fn partner_goal(&self) -> Option<Pose2D> {
+        (self.stage == CurriculumStage::SharedCrossing).then_some(Pose2D::new(
+            3.,
+            13.,
+            std::f32::consts::FRAC_PI_2,
+        ))
+    }
+
+    pub fn partner_sample(&self) -> Option<([f32; MICRO_OBS_DIM], [f32; 2])> {
+        let goal = self.partner_goal()?;
+        let spec = &self.engine.world.vehicles[0];
+        let pose = self.engine.forklifts.pose(1);
+        let target = goal.position();
+        let d = pose.position().distance(target);
+        let (speed, steer) = crate::pilot::follow_pose_rear_steer(spec, pose, target, 1.35, true);
+        let action = if d < 0.08 {
+            [0., 0.]
+        } else {
+            [
+                speed.min(d * 1.4) / spec.max_speed_empty_mps,
+                steer / spec.max_steer_rad(),
+            ]
+        };
+        Some((self.observation(1, goal), action))
+    }
+
+    fn observation(&self, agent: usize, goal: Pose2D) -> [f32; MICRO_OBS_DIM] {
         let mut obs = [0.0f32; MICRO_OBS_DIM];
         let view = SimView {
             world: &self.engine.world,
@@ -374,7 +407,7 @@ impl MicroArena {
             spatial: &self.engine.spatial,
             obstacles: &self.engine.obstacle_bodies,
         };
-        build_micro_observation(view, 0, self.goal_pose, self.goal_z, &mut obs);
+        build_micro_observation(view, agent, goal, self.goal_z, &mut obs);
         obs
     }
 
@@ -396,7 +429,20 @@ impl MicroArena {
             emergency_stop: false,
         };
         let prev_steer = self.engine.forklifts.steer[0];
-        if self.stage == CurriculumStage::YieldCrossing {
+        if let Some((observation, expert)) = self.partner_sample() {
+            let action = self
+                .partner
+                .as_ref()
+                .and_then(|m| self.policy_action(m, &observation))
+                .unwrap_or(expert);
+            let peer = ControlCmd {
+                target_v_rear: action[0].clamp(-1., 1.) * spec.max_speed_empty_mps,
+                target_steer_rad: action[1].clamp(-1., 1.) * spec.max_steer_rad(),
+                target_mast_h: self.goal_z,
+                ..Default::default()
+            };
+            self.engine.step_physics(&[cmd, peer]);
+        } else if self.stage == CurriculumStage::YieldCrossing {
             let remaining = 13.0 - self.engine.forklifts.y[1];
             let cross = ControlCmd {
                 target_v_rear: (remaining * 1.4).clamp(0., 1.35),
@@ -418,8 +464,19 @@ impl MicroArena {
         {
             self.engine.forklifts.dock_phase[0] = DockPhase::InsertForks;
         }
-        let collided =
-            (self.engine.forklifts.status_flags[0] & status_flags::COLLIDED_THIS_TICK) != 0;
+        let collided = self
+            .engine
+            .forklifts
+            .status_flags
+            .iter()
+            .any(|flags| flags & status_flags::COLLIDED_THIS_TICK != 0);
+        let peer_arrived = self.partner_goal().is_none_or(|goal| {
+            let f = &self.engine.forklifts;
+            let pose = f.pose(1);
+            pose.position().distance(goal.position()) < 0.18
+                && angle_diff(goal.yaw, pose.yaw).abs() < 0.15
+                && f.v_rear[1].abs() < 0.22
+        });
 
         let progress = self.prev_dist - dist;
         self.prev_dist = dist;
@@ -429,6 +486,7 @@ impl MicroArena {
 
         let success = if self.stage.transit() {
             !collided
+                && peer_arrived
                 && dist < 0.18
                 && yaw_err < 0.15
                 && self.engine.forklifts.v_rear[0].abs() < 0.22
@@ -483,7 +541,7 @@ impl MicroArena {
             ) {
                 crate::pilot::park_in_bay(spec, f.pose(0), self.goal_pose, f.steer[0])
             } else {
-                let target = if self.stage == CurriculumStage::YieldCrossing && f.y[1] < 10.6 {
+                let target = if self.stage.crossing() && f.y[1] < 10.6 {
                     Vec2::new(6.6, 8.)
                 } else {
                     self.goal_pose.position()
@@ -617,7 +675,16 @@ impl VecMicroEnv {
                 episode.clear();
                 loop {
                     let action = arena.expert_action();
+                    let partner = arena.partner_sample();
                     let (next_obs, reward, term, trunc) = arena.step_action(action);
+                    if let Some((obs, action)) = partner {
+                        episode.push(BcTransition {
+                            obs,
+                            action,
+                            reward,
+                            done: term || trunc,
+                        });
+                    }
                     episode.push(BcTransition {
                         obs,
                         action,
@@ -657,6 +724,7 @@ impl VecMicroEnv {
                 a.engine = SimEngine::new(world.clone(), a.engine.config);
                 a.goal_slot = SlotId::INVALID;
             }
+            a.partner = None;
             a.stage = stage;
             a.reset();
         }

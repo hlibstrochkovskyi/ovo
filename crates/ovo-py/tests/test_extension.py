@@ -43,7 +43,25 @@ class ExtensionTests(unittest.TestCase):
             self.assertGreaterEqual(report["successes"], 7)
             self.assertEqual(report["successes"] + report["collisions"] + report["timeouts"], 8)
         with self.assertRaises(ValueError):
-            self.env.set_stage(9)
+            self.env.set_stage(10)
+
+    def test_both_pilots_drive_from_their_own_observations(self):
+        checkpoint = (Path(__file__).resolve().parents[3] / "models/shared_crossing.json").read_text()
+        with self.assertRaises(ValueError):
+            self.env.set_partner(checkpoint)
+        self.env.set_stage(9)
+        self.env.set_partner(checkpoint)
+        self.env.reset_into(self.obs)
+        labels = self.env.partner_labels()
+        self.assertEqual(len(labels), 4)
+        self.assertFalse(np.allclose(labels[0][0], self.obs[0]))
+        report = json.loads(ovo.evaluate_pilot_json(checkpoint, 8, 1937, 9))
+        self.assertEqual(report["partner_steps"], report["policy_steps"])
+        self.assertGreater(report["partner_steps"], 0)
+        self.assertEqual(report["successes"], 8)
+        self.env.set_stage(8)
+        with self.assertRaises(ValueError):
+            self.env.partner_labels()
 
     def test_invalid_buffers(self):
         for actions, rewards, truncated in [
