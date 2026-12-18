@@ -764,3 +764,24 @@ async fn studio_runs_have_independent_clocks_inventory_and_telemetry() {
     assert_eq!(closed.status(), StatusCode::NO_CONTENT);
     call(&app, &url(KPI), Value::Null, StatusCode::NOT_FOUND).await;
 }
+
+#[tokio::test]
+async fn school_compares_matching_initial_states_without_mutating_the_live_warehouse() {
+    let app = build_router(AppState::new(&driving_school_spec(4.2), SimConfig::default()).unwrap());
+    let ok = StatusCode::OK;
+    let url = "/api/lab/evaluate";
+    let mut trial = json!({"episodes":3,"stage":8,"width":4.2,"seed":123,"shield":true});
+    let reference = call(&app, url, trial.clone(), ok).await;
+    assert_eq!(reference["success"], 3);
+    assert_eq!(
+        reference["frames"][0]["trucks"].as_array().unwrap().len(),
+        2
+    );
+    trial["model"] = call(&app, "/api/lab/motion", Value::Null, ok).await;
+    let candidate = call(&app, url, trial.clone(), ok).await;
+    assert_eq!(candidate["frames"][0], reference["frames"][0]);
+    assert_eq!(candidate["goal"], reference["goal"]);
+    assert_eq!(call(&app, KPI, Value::Null, ok).await["tick"], 0);
+    trial["episodes"] = json!(0);
+    call(&app, url, trial, StatusCode::UNPROCESSABLE_ENTITY).await;
+}

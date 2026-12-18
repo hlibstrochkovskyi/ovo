@@ -31,6 +31,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 
 mod analytics;
+mod lab;
 mod recording;
 mod studio;
 mod web;
@@ -332,7 +333,9 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    session_router(state).merge(studio::routes())
+    session_router(state)
+        .merge(studio::routes())
+        .merge(lab::routes())
 }
 
 fn session_router(state: Arc<AppState>) -> Router {

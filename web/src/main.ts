@@ -27,6 +27,7 @@ const world = await api.world().catch(error => {
   throw error;
 });
 document.getElementById("studio-tab")!.onclick = async () => (await import("./studio")).openStudio();
+document.getElementById("lab-tab")!.onclick = async () => (await import("./lab")).openLab();
 const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));

@@ -207,7 +207,7 @@ button.primary.on::before { width: 3px; height: 10px; border: solid currentColor
 #dock-content em { color: var(--warn); font-style: normal; }
 #inbound-6:disabled, #inbound-24:disabled { opacity: 0.6; cursor: wait; }
 
-.tabs:not([hidden]) { display:flex; background:var(--bg); position:sticky; top:0; z-index:2; border-bottom:1px solid var(--line); padding-inline:15px; gap:20px; }
+.tabs:not([hidden]) { display:flex; background:var(--bg); position:sticky; top:0; z-index:2; border-bottom:1px solid var(--line); padding-inline:13px; gap:14px; justify-content:space-between; }
 .tabs button { border:0; border-bottom:2px solid transparent; border-radius:0; padding:11px 1px 9px; color:var(--muted); background:transparent; }
 .tabs button[aria-pressed=true] { border-color:var(--accent); color:var(--accent); }
 #analysis { color:var(--muted); font-size:12px; }

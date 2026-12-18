@@ -1,0 +1,53 @@
+<header>
+  <b>OVO <span>/</span> Driving school</b>
+  <select id="exercise" aria-label="Exercise"></select>
+  <label>Aisle <input id="lab-width" type="number" step=".1" value="4.2" min="3" max="7"> m</label>
+  <label>Seed <input id="lab-seed" type="number" value="42" min="0"></label>
+  <label>Trials <input id="lab-trials" type="number" value="12" min="1" max="128"></label>
+  <label><input id="lab-shield" type="checkbox" checked> Shield</label>
+  <button class="run" id="compare">Compare</button>
+  <button id="lab-close" aria-label="Close driving school">×</button>
+</header>
+<div class="lab-grid">
+  <div class="lab-stage">
+    <div class="lab-models">
+      <label><strong>A</strong><select id="model-a" aria-label="Pilot A"></select></label>
+      <label><strong>B</strong><select id="model-b" aria-label="Pilot B"></select></label>
+    </div>
+    <div class="lab-view">
+      <canvas id="lab-canvas" aria-label="Synchronized trial replay"></canvas>
+      <div id="lab-caption"><span></span><span></span></div>
+    </div>
+    <div class="lab-player">
+      <button id="lab-play">Play</button>
+      <input type="range" id="lab-tick" min="0" max="0" value="0" aria-label="Trial time">
+      <span id="lab-clock">0.00 s</span>
+      <select id="lab-speed" aria-label="Playback speed"><option value=".25">¼×</option><option value="1" selected>1×</option><option value="4">4×</option></select>
+      <label><input type="checkbox" id="lab-radar" checked> LiDAR</label>
+      <button id="lab-fit">Fit</button>
+    </div>
+    <div id="lab-result"></div>
+  </div>
+  <aside class="lab-options">
+    <section>
+      <h3>Pilot B</h3>
+      <label class="file">Import checkpoint…<input type="file" id="lab-import" accept=".json"></label>
+      <div class="seg"><button id="lab-save">JSON ↓</button><button id="lab-use">Use in session</button></div>
+      <small id="lab-scope"></small>
+    </section>
+    <section>
+      <h3>Local training</h3>
+      <select id="method" aria-label="Training algorithm"><option value="bc">Cloning + DAgger</option><option value="ppo">PPO from pilot B</option></select>
+      <select id="syllabus" aria-label="Training exercises"><option value="single">Selected exercise</option><option value="driving">All five driving exercises</option><option value="insertion">Insertion &amp; alignment</option><option value="all">Full curriculum</option></select>
+      <label>Rounds <input id="rounds" type="number" min="1" max="40" value="4"></label>
+      <div class="seg"><button class="run" id="train">Start training</button><button id="stop-train" disabled>Stop</button></div>
+      <small>Training runs separately from the warehouse. Select any saved version to replay it.</small>
+    </section>
+    <section>
+      <h3>Checkpoints <span id="lab-state"></span></h3>
+      <div id="training-progress"></div>
+      <small id="lab-log"></small>
+    </section>
+  </aside>
+</div>
+<footer id="lab-message" role="status"></footer>
