@@ -236,6 +236,7 @@ dependencies = [
  "ovo-schema",
  "ovo-sim",
  "pyo3",
+ "rayon",
  "serde_json",
 ]
 

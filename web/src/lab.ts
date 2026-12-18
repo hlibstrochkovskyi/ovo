@@ -4,6 +4,8 @@ import { api, FRAME_BYTES, type World } from "./api";
 import { Fleet } from "./fleet";
 import { Warehouse } from "./warehouse";
 import { cargo, paint } from "./model";
+import dispatcher from "../../models/dispatcher.json?url";
+import slotter from "../../models/slotter.json?url";
 import html from "./lab.html?raw";
 import "./lab.css";
 
@@ -24,12 +26,24 @@ type Trial = {
   shield: number;
   dt: number;
 };
+type Metric = { reward: number; completed_orders: number; late_orders: number; total_energy_wh: number };
 type Progress = {
   run?: number;
   state: string;
   last?: string;
   report?: {
-    history: Array<{ version?: number; checkpoint?: string; eval?: Record<string, { success_rate: number }> }>;
+    kind?: string;
+    best?: number;
+    test?: Record<string, Metric>;
+    history: Array<{
+      version?: number;
+      reward?: number;
+      checkpoint?: string;
+      eval?: Record<
+        string,
+        { success_rate: number; mean_reward: number; collision_rate: number; timeout_rate: number }
+      >;
+    }>;
   };
 };
 const dialog = document.createElement("dialog");
@@ -188,7 +202,10 @@ function fit() {
   if (!views.length) return;
   const { frames, goal } = views[0].trial;
   const [x, y] = frames[0].trucks[0];
-  const distance = Math.max(views[0].trial.world.forklift_archetypes.length > 1 ? 24 : 11, Math.hypot(x - goal.x, y - goal.y) * 1.95);
+  const distance = Math.max(
+    views[0].trial.world.forklift_archetypes.length > 1 ? 24 : 11,
+    Math.hypot(x - goal.x, y - goal.y) * 1.95,
+  );
   controls.target.set((x + goal.x) / 2, (y + goal.y) / 2, 0.4);
   camera.position
     .copy(controls.target)
@@ -332,11 +349,109 @@ button("lab-use").onclick = async () => {
     message(e);
   }
 };
+select("method").onchange = () => {
+  const strategy = select("method").value === "macro";
+  el("syllabus").hidden = strategy;
+  el("train-note").textContent = strategy
+    ? "Event simulation · 20 vehicles · 30 min · 720 arrivals/h. Ranks policy pairs on 8 validation seeds, then tests on 16 fresh seeds."
+    : "Training runs separately from the warehouse. Select any saved version to replay it.";
+};
+async function describePolicies() {
+  const s = await api.status();
+  el("policy-status").textContent = ["Dispatcher", "Slotter"]
+    .map((name, i) => name + " · " + ([s.dispatcher, s.slotter][i]?.startsWith("neural") ? "network" : "heuristic"))
+    .join(" / ");
+}
+for (const [role, url] of Object.entries({ dispatcher, slotter })) {
+  const source = () =>
+    select("policy-source").value === "bundled" ? url : "/api/lab/policy/" + select("policy-source").value + "/" + role;
+  button("save-" + role).onclick = () => {
+    const a = document.createElement("a");
+    a.href = source();
+    a.download = role + ".json";
+    a.click();
+  };
+  for (const action of ["reset", "apply"])
+    button(action + "-" + role).onclick = async () => {
+      try {
+        const reset = action === "reset";
+        const model = reset ? undefined : await (await fetch(source())).json();
+        const status = await api.status();
+        if (status.kpi.tick < status.latest_tick)
+          throw Error("Return to the latest tick before changing warehouse policies");
+        await api.control({ action: "swap_" + role + (reset ? "_heuristic" : "_neural"), model });
+        await describePolicies();
+        message(role + " · " + (reset ? "Restored heuristic" : "Applied network v" + model.version));
+      } catch (e) {
+        message(e);
+      }
+    };
+}
+function showMetrics(p: Progress) {
+  const area = el("train-chart");
+  area.replaceChildren();
+  const rows = p.report?.history ?? [];
+  const chart = (title: string, values: number[], color: string) => {
+    if (!values.length || !values.every(Number.isFinite)) return;
+    const min = Math.min(...values),
+      max = Math.max(...values);
+    const points = values.map((v, i) => [
+      2 + (244 * i) / Math.max(1, values.length - 1),
+      32 - (28 * (v - min)) / (max - min || 1),
+    ]);
+    const [x, y] = points.at(-1)!;
+    const metric = document.createElement("div");
+    metric.innerHTML = `<div class="shift-row">${title}<b>${values.at(-1)!.toFixed(2)}</b></div>
+      <svg viewBox="0 0 248 36" role="img" aria-label="${title} by version"><path stroke="#354254" d="M0 4H248 M0 32H248"/><polyline fill="none" stroke="${color}" stroke-width="1.5" points="${points.join(" ")}"/><circle fill="${color}" cx="${x}" cy="${y}" r="2"/></svg>`;
+    area.append(metric);
+  };
+  if (p.report?.kind === "macro") {
+    chart(
+      "Validation reward",
+      rows.map((r) => r.reward!),
+      "#77d2ff",
+    );
+    const test = el("policy-test");
+    test.replaceChildren();
+    if (!p.report.test) return;
+    const table = document.createElement("table");
+    table.innerHTML =
+      "<caption>16 test shifts · mean per shift</caption><thead><tr><th>Policy</th><th>Orders</th><th>Late</th><th>kWh</th></tr></thead>";
+    for (const [name, r] of Object.entries(p.report.test)) {
+      const row = table.insertRow();
+      for (const field of [
+        name,
+        r.completed_orders.toFixed(1),
+        r.late_orders.toFixed(1),
+        (r.total_energy_wh / 1000).toFixed(1),
+      ])
+        row.insertCell().textContent = field;
+    }
+    test.append(table);
+    const note = document.createElement("small");
+    note.textContent = "Run " + String(p.run).slice(-5) + " · v" + p.report.best + " · event simulation";
+    test.append(note);
+  } else {
+    const data = rows.filter((v) => v.eval).map((v) => Object.values(v.eval!));
+    chart(
+      "Mean reward",
+      data.map((batch) => batch.reduce((a, b) => a + b.mean_reward, 0) / batch.length),
+      "#77d2ff",
+    );
+    chart(
+      "Collisions + timeouts (%)",
+      data.map((batch) => (100 * batch.reduce((a, b) => a + b.collision_rate + b.timeout_rate, 0)) / batch.length),
+      "#efba66",
+    );
+  }
+}
+
 let refreshTimer = 0;
 async function refresh() {
   clearTimeout(refreshTimer);
   try {
     const p = await request<Progress>("training");
+    showMetrics(p);
     el("lab-state").textContent = p.state;
     const training = p.state === "training";
     button("stop-train").disabled = !training;
@@ -345,11 +460,27 @@ async function refresh() {
       p.state === "failed"
         ? (p.last ?? "Training failed")
         : p.run
-          ? "Run " + p.run + " · Mean success by version"
+          ? "Run " + p.run + (p.report?.kind === "macro" ? " · Validation reward" : " · Mean success by version")
           : "No local run yet";
     const list = el("training-progress");
     list.replaceChildren();
     for (const v of p.report?.history ?? []) {
+      if (v.reward != null) {
+        const key = p.run + "/" + v.version;
+        const b = document.createElement("button");
+        b.className = "policy-checkpoint";
+        b.textContent = "v" + v.version + " · " + v.reward.toFixed(2) + (p.report?.best === v.version ? " · Best" : "");
+        b.onclick = () => {
+          select("policy-source").value = key;
+          el("strategy").scrollIntoView({ block: "nearest" });
+          message("Warehouse checkpoint v" + v.version + " selected · Choose a policy to apply");
+        };
+        const chooser = select("policy-source");
+        if (!Array.from(chooser.options).some((o) => o.value === key))
+          chooser.add(new Option("Run " + String(p.run).slice(-5) + " · v" + v.version, key));
+        list.append(b);
+        continue;
+      }
       if (!v.eval || !v.checkpoint) continue;
       const stats = Object.entries(v.eval);
       const success = stats.reduce((n, [, r]) => n + r.success_rate, 0) / stats.length;
@@ -389,6 +520,7 @@ button("train").onclick = async () => {
   try {
     button("train").disabled = true;
     await request("training", {
+      strategy: select("method").value === "macro",
       stages: options[select("syllabus").value],
       rounds: input("rounds").valueAsNumber,
       seed: input("lab-seed").valueAsNumber,
@@ -416,6 +548,7 @@ dialog.onclose = () => {
 };
 export async function openLab() {
   dialog.showModal();
+  void describePolicies().catch(message);
   resize();
   dirty = true;
   raf = requestAnimationFrame(loop);

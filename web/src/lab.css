@@ -252,3 +252,11 @@
     font-size: 10px;
   }
 }
+#training-progress .policy-checkpoint { display: block; text-align: left; }
+#strategy .seg button { font-size: 11px; }
+#strategy select, .lab-options select { min-width: 0; max-width: 100%; }
+#policy-test table { width: 100%; font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; }
+#policy-test caption { padding: 6px 0; color: var(--muted); }
+#policy-test tr > :first-child { text-align: left; text-transform: capitalize; }
+#policy-test th, #policy-test td { padding-block: 4px; border-bottom: 1px solid var(--line); }
+#train-chart svg { width: 100%; margin: 3px 0 8px; }

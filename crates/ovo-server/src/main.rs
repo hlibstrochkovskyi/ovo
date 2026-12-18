@@ -41,8 +41,9 @@ Events can also use {"tick":0,"action":"start_shift","plan":{...}} and {"tick":1
 Stopping demand leaves existing orders and inventory intact.
 Shift runs the event-based simulation. Rate is demand arrivals per hour.
 Layout writes the selected layout to stdout. Validate prints its engineering report.
-Pilot model loads a trained driving-school checkpoint (training/train_pilot.py) as
-the fork-insertion pilot at the start position; the swap is part of the recording.
+Run and serve accept --pilot-model FILE, --dispatcher-model FILE and --slotter-model FILE.
+The recording includes each loaded model. Generate strategic policies with
+.venv/bin/python training/train_macro.py --out training/runs/policies
 Save writes a new recording file. Resume a recording at its saved position with --recording.
 Faults suspend a truck's job until its deadline or an earlier repair. Example events
 [{"tick":100,"action":"fault_forklift","forklift_id":0,"duration_ticks":600},
@@ -220,19 +221,24 @@ async fn execute() -> Result<()> {
     };
     let report = state.report().await;
     let start = report.kpi.tick;
-    let pilot = options
-        .take("--pilot-model")
-        .map(|path| -> Result<_> {
+    let mut models = Vec::new();
+    for flag in ["--pilot-model", "--dispatcher-model", "--slotter-model"] {
+        if let Some(path) = options.take(flag) {
             if report.latest_tick > start {
-                return Err(
-                    "--pilot-model would discard the inputs recorded after the resume tick".into(),
-                );
+                return Err(format!(
+                    "{flag} would discard the inputs recorded after the resume tick"
+                )
+                .into());
             }
             let model = MlpModel::from_bytes(&fs::read(&path)?)
-                .map_err(|e| format!("invalid pilot model {path}: {e}"))?;
-            Ok(TimedInput::swap_pilot_neural(start, model))
-        })
-        .transpose()?;
+                .map_err(|e| format!("invalid model {path}: {e}"))?;
+            models.push(match flag {
+                "--pilot-model" => TimedInput::swap_pilot_neural(start, model),
+                "--dispatcher-model" => TimedInput::swap_dispatcher_neural(start, model),
+                _ => TimedInput::swap_slotter_neural(start, model),
+            });
+        }
+    }
     let mut default_ticks = 0;
     let mut events = if let Some(path) = options.take("--shift-plan") {
         if report.latest_tick > start {
@@ -251,7 +257,7 @@ async fn execute() -> Result<()> {
         let n = options.number("--demo", 0_usize)?;
         state.demo_inputs(n).await?
     };
-    events.splice(0..0, pilot);
+    events.splice(0..0, models);
     if command == "serve" {
         let port = options.number("--port", 8787_u16)?;
         let web = options

@@ -139,6 +139,8 @@ export interface Status {
   running: boolean;
   speed: number;
   pilot: string;
+  dispatcher?: string;
+  slotter?: string;
   shield_enabled: boolean;
   latest_tick: number;
   active_tasks: number;

@@ -22,6 +22,7 @@ pub(super) fn routes() -> Router {
                 )
             }),
         )
+        .route("/api/lab/policy/{run}/{version}/{role}", get(policy))
         .route("/api/lab/evaluate", post(evaluate))
         .route(
             "/api/lab/training",
@@ -182,6 +183,9 @@ fn output(id: u64) -> PathBuf {
 
 #[derive(Deserialize)]
 struct Train {
+    #[serde(default)]
+    strategy: bool,
+    #[serde(default)]
     stages: Vec<u8>,
     rounds: u8,
     seed: u32,
@@ -196,7 +200,10 @@ async fn start(State(lab): State<Lab>, Json(settings): Json<Train>) -> Result<Js
     let mut stages = settings.stages;
     stages.sort_unstable();
     stages.dedup();
-    if stages.is_empty() || stages.iter().any(|&v| v > 8) || !(1..=40).contains(&settings.rounds) {
+    if !(1..=40).contains(&settings.rounds)
+        || (settings.strategy && settings.init.is_some())
+        || (!settings.strategy && (stages.is_empty() || stages.iter().any(|&v| v > 8)))
+    {
         return Err(invalid("Choose exercises and 1–40 training rounds"));
     }
     if let Some(model) = &settings.init {
@@ -224,7 +231,11 @@ async fn start(State(lab): State<Lab>, Json(settings): Json<Train>) -> Result<Js
         .env("OPENBLAS_NUM_THREADS", "1")
         .env("OMP_NUM_THREADS", "1")
         .env("RAYON_NUM_THREADS", "4");
-    if let Some(init) = settings.init {
+    if settings.strategy {
+        job.arg("training/train_macro.py")
+            .arg("--rounds")
+            .arg(settings.rounds.to_string());
+    } else if let Some(init) = settings.init {
         let path = dir.join("initial.json");
         std::fs::write(&path, serde_json::to_vec(&init).map_err(invalid)?).map_err(invalid)?;
         job.arg("training/finetune_ppo.py")
@@ -248,15 +259,17 @@ async fn start(State(lab): State<Lab>, Json(settings): Json<Train>) -> Result<Js
             ])
             .args((1..=settings.rounds).map(|r| r.to_string()));
     }
+    if !settings.strategy {
+        job.arg("--stages")
+            .args(stages.iter().map(u8::to_string))
+            .args(["--envs", "24", "--eval-episodes", "40"]);
+    }
     let log = std::fs::File::create(dir.join("log.txt")).map_err(invalid)?;
     let child = job
         .arg("--out")
         .arg(&dir)
-        .arg("--stages")
-        .args(stages.iter().map(u8::to_string))
         .arg("--seed")
         .arg(settings.seed.to_string())
-        .args(["--envs", "24", "--eval-episodes", "40"])
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(invalid)?)
         .stderr(log)
@@ -299,6 +312,20 @@ async fn cancel(State(lab): State<Lab>, Json(_): Json<()>) -> Result<StatusCode,
 }
 async fn checkpoint(Path((id, version)): Path<(u64, u32)>) -> Result<Json<MlpModel>, StatusCode> {
     let bytes = tokio::fs::read(output(id).join(format!("pilot_v{version}.json")))
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    MlpModel::from_bytes(&bytes)
+        .map(Json)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+}
+
+async fn policy(
+    Path((id, version, role)): Path<(u64, u32, String)>,
+) -> Result<Json<MlpModel>, StatusCode> {
+    if !matches!(role.as_str(), "dispatcher" | "slotter") {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let bytes = tokio::fs::read(output(id).join(format!("{role}_v{version}.json")))
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
     MlpModel::from_bytes(&bytes)

@@ -37,16 +37,27 @@
     </section>
     <section>
       <h3>Local training</h3>
-      <select id="method" aria-label="Training algorithm"><option value="bc">Cloning + DAgger</option><option value="ppo">PPO from pilot B</option></select>
+      <select id="method" aria-label="Training algorithm"><option value="bc">Cloning + DAgger</option><option value="ppo">PPO from pilot B</option><option value="macro">Warehouse · policy search</option></select>
       <select id="syllabus" aria-label="Training exercises"><option value="single">Selected exercise</option><option value="driving">All five driving exercises</option><option value="insertion">Insertion &amp; alignment</option><option value="all">Full curriculum</option></select>
       <label>Rounds <input id="rounds" type="number" min="1" max="40" value="4"></label>
       <div class="seg"><button class="run" id="train">Start training</button><button id="stop-train" disabled>Stop</button></div>
-      <small>Training runs separately from the warehouse. Select any saved version to replay it.</small>
+      <small id="train-note">Training runs separately from the warehouse. Select any saved version to replay it.</small>
     </section>
     <section>
       <h3>Checkpoints <span id="lab-state"></span></h3>
+      <div id="train-chart"></div>
       <div id="training-progress"></div>
       <small id="lab-log"></small>
+    </section>
+    <section id="strategy">
+      <h3>Warehouse policies</h3>
+      <small id="policy-status"></small>
+      <select id="policy-source" aria-label="Policy checkpoint"><option value="bundled">Bundled · v1</option></select>
+      <div class="seg"><button id="apply-dispatcher">Use dispatcher</button><button id="apply-slotter">Use slotter</button></div>
+      <div class="seg"><button id="reset-dispatcher">Reset dispatcher</button><button id="reset-slotter">Reset slotter</button></div>
+      <div class="seg"><button id="save-dispatcher">Dispatcher ↓</button><button id="save-slotter">Slotter ↓</button></div>
+      <small>Changes affect future decisions in the current warehouse. Reset restores the heuristic.</small>
+      <div id="policy-test"></div>
     </section>
   </aside>
 </div>

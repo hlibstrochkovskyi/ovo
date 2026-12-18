@@ -24,6 +24,20 @@ impl TimedInput {
         }
     }
 
+    pub fn swap_dispatcher_neural(tick: u64, model: ovo_sim::nn::MlpModel) -> Self {
+        Self {
+            tick,
+            input: Input::SwapDispatcherNeural { model },
+        }
+    }
+
+    pub fn swap_slotter_neural(tick: u64, model: ovo_sim::nn::MlpModel) -> Self {
+        Self {
+            tick,
+            input: Input::SwapSlotterNeural { model },
+        }
+    }
+
     pub fn swap_pilot_neural(tick: u64, model: ovo_sim::nn::MlpModel) -> Self {
         Self {
             tick,
@@ -62,6 +76,8 @@ pub struct RunReport {
     pub running: bool,
     pub speed: u32,
     pub pilot: &'static str,
+    pub dispatcher: &'static str,
+    pub slotter: &'static str,
     pub shield_enabled: bool,
     pub latest_tick: u64,
     pub input_count: usize,
@@ -95,6 +111,8 @@ impl Session {
             running: self.running,
             speed: self.speed,
             pilot: self.sim.pilot.name(),
+            dispatcher: self.sim.dispatcher.name(),
+            slotter: self.sim.slotter.name(),
             shield_enabled: self.sim.engine.config.shield.enabled,
             latest_tick: self.latest_tick,
             input_count: self.inputs.len(),

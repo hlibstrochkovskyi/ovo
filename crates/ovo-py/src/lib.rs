@@ -1,3 +1,4 @@
+mod macro_env;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods, ndarray::Array2,
 };
@@ -342,6 +343,7 @@ fn evaluate_pilot_json(
 #[pymodule]
 fn ovo_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVecMicroEnv>()?;
+    m.add_class::<macro_env::PyVecMacroEnv>()?;
     m.add_function(wrap_pyfunction!(evaluate_pilot_json, m)?)?;
     m.add_function(wrap_pyfunction!(mlp_forward, m)?)?;
     m.add_function(wrap_pyfunction!(run_surrogate_shift_json, m)?)?;

@@ -78,6 +78,7 @@ def summarize(results):
             "collision_rate": r["collisions"] / r["episodes"],
             "timeout_rate": r["timeouts"] / r["episodes"],
             "mean_steps": r["mean_steps"],
+            "mean_reward": r["mean_reward"],
         }
         for r in results
     }
