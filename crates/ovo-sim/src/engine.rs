@@ -94,6 +94,7 @@ pub struct SimEngine {
     pub obstacles: Vec<Obstacle>,
     pub obstacle_bodies: Vec<Obb2>,
     scratch: Vec<AgentStepScratch>,
+    next_shapes: Vec<[Obb2; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,6 +125,7 @@ impl SimEngine {
             obstacles: Vec::new(),
             obstacle_bodies: Vec::new(),
             scratch: vec![AgentStepScratch::default(); n],
+            next_shapes: Vec::with_capacity(n),
         }
     }
 
@@ -210,6 +212,7 @@ impl SimEngine {
         if self.config.parallel && n >= 16 {
             self.scratch
                 .par_iter_mut()
+                .with_min_len(8)
                 .enumerate()
                 .for_each(|(i, slot)| compute_one(i, slot));
         } else {
@@ -332,34 +335,26 @@ impl SimEngine {
 
     fn resolve_simultaneous_moves(&mut self) {
         let fleet = &self.forklifts;
-        let shapes = |i: usize, pose: Pose2D| {
+        let mut reach = 0.0_f32;
+        self.next_shapes.clear();
+        for (i, step) in self.scratch.iter().enumerate() {
             let spec = &self.world.vehicles[fleet.archetype_idx[i] as usize];
             let load = self
                 .pallets
                 .get(fleet.carried_pallet[i])
                 .map(|r| &self.world.pallets[r.archetype_idx as usize]);
-            [spec.chassis_obb(pose), forklift_front_obb(spec, pose, load)]
-        };
-        let reach = self
-            .scratch
-            .iter()
-            .enumerate()
-            .map(|(i, step)| {
-                let spec = &self.world.vehicles[fleet.archetype_idx[i] as usize];
-                let load = self
-                    .pallets
-                    .get(fleet.carried_pallet[i])
-                    .map(|r| &self.world.pallets[r.archetype_idx as usize]);
-                spec.max_bounding_radius_m(load) + step.kin.distance_traveled_m
-            })
-            .fold(0.0, f32::max);
+            reach = reach.max(spec.max_bounding_radius_m(load) + step.kin.distance_traveled_m);
+            let pose = step.kin.next.pose;
+            self.next_shapes
+                .push([spec.chassis_obb(pose), forklift_front_obb(spec, pose, load)]);
+        }
 
         for i in 0..self.scratch.len() {
             if self.scratch[i].collision.kind != CollisionKind::None {
                 continue;
             }
             let pose = self.scratch[i].kin.next.pose;
-            let bodies = shapes(i, pose);
+            let bodies = &self.next_shapes[i];
             self.spatial
                 .query_radius(pose.position(), 2.0 * reach, |other| {
                     let j = other as usize;
@@ -370,7 +365,7 @@ impl SimEngine {
                     if pose.position().distance_sq(next.position()) > 4.0 * reach * reach {
                         return;
                     }
-                    let neighbors = shapes(j, next);
+                    let neighbors = &self.next_shapes[j];
                     if bodies
                         .iter()
                         .any(|a| neighbors.iter().any(|&b| a.intersects_obb(b)))

@@ -1222,9 +1222,10 @@ impl WarehouseSimulation {
             }
         };
 
-        if self.engine.config.parallel && n >= 16 {
+        if self.engine.config.parallel && n >= 64 {
             self.cmd_scratch
                 .par_iter_mut()
+                .with_min_len(32)
                 .enumerate()
                 .for_each(|(i, cmd)| compute(i, cmd));
         } else {
