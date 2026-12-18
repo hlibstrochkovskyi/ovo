@@ -802,7 +802,10 @@ fn approach_rack(
     }
     let opposite_turn = err.abs() > 2.2
         || (err.abs() > 1.85 && current_v >= -0.01 && (current_steer - turn).abs() < 0.25);
-    if opposite_turn && pose.position().distance(pre) < 1.2 {
+    if opposite_turn
+        && (pose.position() - pre).dot(toward).abs() < 1.2
+        && (pose.position() - pre).dot(axis).abs() < 2.2
+    {
         return pivot(settle(0.35));
     }
     let r = pivot_radius_m(spec);
@@ -829,6 +832,20 @@ fn approach_rack(
     let misaligned = lateral.abs() > tolerance || skew.abs() > 0.12;
     let backing = current_v < -0.01;
     if misaligned && (ahead < 0.5 || (backing && ahead < 1.5)) {
+        if skew.abs() > 0.7 {
+            let reverse_pivot = heading.dot(toward) * (pose.position() - pre).dot(toward) > 0.0;
+            let pv = if reverse_pivot { -0.35 } else { 0.35 };
+            let ps = if reverse_pivot {
+                skew.signum() * spec.max_steer_rad()
+            } else {
+                -skew.signum() * spec.max_steer_rad()
+            };
+            return if (current_steer - ps).abs() < 0.15 {
+                (pv, ps)
+            } else {
+                (0.0, ps)
+            };
+        }
         let back_steer = (skew * 1.5).clamp(-0.5, 0.5);
         return if (current_steer - back_steer).abs() > 0.15 {
             (0.0, back_steer)
