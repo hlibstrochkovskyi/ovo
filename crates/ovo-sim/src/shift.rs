@@ -50,6 +50,8 @@ pub struct ShiftStats {
     pub replenishments: u64,
     pub reslots: u64,
     pub consolidations: u64,
+    #[serde(default)]
+    pub staged: u64,
 }
 
 #[derive(Clone, Debug)]

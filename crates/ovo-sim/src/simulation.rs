@@ -122,6 +122,7 @@ struct DispatchAccess {
     pickup_aisles: Vec<bool>,
     pickup_docks: Vec<bool>,
     delivery_docks: Vec<bool>,
+    delivery_finishing: Vec<u8>,
     putaway_aisles: Vec<bool>,
 }
 
@@ -130,6 +131,7 @@ impl DispatchAccess {
         self.pickup_aisles.fill(false);
         self.pickup_docks.fill(false);
         self.delivery_docks.fill(false);
+        self.delivery_finishing.fill(0);
         self.putaway_aisles.fill(false);
     }
 
@@ -149,7 +151,29 @@ impl DispatchAccess {
         }
     }
 
-    fn claim(&mut self, world: &CompiledWorld, traffic: &TrafficCoordinator, task: &Task) {
+    fn bump_dock_cluster(
+        counts: &mut [u8],
+        world: &CompiledWorld,
+        traffic: &TrafficCoordinator,
+        slot_idx: usize,
+    ) {
+        let nodes = &world.topology.nodes;
+        let group = nodes[world.slots.approach_node[slot_idx].index()].conflict_group;
+        for dock in &world.docks {
+            let other = nodes[dock.approach_node.index()].conflict_group;
+            if group == other || traffic.group_conflicts[group.index()].contains(&other) {
+                counts[dock.id.index()] = counts[dock.id.index()].saturating_add(1);
+            }
+        }
+    }
+
+    fn claim(
+        &mut self,
+        world: &CompiledWorld,
+        traffic: &TrafficCoordinator,
+        forklifts: &crate::state::ForkliftStateSoA,
+        task: &Task,
+    ) {
         let slots = &world.slots;
         if task.kind == TaskKind::Putaway {
             let aisle = slots.aisle_id[task.target_slot.index()];
@@ -157,19 +181,25 @@ impl DispatchAccess {
                 self.putaway_aisles[aisle.index()] = true;
             }
         }
-        if task.kind == TaskKind::Retrieve
-            && task.target_slot.is_valid()
-            && matches!(
-                task.status,
-                TaskStatus::Assigned
-                    | TaskStatus::PickingUp
-                    | TaskStatus::InTransitLoaded
-                    | TaskStatus::DroppingOff
-            )
-        {
+        if task.kind == TaskKind::Retrieve && task.target_slot.is_valid() {
             let dst = task.target_slot.index();
             if slots.dock_id[dst].is_valid() {
-                Self::claim_dock_cluster(&mut self.delivery_docks, world, traffic, dst);
+                let finishing = match task.status {
+                    TaskStatus::DroppingOff => true,
+                    TaskStatus::InTransitLoaded if task.assigned_forklift.is_valid() => {
+                        let p = forklifts.pose(task.assigned_forklift.index()).position();
+                        p.distance_sq(slots.position(task.target_slot)) <= 40.0 * 40.0
+                    }
+                    _ => false,
+                };
+                if finishing {
+                    Self::bump_dock_cluster(&mut self.delivery_finishing, world, traffic, dst);
+                } else if matches!(
+                    task.status,
+                    TaskStatus::Assigned | TaskStatus::PickingUp | TaskStatus::InTransitLoaded
+                ) {
+                    Self::claim_dock_cluster(&mut self.delivery_docks, world, traffic, dst);
+                }
             }
         }
         if !task.source_slot.is_valid()
@@ -199,8 +229,11 @@ impl DispatchAccess {
         }
         if task.kind == TaskKind::Retrieve && task.target_slot.is_valid() {
             let dst_dock = slots.dock_id[task.target_slot.index()];
-            if dst_dock.is_valid() && self.delivery_docks[dst_dock.index()] {
-                return false;
+            if dst_dock.is_valid() {
+                let di = dst_dock.index();
+                if self.delivery_docks[di] || self.delivery_finishing[di] >= 2 {
+                    return false;
+                }
             }
         }
         let aisle = slots.aisle_id[src].index();
@@ -262,6 +295,7 @@ impl WarehouseSimulation {
                 pickup_aisles: vec![false; world.topology.aisles.len()],
                 pickup_docks: vec![false; world.docks.len()],
                 delivery_docks: vec![false; world.docks.len()],
+                delivery_finishing: vec![0; world.docks.len()],
                 putaway_aisles: vec![false; world.topology.aisles.len()],
             },
             reach: ReachCache::default(),
@@ -796,7 +830,7 @@ impl WarehouseSimulation {
         for id in &self.wms.active_task_by_forklift {
             if let Some(task) = self.wms.tasks.get(id.index()) {
                 self.dispatch_access
-                    .claim(&self.engine.world, &self.traffic, task);
+                    .claim(&self.engine.world, &self.traffic, &self.engine.forklifts, task);
             }
         }
 
@@ -1114,7 +1148,7 @@ impl WarehouseSimulation {
                 if self.wms.assign_task(fid, tid, tick) {
                     let task = &self.wms.tasks[tid.index()];
                     self.dispatch_access
-                        .claim(&self.engine.world, &self.traffic, task);
+                        .claim(&self.engine.world, &self.traffic, &self.engine.forklifts, task);
                     let src = task.source_slot;
                     self.engine.forklifts.target_slot[i] = src;
                     self.engine.forklifts.dock_phase[i] = DockPhase::Transit;
@@ -1271,7 +1305,7 @@ impl WarehouseSimulation {
         }
         let task = &self.wms.tasks[tid.index()];
         self.dispatch_access
-            .claim(&self.engine.world, &self.traffic, task);
+            .claim(&self.engine.world, &self.traffic, &self.engine.forklifts, task);
         let src = task.source_slot;
         self.engine.forklifts.target_slot[i] = src;
         self.engine.forklifts.dock_phase[i] = DockPhase::Transit;

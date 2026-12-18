@@ -842,3 +842,59 @@ fn dispatch_prefers_nearest_forklift_and_preempts_evacuation() {
         ovo_sim::wms::TaskStatus::Cancelled
     );
 }
+
+#[test]
+fn lookahead_dock_pipeline_overlaps_next_retrieve_when_approaching() {
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&MegaWarehouseConfig::hub())).unwrap());
+    let mut sim = WarehouseSimulation::new(
+        world.clone(),
+        SimConfig {
+            parallel: false,
+            ..Default::default()
+        },
+    );
+    let slots: Vec<_> = world
+        .slots
+        .rack_slot_ids
+        .iter()
+        .copied()
+        .filter(|&s| world.slots.level_index[s.index()] == 0)
+        .take(2)
+        .collect();
+    let mut tids = Vec::new();
+    for (idx, &slot) in slots.iter().enumerate() {
+        let pid = sim
+            .engine
+            .pallets
+            .spawn(0, 500 + idx as u32, 500.0, VelocityClass::A, slot, 0);
+        sim.engine.slots.commit_place(slot, pid);
+        sim.wms.slot_index.mark_occupied(slot, 500 + idx as u32);
+        let CommandAck::Accepted(tid) = sim.submit_command(&WmsCommand::Retrieve {
+            command_id: (idx + 1) as u64,
+            sku_id: 500 + idx as u32,
+            pallet_id: Some(pid),
+            target_dock_id: "OUT-00".into(),
+            sequence_index: idx as u32,
+            deadline_tick: 12000,
+        }) else {
+            panic!("retrieve rejected");
+        };
+        tids.push(tid);
+    }
+    sim.step();
+    assert!(sim.wms.tasks[tids[0].index()].assigned_forklift.is_valid());
+    assert!(!sim.wms.tasks[tids[1].index()].assigned_forklift.is_valid());
+
+    let f0 = sim.wms.tasks[tids[0].index()].assigned_forklift.index();
+    let dock_pos = world
+        .docks
+        .iter()
+        .find(|d| d.spec_id == "OUT-00")
+        .unwrap()
+        .position;
+    sim.wms.tasks[tids[0].index()].status = ovo_sim::wms::TaskStatus::InTransitLoaded;
+    sim.engine.forklifts.x[f0] = dock_pos.x;
+    sim.engine.forklifts.y[f0] = dock_pos.y + 15.0;
+    sim.step();
+    assert!(sim.wms.tasks[tids[1].index()].assigned_forklift.is_valid());
+}

@@ -14,6 +14,7 @@ pub struct OperationsPlan {
     pub replenish: bool,
     pub reslot: bool,
     pub night_consolidation: bool,
+    pub stage_waves: bool,
     pub charge_interval_s: Option<f32>,
 }
 
@@ -158,7 +159,9 @@ impl Program {
         }
         let hour = (driver.plan.start_hour + now as f32 * dt / 3600.).rem_euclid(24.);
         let night = policy.night_consolidation && !(6.0..22.0).contains(&hour);
-        if !(policy.replenish || policy.reslot || night) || !sim.orders.pending.is_empty() {
+        if !(policy.replenish || policy.reslot || policy.stage_waves || night)
+            || !sim.orders.pending.is_empty()
+        {
             return;
         }
         if sim
@@ -200,6 +203,10 @@ impl Program {
         if let CommandAck::Accepted(tid) = sim.submit_command(&command) {
             self.moved.insert(pid);
             match kind {
+                Move::Stage => {
+                    driver.stats.staged += 1;
+                    sim.wms.tasks[tid.index()].priority = 3;
+                }
                 Move::Replenish => {
                     driver.stats.replenishments += 1;
                     sim.wms.tasks[tid.index()].priority = 3;
@@ -222,10 +229,21 @@ impl Program {
         let slots = &w.slots;
         let state = &sim.engine.slots;
         let mut low = FxHashMap::<u32, u32>::default();
+        let mut staged = FxHashMap::<u32, u32>::default();
+        let mut lane_sku = FxHashMap::<ovo_schema::ids::LaneId, u32>::default();
         let mut by_bay = FxHashMap::default();
         let cost = |sid: SlotId| {
             slots.position(sid).distance(sim.wms.outbound_centroid) + slots.pos_z[sid.index()] * 3.
         };
+        for &s in &slots.staging_slot_ids {
+            let i = s.index();
+            if state.occupancy[i] == SlotOccupancy::Occupied
+                && let Some(p) = sim.engine.pallets.get(state.pallet_id[i])
+            {
+                *staged.entry(p.sku_id).or_default() += 1;
+                lane_sku.insert(slots.lane_id[i], p.sku_id);
+            }
+        }
         for &s in &slots.rack_slot_ids {
             let i = s.index();
             if let Some(p) = sim.engine.pallets.get(state.pallet_id[i]) {
@@ -244,11 +262,17 @@ impl Program {
                         | TaskStatus::PickingUp
                         | TaskStatus::InTransitLoaded
                 )
-                && slots.level_index[t.target_slot.index()] == 0
             {
-                *low.entry(t.sku_id).or_default() += 1;
+                let ti = t.target_slot.index();
+                if slots.lane_id[ti].is_valid() {
+                    *staged.entry(t.sku_id).or_default() += 1;
+                    lane_sku.insert(slots.lane_id[ti], t.sku_id);
+                } else if slots.level_index[ti] == 0 {
+                    *low.entry(t.sku_id).or_default() += 1;
+                }
             }
         }
+        let has_staging = policy.stage_waves && !slots.staging_slot_ids.is_empty();
         let mut candidates = Vec::new();
         for p in &sim.engine.pallets.records {
             let s = p.holder_slot;
@@ -266,7 +290,11 @@ impl Program {
             let activity = recent.get(&p.sku_id).copied().unwrap_or(0);
             let elevated = slots.level_index[i] > 0;
             let heavy = p.mass_kg >= 0.75 * slots.max_weight_kg[i];
-            let (priority, kind) = if policy.replenish
+            let (priority, kind) = if has_staging
+                && need > staged.get(&p.sku_id).copied().unwrap_or(0)
+            {
+                (4, Move::Stage)
+            } else if policy.replenish
                 && elevated
                 && need > low.get(&p.sku_id).copied().unwrap_or(0)
             {
@@ -289,6 +317,32 @@ impl Program {
         for (_, p, kind) in candidates.iter().take(12) {
             let pallet = &w.pallets[p.archetype_idx as usize];
             let src = p.holder_slot;
+            if *kind == Move::Stage {
+                let target = slots
+                    .staging_slot_ids
+                    .iter()
+                    .copied()
+                    .filter(|&s| {
+                        let i = s.index();
+                        state.occupancy[i] == SlotOccupancy::Empty
+                            && state.can_store(w, s)
+                            && validate_storage_spec(w, s, pallet, p.mass_kg).is_ok()
+                            && lane_sku
+                                .get(&slots.lane_id[i])
+                                .is_none_or(|&sku| sku == p.sku_id)
+                    })
+                    .max_by(|&a, &b| {
+                        let same = |s: SlotId| lane_sku.get(&slots.lane_id[s.index()]) == Some(&p.sku_id);
+                        same(a)
+                            .cmp(&same(b))
+                            .then(slots.lane_depth[a.index()].cmp(&slots.lane_depth[b.index()]))
+                            .then(cost(b).total_cmp(&cost(a)))
+                    });
+                if let Some(target) = target {
+                    return Some((p.id, target, Move::Stage));
+                }
+                continue;
+            }
             let target = slots
                 .rack_slot_ids
                 .iter()
@@ -302,6 +356,7 @@ impl Program {
                         return false;
                     }
                     match kind {
+                        Move::Stage => false,
                         Move::Replenish => slots.level_index[i] == 0,
                         Move::Reslot => {
                             let load_factor = p.mass_kg / slots.max_weight_kg[src.index()].max(1.);
@@ -331,8 +386,9 @@ impl Program {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Move {
+    Stage,
     Replenish,
     Reslot,
     Consolidate,

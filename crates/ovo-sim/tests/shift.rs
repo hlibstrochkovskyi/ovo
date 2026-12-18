@@ -370,3 +370,40 @@ fn consolidate_only_overnight_and_reslot_repeated_orders() {
     }
     assert!(sim.shift.as_ref().unwrap().stats.reslots > 0);
 }
+
+#[test]
+fn stage_waves_prefetches_upcoming_wave_into_staging_lanes_and_ships() {
+    let mut sim = warehouse(false);
+    sim.start_shift(ShiftPlan {
+        hours: 0.15,
+        inbound_per_hour: 0.0,
+        outbound_per_hour: 60.0,
+        initial_fill: 0.12,
+        skus: 3,
+        seed: 11,
+        operations: Some(OperationsPlan {
+            wave_minutes: 4,
+            burst_share: 1.0,
+            stage_waves: true,
+            ..Default::default()
+        }),
+        ..plan(0.15)
+    })
+    .unwrap();
+    let mut picked_from_staging = false;
+    while sim.engine.tick < 10000 {
+        sim.step();
+        if !picked_from_staging
+            && sim.wms.tasks.iter().any(|t| {
+                t.kind == TaskKind::Retrieve
+                    && sim.engine.world.slots.lane_id[t.source_slot.index()].is_valid()
+            })
+        {
+            picked_from_staging = true;
+        }
+    }
+    assert!(sim.shift.as_ref().unwrap().stats.staged > 0);
+    assert!(picked_from_staging);
+    assert!(sim.wms.completed_orders > 0);
+    assert_eq!(sim.engine.total_collisions, 0);
+}
