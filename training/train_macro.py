@@ -176,11 +176,27 @@ def parameters(nets):
     for net in nets:
         if net is None:
             continue
-        if net.layer_norm or net.residual_scale is not None:
-            out.extend(net.params)
-        else:
+        if (
+            not net.layer_norm
+            and net.residual_scale is None
+            and net.linear_output
+            and len(net.weights) == 2
+        ):
             out.extend((net.weights[0], net.biases[0], net.weights[1]))
+        else:
+            out.extend(net.params)
     return out
+
+
+def weight_mask(nets):
+    masks = []
+    for net in nets:
+        if net is None:
+            continue
+        weight_ids = {id(w) for w in net.weights}
+        for p in parameters([net]):
+            masks.append(np.full(p.size, id(p) in weight_ids, dtype=bool))
+    return np.concatenate(masks) if masks else np.zeros(0, dtype=bool)
 
 
 def pack_params(nets):
@@ -202,10 +218,22 @@ def unpack_and_export(nets, roles, vector, version, fixed_models):
 
 
 def centered_ranks(values):
-    order = np.argsort(values, kind="stable")
-    ranks = np.empty(len(values), dtype=np.float64)
-    ranks[order] = np.arange(len(values), dtype=np.float64)
-    return ranks / max(1, len(values) - 1) - 0.5
+    arr = np.asarray(values, dtype=np.float64)
+    n = len(arr)
+    if n <= 1 or np.all(arr == arr[0]):
+        return np.zeros(n, dtype=np.float64)
+    order = np.argsort(arr, kind="stable")
+    sorted_vals = arr[order]
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_vals[j] == sorted_vals[i]:
+            j += 1
+        avg_rank = 0.5 * (i + j - 1)
+        ranks[order[i:j]] = avg_rank
+        i = j
+    return ranks / (n - 1) - 0.5
 
 
 def write(path, data):
@@ -300,6 +328,7 @@ def train(
         ]
 
     center = pack_params(active_nets)
+    decay_mask = weight_mask(active_nets)
     sigma = np.full(center.shape, sigma_init, dtype=np.float64)
     holdout = validation_count + test_count
     draws = _draw_seeds(rng, rounds * episodes + holdout, exclude_seeds)
@@ -321,6 +350,10 @@ def train(
     winner = best_pair
     report["best"] = 0
     report["initial"] = best_val
+    for r_name, net, model in zip(roles, active_nets, best_pair):
+        if net is not None and model is not None:
+            write(out / f"{r_name}_v0.json", model)
+    report["history"].append({"version": 0, "train_seeds": [], "train_reward": best, **best_val})
     print(f"baseline val {report['baseline']['reward']:.2f} | init val {best:.2f}", flush=True)
 
     adam_m = np.zeros_like(center)
@@ -345,7 +378,7 @@ def train(
             adam_v = 0.999 * adam_v + 0.001 * (grad * grad)
             m_hat = adam_m / (1.0 - 0.9**version)
             v_hat = adam_v / (1.0 - 0.999**version)
-            center = center * (1.0 - cur_lr * weight_decay) + cur_lr * m_hat / (np.sqrt(v_hat) + 1e-8)
+            center = np.where(decay_mask, center * (1.0 - cur_lr * weight_decay), center) + cur_lr * m_hat / (np.sqrt(v_hat) + 1e-8)
             updated_pair = unpack_and_export(active_nets, roles, center, version, fixed_models)
             best_train_idx = int(np.argmax([s["reward"] for s in scores]))
             probe = [updated_pair] if best_train_idx == 0 else [updated_pair, exported[best_train_idx]]
@@ -370,9 +403,9 @@ def train(
         if measured["reward"] > best:
             best, winner = measured["reward"], pair
             report["best"] = version
-        for model in pair:
-            if model is not None:
-                write(out / f"{model['name']}_v{version}.json", model)
+        for r_name, net, model in zip(roles, active_nets, pair):
+            if net is not None and model is not None:
+                write(out / f"{r_name}_v{version}.json", model)
         report["history"].append({
             "version": version,
             "train_seeds": seeds,
@@ -385,9 +418,9 @@ def train(
             flush=True,
         )
 
-    for model in winner:
-        if model is not None:
-            write(out / (model["name"] + ".json"), model)
+    for r_name, net, model in zip(roles, active_nets, winner):
+        if net is not None and model is not None:
+            write(out / f"{r_name}.json", model)
     report["test_seeds"] = test
     if role == "router":
         d, s, r = winner
@@ -424,6 +457,7 @@ if __name__ == "__main__":
     parser.add_argument("--init-slotter", type=Path, default=None)
     parser.add_argument("--init-router", type=Path, default=None)
     parser.add_argument("--fixed-pilot", type=Path, default=None)
+    parser.add_argument("--fixed-router", type=Path, default=None)
     parser.add_argument("--physical", action="store_true")
     parser.add_argument("--preset", default="hub")
     parser.add_argument("--fleets", type=int, nargs="+", default=[20, 60])
@@ -436,6 +470,8 @@ if __name__ == "__main__":
     parser.add_argument("--val-seeds", type=int, default=8)
     parser.add_argument("--test-seeds", type=int, default=16)
     args = parser.parse_args()
+    if args.role == "router" and not args.physical:
+        parser.error("--role router requires --physical")
     scenarios = None
     if args.scenarios:
         scenarios = [(s.split(":")[0], int(s.split(":")[1])) for s in args.scenarios]
@@ -450,6 +486,7 @@ if __name__ == "__main__":
             jobs=args.jobs,
             threads=args.threads,
             fixed_pilot=args.fixed_pilot,
+            fixed_router=args.fixed_router,
         )
     else:
         env = ovo.PyVecMacroEnv(

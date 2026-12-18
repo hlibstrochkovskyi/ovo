@@ -92,7 +92,11 @@ fn eval_policy_action(
         if nom[0].abs() < 1e-4 && nom[1].abs() < 1e-4 {
             return Some([0.0, 0.0]);
         }
-        let mut v = (nom[0] + scale * action[0].clamp(-1.0, 1.0)).clamp(-1.0, 1.0);
+        let mut v = if nom[0].abs() < 1e-4 {
+            0.0
+        } else {
+            (nom[0] + scale * action[0].clamp(-1.0, 1.0)).clamp(-1.0, 1.0)
+        };
         if nom[0].abs() > 0.03 && v * nom[0] < 0.35 * nom[0] * nom[0] {
             v = 0.35 * nom[0];
         }

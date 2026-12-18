@@ -254,7 +254,10 @@ impl MlpModel {
     }
 
     pub fn check_router_shape(&self) -> Result<(), &'static str> {
-        self.check_shape(ROUTER_FEAT_DIM, 1, 128)
+        if self.layers.len() > 4 {
+            return Err("router model exceeds maximum depth");
+        }
+        self.check_shape(ROUTER_FEAT_DIM, 1, 32)
     }
 
     pub fn forward_stack<const MAX_W: usize>(
@@ -498,14 +501,19 @@ impl MotionPilot for NeuralPilot {
                     delta.dot(out) < 0.92 * delta.norm() * out.norm()
                 });
                 let max_idx = route.base_len.saturating_sub(1).min(route.nodes.len() - 1);
-                let approaching_hold =
-                    route.base_len < route.nodes.len() && max_idx == route.cursor + 2;
+                let near_stop = max_idx <= route.cursor + 2;
+                let dist_to_stop = pose
+                    .position()
+                    .distance(view.world.topology.nodes[route.nodes[max_idx].index()].pos);
+                let brake_v =
+                    ovo_schema::geom::sqrt_f32(2.0 * spec.max_decel_mps2 * 0.7 * dist_to_stop);
                 let min_sdf = obs[14..20].iter().copied().fold(1.0f32, f32::min) * 3.0;
                 let front_clear = obs[20].min(obs[21]).min(obs[51]) * 12.0;
                 let open_corridor = !parking
                     && cmd.target_v_rear > 0.0
                     && !turning
-                    && !approaching_hold
+                    && !near_stop
+                    && brake_v >= max_v * 1.1
                     && min_sdf > 0.35
                     && front_clear > 4.0;
                 let boost = if open_corridor { 1.25 } else { 1.0 };
@@ -550,10 +558,7 @@ impl MotionPilot for NeuralPilot {
             } else {
                 spec.max_speed_empty_mps
             };
-            let min_sdf = obs[14..20].iter().copied().fold(1.0f32, f32::min) * 3.0;
-            let aligned = obs[10].abs() < 0.05 && obs[11] > 0.99;
-            let boost = if aligned && min_sdf > 0.18 { 1.20 } else { 1.0 };
-            apply_pilot_action(&self.model, act, spec, max_v, boost, 0.10, &mut cmd);
+            apply_pilot_action(&self.model, act, spec, max_v, 1.0, 0.10, &mut cmd);
         }
         cmd
     }
@@ -658,7 +663,10 @@ impl Slotter for NeuralSlotter {
                 self.scorer.forward_stack::<128>(&feat, &mut out).ok()?;
             }
             let score = if let Some(scale) = self.scorer.residual_scale {
-                crate::wms::heuristic_slot_score(velocity, c) + scale * out[0]
+                let base = crate::wms::heuristic_slot_score(velocity, c);
+                let delta = scale * out[0].clamp(-10.0, 10.0);
+                let total = base + delta;
+                if total.is_finite() { total } else { base }
             } else {
                 out[0]
             };
@@ -795,7 +803,10 @@ impl Dispatcher for NeuralDispatcher {
                 };
             }
             let score = if let Some(scale) = self.scorer.residual_scale {
-                crate::wms::heuristic_dispatch_score(wms, soc, c) + scale * out[0]
+                let base = crate::wms::heuristic_dispatch_score(wms, soc, c);
+                let delta = scale * out[0].clamp(-10.0, 10.0);
+                let total = base + delta;
+                if total.is_finite() { total } else { base }
             } else {
                 out[0]
             };

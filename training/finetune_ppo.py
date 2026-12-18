@@ -126,7 +126,12 @@ def main():
         init = json.loads(args.init.read_text())
         policy = Mlp.from_export(init)
         if args.residual_scale is not None:
+            if policy.residual_scale is None:
+                parser.error("--residual-scale cannot convert a non-residual --init checkpoint")
             policy.residual_scale = args.residual_scale
+            init = policy.export(init.get("name", args.name), int(init["version"]))
+            if "pilot_stages" in init or "pilot_stages" in json.loads(args.init.read_text()):
+                init["pilot_stages"] = json.loads(args.init.read_text()).get("pilot_stages", sorted(set(args.stages)))
         base_version = int(init["version"])
         base_stages = set(init.get("pilot_stages", [0, 1, 2, 3]))
     else:
@@ -218,6 +223,8 @@ def main():
                 exec_actions = np.clip(expert + residual_scale * np.clip(actions, -1.0, 1.0), -1.0, 1.0)
                 stopped = (np.abs(expert[:, 0]) < 1e-4) & (np.abs(expert[:, 1]) < 1e-4)
                 exec_actions[stopped] = 0.0
+                zero_v = np.abs(expert[:, 0]) < 1e-4
+                exec_actions[zero_v, 0] = 0.0
                 stalled = (np.abs(expert[:, 0]) > 0.03) & (
                     exec_actions[:, 0] * expert[:, 0] < 0.35 * expert[:, 0] * expert[:, 0]
                 )

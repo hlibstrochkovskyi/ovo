@@ -1111,12 +1111,28 @@ impl TrafficCoordinator {
                 let neural_pen = if let Some(router) = &self.router {
                     let horizon_end = ready + 20.0;
                     let mut res_count = 0u32;
-                    for cg in [e.conflict_group, graph.nodes[v.index()].conflict_group] {
+                    let v_cg = graph.nodes[v.index()].conflict_group;
+                    let groups = if v_cg == e.conflict_group {
+                        [e.conflict_group, ConflictGroupId::INVALID]
+                    } else {
+                        [e.conflict_group, v_cg]
+                    };
+                    for cg in groups {
                         if cg.is_valid() && cg.index() < self.group_reservations.len() {
                             for r in &self.group_reservations[cg.index()] {
                                 if r.holder != agent && r.end_s > ready && r.start_s < horizon_end {
                                     res_count += 1;
                                 }
+                            }
+                        }
+                    }
+                    if e.kind == EdgeKind::RackAisle
+                        && e.aisle_id.is_valid()
+                        && e.aisle_id.index() < self.aisle_reservations.len()
+                    {
+                        for r in &self.aisle_reservations[e.aisle_id.index()] {
+                            if r.holder != agent && r.end_s > ready && r.start_s < horizon_end {
+                                res_count += 1;
                             }
                         }
                     }

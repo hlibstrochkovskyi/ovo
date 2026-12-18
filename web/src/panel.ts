@@ -170,20 +170,49 @@ export class Panel {
         this.toast(`Pilot unavailable: ${error instanceof Error ? error.message : error}`);
       }
     };
-    el("ai-heuristic").onclick = async () => {
-      await this.control({ action: "swap_dispatcher_heuristic" });
-      await this.control({ action: "swap_slotter_heuristic" });
-      await this.control({ action: "swap_router_heuristic" });
-      await this.control({ action: "swap_pilot_deterministic" });
-    };
-    el("ai-router").onclick = async () => {
+    let switchingAi = false;
+    const confirmBranch = () =>
+      !this.status ||
+      this.status.kpi.tick >= this.status.latest_tick ||
+      window.confirm("Changing AI policy while rewound discards the recorded future. Continue?");
+    const runSequence = async (steps: object[], errLabel: string) => {
+      if (switchingAi || !confirmBranch()) return;
+      switchingAi = true;
       try {
-        await this.control({ action: "swap_router_neural", model: await api.shippedModel("router") });
+        for (const body of steps) {
+          if (!(await this.control(body))) return;
+        }
+      } catch (error) {
+        this.toast(`${errLabel}: ${error instanceof Error ? error.message : error}`);
+      } finally {
+        switchingAi = false;
+      }
+    };
+    el("ai-heuristic").onclick = () =>
+      runSequence(
+        [
+          { action: "swap_dispatcher_heuristic" },
+          { action: "swap_slotter_heuristic" },
+          { action: "swap_router_heuristic" },
+          { action: "swap_pilot_deterministic" },
+        ],
+        "Heuristic swap failed",
+      );
+    el("ai-router").onclick = async () => {
+      if (switchingAi || !confirmBranch()) return;
+      switchingAi = true;
+      try {
+        const model = await api.shippedModel("router");
+        await this.control({ action: "swap_router_neural", model });
       } catch (error) {
         this.toast(`Router unavailable: ${error instanceof Error ? error.message : error}`);
+      } finally {
+        switchingAi = false;
       }
     };
     el("ai-stack").onclick = async () => {
+      if (switchingAi || !confirmBranch()) return;
+      switchingAi = true;
       try {
         const [disp, slot, rtr, plt] = await Promise.all([
           api.shippedModel("dispatcher"),
@@ -191,12 +220,18 @@ export class Panel {
           api.shippedModel("router"),
           api.shippedModel("warehouse"),
         ]);
-        await this.control({ action: "swap_dispatcher_neural", model: disp });
-        await this.control({ action: "swap_slotter_neural", model: slot });
-        await this.control({ action: "swap_router_neural", model: rtr });
-        await this.control({ action: "swap_pilot_neural", model: plt });
+        for (const body of [
+          { action: "swap_dispatcher_neural", model: disp },
+          { action: "swap_slotter_neural", model: slot },
+          { action: "swap_router_neural", model: rtr },
+          { action: "swap_pilot_neural", model: plt },
+        ]) {
+          if (!(await this.control(body))) return;
+        }
       } catch (error) {
         this.toast(`AI stack unavailable: ${error instanceof Error ? error.message : error}`);
+      } finally {
+        switchingAi = false;
       }
     };
     el<HTMLInputElement>("pilot-file").onchange = async (e) => {
@@ -328,9 +363,11 @@ export class Panel {
     el("pilot-algorithm").classList.toggle("on", s.pilot !== "neural_mlp_pilot");
     el("pilot-rl").classList.toggle("on", s.pilot === "neural_mlp_pilot");
     const hasRouter = s.router === "neural_sipp_router";
-    const hasMacro = s.dispatcher === "neural_topk_dispatcher" && s.slotter === "neural_topk_slotter";
-    const hasFullAi = hasRouter && hasMacro && s.pilot === "neural_mlp_pilot";
-    el("ai-heuristic").classList.toggle("on", !hasRouter && !hasMacro && s.pilot !== "neural_mlp_pilot");
+    const hasDisp = s.dispatcher === "neural_topk_dispatcher";
+    const hasSlot = s.slotter === "neural_topk_slotter";
+    const hasPilot = s.pilot === "neural_mlp_pilot";
+    const hasFullAi = hasRouter && hasDisp && hasSlot && hasPilot;
+    el("ai-heuristic").classList.toggle("on", !hasRouter && !hasDisp && !hasSlot && !hasPilot);
     el("ai-router").classList.toggle("on", hasRouter && !hasFullAi);
     el("ai-stack").classList.toggle("on", hasFullAi);
     el("shield").classList.toggle("on", s.shield_enabled);

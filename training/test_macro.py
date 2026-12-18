@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from train_macro import PhysicalMacroEnv, ROOT, evaluate, ovo, reward, train
+from train_macro import PhysicalMacroEnv, ROOT, centered_ranks, evaluate, ovo, reward, train
 
 
 class MacroTests(unittest.TestCase):
@@ -58,6 +58,16 @@ class MacroTests(unittest.TestCase):
             self.assertIsNotNone(disp["residual_scale"])
             self.assertIsNotNone(slot["residual_scale"])
             self.assertEqual(evaluate(env, report["test_seeds"], [(disp, slot)])[0], report["test"]["both"])
+            self.assertTrue((out / "dispatcher_v0.json").is_file())
+            self.assertTrue((out / "slotter_v0.json").is_file())
+
+    def test_centered_ranks_handles_ties_and_constants(self):
+        import numpy as np
+
+        np.testing.assert_array_equal(centered_ranks([5.0, 5.0, 5.0, 5.0]), np.zeros(4))
+        ranks = centered_ranks([1.0, 2.0, 2.0, 4.0])
+        self.assertAlmostEqual(ranks[1], ranks[2], places=12)
+        self.assertAlmostEqual(float(ranks.mean()), 0.0, places=12)
 
     def test_physical_reward_and_env(self):
         engine = ROOT / "target/release/ovo-server"

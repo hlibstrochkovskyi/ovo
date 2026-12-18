@@ -2,7 +2,13 @@ import numpy as np
 
 
 def _sigmoid(x):
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
+    x = np.asarray(x, dtype=np.float64)
+    pos = x >= 0.0
+    out = np.empty_like(x)
+    out[pos] = 1.0 / (1.0 + np.exp(-x[pos]))
+    exp_x = np.exp(np.where(pos, 0.0, np.maximum(x, -700.0)))
+    out[~pos] = exp_x[~pos] / (1.0 + exp_x[~pos])
+    return out
 
 
 def _activate(y, kind):
@@ -13,7 +19,8 @@ def _activate(y, kind):
     if kind == "relu":
         return np.maximum(0.0, y)
     if kind == "silu":
-        return y * _sigmoid(y)
+        y = np.asarray(y, dtype=np.float64)
+        return np.where(y < -80.0, 0.0, y * _sigmoid(y))
     raise ValueError(f"unsupported activation: {kind}")
 
 
@@ -25,8 +32,10 @@ def _activate_grad(grad, y, a, kind):
     if kind == "relu":
         return grad * (y > 0.0)
     if kind == "silu":
+        y = np.asarray(y, dtype=np.float64)
         sig = _sigmoid(y)
-        return grad * (sig * (1.0 + y * (1.0 - sig)))
+        ds = np.where(y < -80.0, 0.0, sig * (1.0 + y * (1.0 - sig)))
+        return grad * ds
     raise ValueError(f"unsupported activation: {kind}")
 
 
@@ -126,8 +135,8 @@ class Mlp:
         for i, (w, b, g, bt) in enumerate(zip(self.weights, self.biases, self.gammas, self.betas)):
             z = h @ w.T + b
             if g is not None:
-                mean = z.mean(axis=1, keepdims=True)
-                var = ((z - mean) ** 2).mean(axis=1, keepdims=True)
+                mean = z.mean(axis=-1, keepdims=True)
+                var = ((z - mean) ** 2).mean(axis=-1, keepdims=True)
                 inv_std = 1.0 / np.sqrt(var + 1e-5)
                 z_hat = (z - mean) * inv_std
                 y = z_hat * g + bt

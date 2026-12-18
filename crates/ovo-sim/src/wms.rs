@@ -304,8 +304,27 @@ impl SlotFreeIndex {
                     let (dist_to_gate_m, aisle_depth_ratio) =
                         if aisle.is_valid() && aisle.index() < world.topology.aisles.len() {
                             let a = &world.topology.aisles[aisle.index()];
-                            let d = sp.distance(a.start_pos).min(sp.distance(a.end_pos));
-                            (d, (d / (0.5 * a.length_m).max(1.0)).clamp(0.0, 1.0))
+                            let south = a
+                                .gate_south
+                                .is_valid()
+                                .then(|| sp.distance(world.topology.nodes[a.gate_south.index()].pos));
+                            let north = a
+                                .gate_north
+                                .is_valid()
+                                .then(|| sp.distance(world.topology.nodes[a.gate_north.index()].pos));
+                            let d = match (south, north) {
+                                (Some(ds), Some(dn)) => ds.min(dn),
+                                (Some(ds), None) => ds,
+                                (None, Some(dn)) => dn,
+                                (None, None) => sp.distance(a.start_pos).min(sp.distance(a.end_pos)),
+                            };
+                            let denom = if a.is_open_both_ends {
+                                0.5 * a.length_m
+                            } else {
+                                a.length_m
+                            }
+                            .max(1.0);
+                            (d, (d / denom).clamp(0.0, 1.0))
                         } else {
                             (0.0, 0.0)
                         };

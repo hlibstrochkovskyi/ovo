@@ -83,6 +83,17 @@ class TrainingTests(unittest.TestCase):
                 restored = Mlp.from_export(model)
                 self.assertAlmostEqual(restored.residual_scale, 0.35, places=6)
                 np.testing.assert_allclose(restored.predict(x), net.predict(x), atol=1e-4)
+                if ln:
+                    single = net.predict(x[0])
+                    np.testing.assert_allclose(single, net.predict(x[:1])[0], atol=1e-6)
+        extreme = Mlp([2, 2], seed=1, activation="silu", linear_output=True)
+        extreme.weights[0][:] = np.eye(2)
+        extreme.biases[0][:] = 0.0
+        extreme_silu = Mlp([2, 2, 2], seed=1, activation="silu", linear_output=True)
+        extreme_silu.weights[0][:] = np.eye(2)
+        extreme_silu.weights[1][:] = np.eye(2)
+        extreme_x = np.array([[-1e20, 1.0]], dtype=np.float64)
+        np.testing.assert_allclose(extreme_silu.predict(extreme_x)[0, 0], 0.0, atol=1e-12)
 
     def test_perception_noise_leaves_driving_inputs(self):
         x = np.zeros((1000, 52))
