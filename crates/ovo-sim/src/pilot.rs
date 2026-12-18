@@ -57,6 +57,7 @@ pub(crate) fn park_in_bay(
     pose: Pose2D,
     bay: Pose2D,
     current_steer: f32,
+    crowded: bool,
 ) -> (f32, f32) {
     let err = bay.to_local(pose.position());
     if err.x < 0.0 {
@@ -67,19 +68,28 @@ pub(crate) fn park_in_bay(
     if heading_err.abs() > 0.45 {
         let steer = heading_err.signum() * spec.max_steer_rad();
         return if (current_steer - steer).abs() < 0.15 {
-            (-1.0, steer)
+            (if crowded { -0.55 } else { -1.0 }, steer)
         } else {
             (0.0, steer)
         };
     }
     let remaining = err.x.max(0.35);
-    let curvature = (6.0 * err.y / remaining + 4.0 * yaw_err) / remaining;
+    let curvature = if crowded {
+        (8.0 * err.y / remaining + 4.5 * yaw_err) / remaining
+    } else {
+        (6.0 * err.y / remaining + 4.0 * yaw_err) / remaining
+    };
     let steer =
         atan_f32(curvature * spec.wheelbase_m).clamp(-spec.max_steer_rad(), spec.max_steer_rad());
+    let cap = if crowded && (err.y.abs() > 0.10 || yaw_err.abs() > 0.10) {
+        -0.45
+    } else {
+        -1.4
+    };
     let v = if (steer - current_steer).abs() > 0.25 {
         0.0
     } else {
-        (-err.x * 1.4).max(-1.4)
+        (-err.x * 1.4).max(cap)
     };
     (v, steer)
 }
@@ -149,17 +159,18 @@ pub fn follow_corridor(
         let bay = Pose2D::new(next.pos.x, next.pos.y, next.yaw_hint);
         let lane = bay.to_local(cur_n.pos).x;
         if lane > 0.0 {
+            let crowded = crowded_bay(world, spec, bay.position());
             let local = bay.to_local(pose.position());
             let entry = bay.to_world(Vec2::new(lane, 0.0));
             if pose.to_local(entry).x > 0.1
                 && current_steer.abs() < spec.max_steer_rad() - 0.15
                 && local.x > lane - 0.5
                 && angle_diff(pose.yaw, bay.yaw).abs() > 1.0
-                && crowded_bay(world, spec, bay.position())
+                && crowded
             {
                 return follow_pose_rear_steer(spec, pose, entry, 0.8, false);
             }
-            return park_in_bay(spec, pose, bay, current_steer);
+            return park_in_bay(spec, pose, bay, current_steer, crowded);
         }
     }
 
@@ -551,11 +562,13 @@ impl MotionPilot for DeterministicPilot {
                     if r.current_node() != Some(goal) {
                         (0.0, 0.0)
                     } else if task.kind == TaskKind::EvacuateToParking {
+                        let bay = world.parking_bays[task.parking_bay_id.index()].pose;
                         park_in_bay(
                             spec,
                             pose,
-                            world.parking_bays[task.parking_bay_id.index()].pose,
+                            bay,
                             forklifts.steer[agent_idx],
+                            crowded_bay(world, spec, bay.position()),
                         )
                     } else {
                         follow_pose_rear_steer(

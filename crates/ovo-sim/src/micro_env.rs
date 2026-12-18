@@ -539,7 +539,7 @@ impl MicroArena {
                 self.stage,
                 CurriculumStage::ReverseLoaded | CurriculumStage::Park
             ) {
-                crate::pilot::park_in_bay(spec, f.pose(0), self.goal_pose, f.steer[0])
+                crate::pilot::park_in_bay(spec, f.pose(0), self.goal_pose, f.steer[0], false)
             } else {
                 let target = if self.stage.crossing() && f.y[1] < 10.6 {
                     Vec2::new(6.6, 8.)
