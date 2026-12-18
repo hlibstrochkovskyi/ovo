@@ -454,7 +454,7 @@ impl MotionPilot for NeuralPilot {
                 && (steer - cmd.target_steer_rad).abs() < 0.25
             {
                 cmd.target_v_rear = speed.signum()
-                    * speed.abs().min(cmd.target_v_rear.abs().max(0.25)).min(max_v);
+                    * speed.abs().min(cmd.target_v_rear.abs()).min(max_v);
                 cmd.target_steer_rad = steer;
             }
         }

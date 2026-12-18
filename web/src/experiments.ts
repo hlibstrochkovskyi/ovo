@@ -175,6 +175,9 @@ async function selectRun(root: HTMLDialogElement, name: string): Promise<void> {
   });
   try {
     const data = await fetchJson<Summary>(`/api/experiments/runs/${encodeURIComponent(name)}/summary`);
+    if (activeRun !== name) {
+      return;
+    }
     renderSummary(root, name, data);
     reportLink.href = `/api/experiments/runs/${encodeURIComponent(name)}/report`;
     reportLink.hidden = false;
@@ -182,12 +185,27 @@ async function selectRun(root: HTMLDialogElement, name: string): Promise<void> {
     csvLink.hidden = false;
     msg.textContent = `Loaded ${name} (${data.seeds.length} seed${data.seeds.length === 1 ? "" : "s"}, ${data.duration}m + ${data.drain}s drain)`;
   } catch (err) {
+    if (activeRun !== name) {
+      return;
+    }
+    root.querySelector<HTMLElement>("#exp-headline")!.innerHTML = "";
+    root.querySelector<HTMLElement>("#exp-chart")!.innerHTML = "";
+    root.querySelector<HTMLElement>("#exp-table-wrap")!.innerHTML = "";
+    reportLink.hidden = true;
+    csvLink.hidden = true;
     msg.textContent = err instanceof Error ? err.message : String(err);
   }
 }
 
 async function refreshIndex(root: HTMLDialogElement): Promise<void> {
-  const index = await fetchJson<ExperimentIndex>("/api/experiments");
+  const msg = root.querySelector<HTMLElement>("#exp-message")!;
+  let index: ExperimentIndex;
+  try {
+    index = await fetchJson<ExperimentIndex>("/api/experiments");
+  } catch (err) {
+    msg.textContent = err instanceof Error ? err.message : String(err);
+    return;
+  }
   const cfgSelect = root.querySelector<HTMLSelectElement>("#exp-config")!;
   const prevCfg = cfgSelect.value;
   cfgSelect.innerHTML = index.configs
@@ -292,7 +310,16 @@ export async function openExperiments(): Promise<void> {
       }
     };
     root.querySelector<HTMLButtonElement>("#exp-stop")!.onclick = async () => {
-      await fetch("/api/experiments/run", { method: "DELETE" });
+      const msg = root.querySelector<HTMLElement>("#exp-message")!;
+      try {
+        const res = await fetch("/api/experiments/run", { method: "DELETE" });
+        if (!res.ok) {
+          throw new Error((await res.text()) || `HTTP ${res.status}`);
+        }
+        msg.textContent = "Stopped sweep";
+      } catch (err) {
+        msg.textContent = err instanceof Error ? err.message : String(err);
+      }
       await pollStatus(root);
     };
     root.onclose = () => {
@@ -302,7 +329,9 @@ export async function openExperiments(): Promise<void> {
       }
     };
   }
-  dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+  }
   await refreshIndex(dialog);
   await pollStatus(dialog);
   if (dialog.querySelector<HTMLButtonElement>("#exp-stop")!.disabled === false && pollTimer === null) {

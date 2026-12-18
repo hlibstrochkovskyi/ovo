@@ -65,8 +65,25 @@ impl SweepRunner {
 
     fn stop(&mut self) -> Result<(), Error> {
         if let Some(child) = self.child.as_mut() {
-            child.kill().map_err(invalid)?;
-            child.wait().map_err(invalid)?;
+            #[cfg(unix)]
+            {
+                let pgid = format!("-{}", child.id());
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pgid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let _ = Command::new("kill")
+                    .args(["-KILL", &pgid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
             self.child = None;
             self.state = "stopped";
         }
@@ -283,8 +300,24 @@ async fn start_run(
                 .duration_since(UNIX_EPOCH)
                 .map_err(invalid)?
                 .as_secs();
-            let stem = req.config.trim_end_matches(".json");
-            format!("{stem}-{stamp}")
+            let stem: String = req
+                .config
+                .trim_end_matches(".json")
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(48)
+                .collect();
+            let generated = format!("{stem}-{stamp}");
+            if !is_safe_name(&generated) {
+                return Err(invalid("Generated run name is invalid"));
+            }
+            generated
         }
     };
     let out_dir = runs_dir().join(&name);
@@ -296,13 +329,21 @@ async fn start_run(
     }
     std::fs::create_dir_all(&out_dir).map_err(invalid)?;
 
-    let engine = {
+    let engine = if let Ok(explicit) = std::env::var("OVO_ENGINE")
+        && !explicit.is_empty()
+    {
+        PathBuf::from(explicit)
+    } else {
+        let current = std::env::current_exe().map_err(invalid)?;
         let release = root().join("target/release/ovo-server");
-        if release.is_file() {
-            release
-        } else {
-            std::env::current_exe().map_err(invalid)?
-        }
+        let newer_release = release.is_file()
+            && std::fs::metadata(&release)
+                .and_then(|m| m.modified())
+                .ok()
+                >= std::fs::metadata(&current)
+                    .and_then(|m| m.modified())
+                    .ok();
+        if newer_release { release } else { current }
     };
     let python = root().join(".venv/bin/python");
     let mut cmd = Command::new(if python.is_file() {
@@ -311,8 +352,7 @@ async fn start_run(
         PathBuf::from("python3")
     });
     let log = std::fs::File::create(out_dir.join("log.txt")).map_err(invalid)?;
-    let child = cmd
-        .current_dir(root())
+    cmd.current_dir(root())
         .arg("training/experiment.py")
         .arg(&config_path)
         .arg("--out")
@@ -323,9 +363,13 @@ async fn start_run(
         .arg(req.jobs.to_string())
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(invalid)?)
-        .stderr(log)
-        .spawn()
-        .map_err(invalid)?;
+        .stderr(log);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn().map_err(invalid)?;
     guard.name = Some(name.clone());
     guard.config = Some(req.config);
     guard.child = Some(child);

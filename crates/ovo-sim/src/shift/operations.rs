@@ -273,6 +273,29 @@ impl Program {
             }
         }
         let has_staging = policy.stage_waves && !slots.staging_slot_ids.is_empty();
+        let find_staging_slot = |p: &crate::state::PalletRecord| -> Option<SlotId> {
+            let pallet = &w.pallets[p.archetype_idx as usize];
+            slots
+                .staging_slot_ids
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    let i = s.index();
+                    state.occupancy[i] == SlotOccupancy::Empty
+                        && state.can_store(w, s)
+                        && validate_storage_spec(w, s, pallet, p.mass_kg).is_ok()
+                        && lane_sku
+                            .get(&slots.lane_id[i])
+                            .is_none_or(|&sku| sku == p.sku_id)
+                })
+                .max_by(|&a, &b| {
+                    let same = |s: SlotId| lane_sku.get(&slots.lane_id[s.index()]) == Some(&p.sku_id);
+                    same(a)
+                        .cmp(&same(b))
+                        .then(slots.lane_depth[a.index()].cmp(&slots.lane_depth[b.index()]))
+                        .then(cost(b).total_cmp(&cost(a)))
+                })
+        };
         let mut candidates = Vec::new();
         for p in &sim.engine.pallets.records {
             let s = p.holder_slot;
@@ -292,6 +315,7 @@ impl Program {
             let heavy = p.mass_kg >= 0.75 * slots.max_weight_kg[i];
             let (priority, kind) = if has_staging
                 && need > staged.get(&p.sku_id).copied().unwrap_or(0)
+                && find_staging_slot(p).is_some()
             {
                 (4, Move::Stage)
             } else if policy.replenish
@@ -318,27 +342,7 @@ impl Program {
             let pallet = &w.pallets[p.archetype_idx as usize];
             let src = p.holder_slot;
             if *kind == Move::Stage {
-                let target = slots
-                    .staging_slot_ids
-                    .iter()
-                    .copied()
-                    .filter(|&s| {
-                        let i = s.index();
-                        state.occupancy[i] == SlotOccupancy::Empty
-                            && state.can_store(w, s)
-                            && validate_storage_spec(w, s, pallet, p.mass_kg).is_ok()
-                            && lane_sku
-                                .get(&slots.lane_id[i])
-                                .is_none_or(|&sku| sku == p.sku_id)
-                    })
-                    .max_by(|&a, &b| {
-                        let same = |s: SlotId| lane_sku.get(&slots.lane_id[s.index()]) == Some(&p.sku_id);
-                        same(a)
-                            .cmp(&same(b))
-                            .then(slots.lane_depth[a.index()].cmp(&slots.lane_depth[b.index()]))
-                            .then(cost(b).total_cmp(&cost(a)))
-                    });
-                if let Some(target) = target {
+                if let Some(target) = find_staging_slot(p) {
                     return Some((p.id, target, Move::Stage));
                 }
                 continue;

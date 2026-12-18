@@ -833,7 +833,11 @@ fn approach_rack(
     let backing = current_v < -0.01;
     if misaligned && (ahead < 0.5 || (backing && ahead < 1.5)) {
         if skew.abs() > 0.7 {
-            let reverse_pivot = heading.dot(toward) * (pose.position() - pre).dot(toward) > 0.0;
+            let reverse_pivot = if current_v.abs() > 0.05 {
+                current_v < 0.0
+            } else {
+                heading.dot(toward) * (pose.position() - pre).dot(toward) > 0.1
+            };
             let pv = if reverse_pivot { -0.35 } else { 0.35 };
             let ps = if reverse_pivot {
                 skew.signum() * spec.max_steer_rad()

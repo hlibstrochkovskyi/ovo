@@ -120,8 +120,8 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
     let storage_x1 = w - 8.0;
 
     let rack = default_rack_spec(cfg.levels);
-    let cross_w = 5.0f32;
-    let cross_interval = 12u32;
+    let cross_w = 5.0f32.max(cfg.aisle_width_m);
+    let cross_interval = 12u16;
     let block_span = cross_interval as f32 * rack.bay_width_m + cross_w;
     let row_pitch = cfg.aisle_width_m + 2.0 * rack.rack_depth_m + rack.flue_gap_m;
     let mut pillars = Vec::new();
@@ -173,8 +173,8 @@ pub fn mega_warehouse_spec(cfg: &MegaWarehouseConfig) -> LayoutSpec {
         storage_fill: Some(ParametricStorageSpec {
             orientation_deg: 0.0,
             aisle_width_m: cfg.aisle_width_m,
-            cross_aisle_width_m: 5.0,
-            cross_aisle_interval_bays: 12,
+            cross_aisle_width_m: cross_w,
+            cross_aisle_interval_bays: cross_interval,
             aisle_direction: AisleDirectionPolicy::TwoWaySplit,
             rack,
             pillar_clearance_m: 0.30,
