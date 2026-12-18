@@ -16,6 +16,9 @@ pub struct SlotCandidateFeatures {
     pub aisle_congestion: f32,
     pub velocity_match: f32,
     pub weight_margin_ratio: f32,
+    pub velocity_class_code: f32,
+    pub dist_to_gate_m: f32,
+    pub aisle_depth_ratio: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +39,9 @@ pub struct DispatchCandidateFeatures {
     pub priority: f32,
     pub agent_soc: f32,
     pub aisle_congestion: f32,
+    pub task_kind_code: f32,
+    pub source_aisle_congestion: f32,
+    pub pending_pressure: f32,
 }
 
 #[derive(Clone, Copy, Debug)]

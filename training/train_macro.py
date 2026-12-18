@@ -1,5 +1,3 @@
-"""Cross-entropy policy search over complete event-driven warehouse shifts."""
-
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -10,10 +8,12 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from mlp import Mlp
+from mlp import Mlp, cosine_lr
 from ovo_env import ovo
 
 ROOT = Path(__file__).resolve().parents[1]
+SLOT_V2_DIM = 14
+DISPATCH_V2_DIM = 16
 
 
 def reward(m):
@@ -31,20 +31,34 @@ def reward(m):
         - 0.5 * m["late_orders"]
         - m["traffic_wait_s"] / 600.0
         - m["deadlocks_broken"] / 40.0
-        - m["safety_shield_triggers"] / 200.0
+        - 2.0 * float(np.log1p(m["safety_shield_triggers"] / 20.0))
         - 50.0 * m["total_collisions"]
     )
 
 
 class PhysicalMacroEnv:
-    def __init__(self, *, engine, preset="hub", fleets=(20, 60), plan=None, drain_seconds=300, jobs=3, threads=2):
+    def __init__(
+        self,
+        *,
+        engine,
+        preset="hub",
+        fleets=(20, 60),
+        scenarios=None,
+        plan=None,
+        drain_seconds=300,
+        jobs=3,
+        threads=2,
+        fixed_pilot=None,
+        fixed_router=None,
+    ):
         self.engine = Path(engine)
-        self.preset = preset
-        self.fleets = tuple(fleets)
+        self.scenarios = tuple(scenarios) if scenarios else tuple((preset, f) for f in fleets)
         self.plan = plan or json.loads((ROOT / "examples/waves.json").read_text())
         self.drain_seconds = drain_seconds
         self.jobs = jobs
         self.threads = threads
+        self.fixed_pilot = Path(fixed_pilot) if fixed_pilot else None
+        self.fixed_router = Path(fixed_router) if fixed_router else None
 
     def evaluate_json(self, seeds, policies):
         if not seeds:
@@ -58,29 +72,34 @@ class PhysicalMacroEnv:
                 p.write_text(json.dumps(dict(self.plan, seed=int(s))))
                 plan_files[s] = p
             policy_files = []
-            for idx, (disp, slot) in enumerate(policies):
-                df = sf = None
-                if disp is not None:
-                    df = tmp_dir / f"disp-{idx}.json"
-                    df.write_text(disp)
-                if slot is not None:
-                    sf = tmp_dir / f"slot-{idx}.json"
-                    sf.write_text(slot)
-                policy_files.append((df, sf))
+            for idx, item in enumerate(policies):
+                disp = item[0]
+                slot = item[1]
+                rtr = item[2] if len(item) > 2 else None
+                plt = item[3] if len(item) > 3 else None
+                paths = []
+                for tag, content in (("disp", disp), ("slot", slot), ("router", rtr), ("pilot", plt)):
+                    if content is not None:
+                        f = tmp_dir / f"{tag}-{idx}.json"
+                        f.write_text(content)
+                        paths.append(f)
+                    else:
+                        paths.append(None)
+                policy_files.append(tuple(paths))
 
             tasks = [
-                (pi, si, fleet)
+                (pi, si, preset, fleet)
                 for pi in range(len(policies))
-                for si, _ in enumerate(seeds)
-                for fleet in self.fleets
+                for si in range(len(seeds))
+                for preset, fleet in self.scenarios
             ]
 
             def run_one(item):
-                pi, si, fleet = item
-                df, sf = policy_files[pi]
+                pi, si, preset, fleet = item
+                df, sf, rf, pf = policy_files[pi]
                 cmd = [
                     str(self.engine), "run",
-                    "--preset", self.preset,
+                    "--preset", str(preset),
                     "--fleet", str(fleet),
                     "--shift-plan", str(plan_files[seeds[si]]),
                     "--drain-seconds", str(self.drain_seconds),
@@ -89,6 +108,12 @@ class PhysicalMacroEnv:
                     cmd.extend(["--dispatcher-model", str(df)])
                 if sf is not None:
                     cmd.extend(["--slotter-model", str(sf)])
+                router_path = rf or self.fixed_router
+                if router_path is not None:
+                    cmd.extend(["--router-model", str(router_path)])
+                pilot_path = pf or self.fixed_pilot
+                if pilot_path is not None:
+                    cmd.extend(["--pilot-model", str(pilot_path)])
                 proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
                 if proc.returncode:
                     raise RuntimeError((proc.stderr or proc.stdout)[:800])
@@ -130,16 +155,56 @@ def initial_network(weights):
     return net
 
 
+def initial_v2_network(in_dim, hidden, residual_scale, seed):
+    sizes = [in_dim, 1] if hidden <= 0 else [in_dim, hidden, 1]
+    net = Mlp(
+        sizes,
+        seed=seed,
+        linear_output=False,
+        activation="silu",
+        layer_norm=(hidden > 0),
+        residual_scale=residual_scale,
+        orthogonal=(hidden > 0),
+    )
+    net.zero_output()
+    return net
+
+
 def parameters(nets):
-    return [p for net in nets for p in (net.weights[0], net.biases[0], net.weights[1])]
+    out = []
+    for net in nets:
+        if net is None:
+            continue
+        if net.layer_norm or net.residual_scale is not None:
+            out.extend(net.params)
+        else:
+            out.extend((net.weights[0], net.biases[0], net.weights[1]))
+    return out
 
 
-def export_pair(nets, vector, version):
+def pack_params(nets):
+    return np.concatenate([p.ravel() for p in parameters(nets)])
+
+
+def unpack_and_export(nets, roles, vector, version, fixed_models):
     offset = 0
     for p in parameters(nets):
-        p[:] = vector[offset:offset + p.size].reshape(p.shape)
+        p[:] = vector[offset : offset + p.size].reshape(p.shape)
         offset += p.size
-    return tuple(net.export(role, version) for net, role in zip(nets, ["dispatcher", "slotter"]))
+    exported = []
+    for net, role, fixed in zip(nets, roles, fixed_models):
+        if net is not None:
+            exported.append(net.export(role, version))
+        else:
+            exported.append(fixed)
+    return tuple(exported)
+
+
+def centered_ranks(values):
+    order = np.argsort(values, kind="stable")
+    ranks = np.empty(len(values), dtype=np.float64)
+    ranks[order] = np.arange(len(values), dtype=np.float64)
+    return ranks / max(1, len(values) - 1) - 0.5
 
 
 def write(path, data):
@@ -148,55 +213,179 @@ def write(path, data):
     tmp.replace(path)
 
 
-def train(out, *, rounds, seed, env, population=16, episodes=4, validation_count=8, test_count=16):
+def _draw_seeds(rng, count, exclude):
+    out = []
+    seen = set(exclude)
+    while len(out) < count:
+        s = int(rng.integers(100, 2**31))
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def train(
+    out,
+    *,
+    rounds,
+    seed,
+    env,
+    population=16,
+    episodes=4,
+    validation_count=8,
+    test_count=16,
+    algorithm="cem",
+    mode="v1",
+    role="both",
+    hidden=16,
+    sigma_init=0.13,
+    sigma_min=0.025,
+    lr=0.04,
+    weight_decay=1e-4,
+    init_dispatcher=None,
+    init_slotter=None,
+    exclude_seeds=(7, 13),
+):
     if min(rounds, episodes, validation_count, test_count) < 1 or population < 4:
         raise ValueError("use positive round, episode, validation, and test counts and at least four candidates")
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
-    nets = [initial_network([-0.25, -1, -0.25, 3.5, 2, 0, -0.12]),
-            initial_network([-0.6, -1, -0.25, -0.15, 0.1, 0])]
-    center = np.concatenate([p.ravel() for p in parameters(nets)])
-    sigma = np.full(center.shape, 0.13)
+
+    roles = ["dispatcher", "slotter"]
+    fixed_disp = json.loads(Path(init_dispatcher).read_text()) if init_dispatcher else None
+    fixed_slot = json.loads(Path(init_slotter).read_text()) if init_slotter else None
+
+    if mode == "v2":
+        disp_net = (
+            Mlp.from_export(fixed_disp)
+            if fixed_disp is not None
+            else initial_v2_network(DISPATCH_V2_DIM, hidden, 25.0, seed + 11)
+        )
+        slot_net = (
+            Mlp.from_export(fixed_slot)
+            if fixed_slot is not None
+            else initial_v2_network(SLOT_V2_DIM, hidden, 20.0, seed + 29)
+        )
+    else:
+        disp_net = (
+            Mlp.from_export(fixed_disp)
+            if fixed_disp is not None
+            else initial_network([-0.25, -1, -0.25, 3.5, 2, 0, -0.12])
+        )
+        slot_net = (
+            Mlp.from_export(fixed_slot)
+            if fixed_slot is not None
+            else initial_network([-0.6, -1, -0.25, -0.15, 0.1, 0])
+        )
+
+    active_nets = [
+        disp_net if role in ("both", "dispatcher") else None,
+        slot_net if role in ("both", "slotter") else None,
+    ]
+    fixed_models = [
+        None if role in ("both", "dispatcher") else fixed_disp,
+        None if role in ("both", "slotter") else fixed_slot,
+    ]
+
+    center = pack_params(active_nets)
+    sigma = np.full(center.shape, sigma_init, dtype=np.float64)
     holdout = validation_count + test_count
-    draws = rng.choice(2**32, size=rounds * episodes + holdout, replace=False).tolist()
+    draws = _draw_seeds(rng, rounds * episodes + holdout, exclude_seeds)
     n = len(draws)
-    validation, test = draws[n - holdout:n - test_count], draws[n - test_count:]
-    report = {"kind": "macro", "seed": seed, "validation_seeds": validation, "history": [],
-              "baseline": evaluate(env, validation, [(None, None)])[0]}
-    best = -np.inf
+    validation, test = draws[n - holdout : n - test_count], draws[n - test_count :]
+    report = {
+        "kind": "macro",
+        "algorithm": algorithm,
+        "mode": mode,
+        "role": role,
+        "seed": seed,
+        "validation_seeds": validation,
+        "history": [],
+        "baseline": evaluate(env, validation, [(None, None)])[0],
+    }
+    best_pair = unpack_and_export(active_nets, roles, center, 0, fixed_models)
+    best_val = evaluate(env, validation, [best_pair])[0]
+    best = best_val["reward"]
+    winner = best_pair
+    report["best"] = 0
+    report["initial"] = best_val
+    print(f"baseline val {report['baseline']['reward']:.2f} | init val {best:.2f}", flush=True)
+
+    adam_m = np.zeros_like(center)
+    adam_v = np.zeros_like(center)
+
     for version in range(1, rounds + 1):
-        seeds = draws[(version - 1) * episodes:version * episodes]
-        candidates = rng.normal(center, sigma, size=(population, len(center)))
-        candidates[0] = center
-        pairs = [export_pair(nets, x, version) for x in candidates]
-        scores = evaluate(env, seeds, pairs)
-        ranking = np.argsort([-s["reward"] for s in scores], kind="stable")
-        elite = candidates[ranking[:population // 4]]
-        center = 0.25 * center + 0.75 * elite.mean(axis=0)
-        sigma = np.maximum(0.025, 0.6 * sigma + 0.4 * elite.std(axis=0))
-        pair = pairs[ranking[0]]
-        measured = evaluate(env, validation, [pair])[0]
+        seeds = draws[(version - 1) * episodes : version * episodes]
+        if algorithm == "es":
+            cur_sigma = cosine_lr(sigma_init, version - 1, rounds, min_ratio=max(0.1, sigma_min / max(sigma_init, 1e-6)))
+            cur_lr = cosine_lr(lr, version - 1, rounds, min_ratio=0.15)
+            pairs_n = max(2, population // 2)
+            eps = rng.standard_normal((pairs_n, len(center)))
+            candidates = np.vstack([center[None, :], center + cur_sigma * eps, center - cur_sigma * eps])
+            exported = [unpack_and_export(active_nets, roles, x, version, fixed_models) for x in candidates]
+            scores = evaluate(env, seeds, exported)
+            pert_rewards = np.asarray([s["reward"] for s in scores[1:]], dtype=np.float64)
+            shaped = centered_ranks(pert_rewards)
+            plus_r = shaped[:pairs_n]
+            minus_r = shaped[pairs_n:]
+            grad = ((plus_r - minus_r)[:, None] * eps).mean(axis=0) / (2.0 * cur_sigma)
+            adam_m = 0.9 * adam_m + 0.1 * grad
+            adam_v = 0.999 * adam_v + 0.001 * (grad * grad)
+            m_hat = adam_m / (1.0 - 0.9**version)
+            v_hat = adam_v / (1.0 - 0.999**version)
+            center = center * (1.0 - cur_lr * weight_decay) + cur_lr * m_hat / (np.sqrt(v_hat) + 1e-8)
+            updated_pair = unpack_and_export(active_nets, roles, center, version, fixed_models)
+            best_train_idx = int(np.argmax([s["reward"] for s in scores]))
+            probe = [updated_pair] if best_train_idx == 0 else [updated_pair, exported[best_train_idx]]
+            val_scores = evaluate(env, validation, probe)
+            pick = int(np.argmax([s["reward"] for s in val_scores]))
+            pair = probe[pick]
+            measured = val_scores[pick]
+            train_best_reward = scores[best_train_idx]["reward"]
+        else:
+            candidates = rng.normal(center, sigma, size=(population, len(center)))
+            candidates[0] = center
+            exported = [unpack_and_export(active_nets, roles, x, version, fixed_models) for x in candidates]
+            scores = evaluate(env, seeds, exported)
+            ranking = np.argsort([-s["reward"] for s in scores], kind="stable")
+            elite = candidates[ranking[: max(2, population // 4)]]
+            center = 0.25 * center + 0.75 * elite.mean(axis=0)
+            sigma = np.maximum(sigma_min, 0.6 * sigma + 0.4 * elite.std(axis=0))
+            pair = exported[ranking[0]]
+            measured = evaluate(env, validation, [pair])[0]
+            train_best_reward = scores[ranking[0]]["reward"]
+
         if measured["reward"] > best:
             best, winner = measured["reward"], pair
             report["best"] = version
         for model in pair:
-            write(out / f"{model['name']}_v{version}.json", model)
-        report["history"].append({"version": version, "train_seeds": seeds,
-                                  "train_reward": scores[ranking[0]]["reward"], **measured})
+            if model is not None:
+                write(out / f"{model['name']}_v{version}.json", model)
+        report["history"].append({
+            "version": version,
+            "train_seeds": seeds,
+            "train_reward": train_best_reward,
+            **measured,
+        })
         write(out / "progress.json", report)
-        print(f"v{version} validation reward {measured['reward']:.2f}", flush=True)
+        print(
+            f"v{version} train={train_best_reward:.2f} val={measured['reward']:.2f} best={best:.2f} (v{report['best']})",
+            flush=True,
+        )
+
     for model in winner:
-        write(out / (model["name"] + ".json"), model)
+        if model is not None:
+            write(out / (model["name"] + ".json"), model)
     d, s = winner
     report["test_seeds"] = test
-    report["test"] = dict(zip(["baseline", "dispatcher", "slotter", "both"],
-                              evaluate(env, test, [(None, None), (d, None), (None, s), winner])))
+    eval_list = [(None, None), (d, None), (None, s), winner]
+    report["test"] = dict(zip(["baseline", "dispatcher", "slotter", "both"], evaluate(env, test, eval_list)))
     write(out / "progress.json", report)
     return report
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Evolutionary policy search for warehouse macro policies.")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--layout", type=Path, help="Warehouse JSON including fleet")
     parser.add_argument("--seed", type=int, default=42)
@@ -206,9 +395,20 @@ if __name__ == "__main__":
     parser.add_argument("--hours", type=float, default=0.5)
     parser.add_argument("--fleet", type=int, default=20)
     parser.add_argument("--rate", type=float, default=720)
+    parser.add_argument("--algorithm", choices=("cem", "es"), default="es")
+    parser.add_argument("--mode", choices=("v1", "v2"), default="v2")
+    parser.add_argument("--role", choices=("both", "dispatcher", "slotter"), default="both")
+    parser.add_argument("--hidden", type=int, default=16)
+    parser.add_argument("--sigma", type=float, default=0.08)
+    parser.add_argument("--sigma-min", type=float, default=0.02)
+    parser.add_argument("--lr", type=float, default=0.03)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--init-dispatcher", type=Path, default=None)
+    parser.add_argument("--init-slotter", type=Path, default=None)
     parser.add_argument("--physical", action="store_true")
     parser.add_argument("--preset", default="hub")
     parser.add_argument("--fleets", type=int, nargs="+", default=[20, 60])
+    parser.add_argument("--scenarios", nargs="+", default=None, help="preset:fleet pairs, e.g. hub:20 hub:40 hub:60")
     parser.add_argument("--plan", type=Path, default=ROOT / "examples/waves.json")
     parser.add_argument("--drain-seconds", type=int, default=300)
     parser.add_argument("--jobs", type=int, default=3)
@@ -217,19 +417,27 @@ if __name__ == "__main__":
     parser.add_argument("--val-seeds", type=int, default=8)
     parser.add_argument("--test-seeds", type=int, default=16)
     args = parser.parse_args()
+    scenarios = None
+    if args.scenarios:
+        scenarios = [(s.split(":")[0], int(s.split(":")[1])) for s in args.scenarios]
     if args.physical:
         env = PhysicalMacroEnv(
             engine=args.engine,
             preset=args.preset,
             fleets=args.fleets,
+            scenarios=scenarios,
             plan=json.loads(args.plan.read_text()),
             drain_seconds=args.drain_seconds,
             jobs=args.jobs,
             threads=args.threads,
         )
     else:
-        env = ovo.PyVecMacroEnv(args.hours, args.fleet, args.rate,
-                                layout_json=args.layout.read_text() if args.layout else None)
+        env = ovo.PyVecMacroEnv(
+            args.hours,
+            args.fleet,
+            args.rate,
+            layout_json=args.layout.read_text() if args.layout else None,
+        )
     train(
         args.out,
         env=env,
@@ -239,4 +447,14 @@ if __name__ == "__main__":
         episodes=args.episodes,
         validation_count=args.val_seeds,
         test_count=args.test_seeds,
+        algorithm=args.algorithm,
+        mode=args.mode,
+        role=args.role,
+        hidden=args.hidden,
+        sigma_init=args.sigma,
+        sigma_min=args.sigma_min,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        init_dispatcher=args.init_dispatcher,
+        init_slotter=args.init_slotter,
     )

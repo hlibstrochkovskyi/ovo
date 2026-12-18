@@ -32,6 +32,33 @@ class MacroTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evaluate(env, [2], [pair[::-1]])
 
+    def test_es_v2_residual_training_and_validation(self):
+        env = ovo.PyVecMacroEnv(hours=0.05)
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            report = train(
+                out,
+                env=env,
+                seed=5,
+                rounds=2,
+                population=4,
+                episodes=1,
+                validation_count=2,
+                test_count=2,
+                algorithm="es",
+                mode="v2",
+                hidden=8,
+            )
+            self.assertEqual(report["algorithm"], "es")
+            self.assertEqual(report["mode"], "v2")
+            disp = json.loads((out / "dispatcher.json").read_text())
+            slot = json.loads((out / "slotter.json").read_text())
+            self.assertEqual(disp["layers"][0]["in_dim"], 16)
+            self.assertEqual(slot["layers"][0]["in_dim"], 14)
+            self.assertIsNotNone(disp["residual_scale"])
+            self.assertIsNotNone(slot["residual_scale"])
+            self.assertEqual(evaluate(env, report["test_seeds"], [(disp, slot)])[0], report["test"]["both"])
+
     def test_physical_reward_and_env(self):
         engine = ROOT / "target/release/ovo-server"
         if not engine.is_file():

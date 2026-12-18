@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 
 pub const MICRO_OBS_DIM: usize = 52;
 pub const SLOT_FEAT_DIM: usize = 6;
+pub const SLOT_FEAT_V2_DIM: usize = 14;
 pub const DISPATCH_FEAT_DIM: usize = 7;
+pub const DISPATCH_FEAT_V2_DIM: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -232,6 +234,22 @@ impl MlpModel {
             return Err("model dimensions do not match inference target");
         }
         Ok(())
+    }
+
+    pub fn check_slotter_shape(&self) -> Result<(), &'static str> {
+        let dim = self.input_dim();
+        if dim != SLOT_FEAT_DIM && dim != SLOT_FEAT_V2_DIM {
+            return Err("model dimensions do not match slotter target");
+        }
+        self.check_shape(dim, 1, 128)
+    }
+
+    pub fn check_dispatcher_shape(&self) -> Result<(), &'static str> {
+        let dim = self.input_dim();
+        if dim != DISPATCH_FEAT_DIM && dim != DISPATCH_FEAT_V2_DIM {
+            return Err("model dimensions do not match dispatcher target");
+        }
+        self.check_shape(dim, 1, 128)
     }
 
     pub fn forward_stack<const MAX_W: usize>(
@@ -536,6 +554,21 @@ impl MotionPilot for NeuralPilot {
     }
 }
 
+fn min_max<T>(items: &[T], mut f: impl FnMut(&T) -> f32) -> (f32, f32) {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for item in items {
+        let v = f(item);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if !lo.is_finite() {
+        (0.0, 0.0)
+    } else {
+        (lo, hi)
+    }
+}
+
 pub struct NeuralSlotter {
     pub scorer: MlpModel,
 }
@@ -549,26 +582,58 @@ impl Slotter for NeuralSlotter {
         &self,
         _world: &CompiledWorld,
         _sku_id: u32,
-        _velocity: VelocityClass,
+        velocity: VelocityClass,
         _mass_kg: f32,
         candidates: &[SlotCandidateFeatures],
     ) -> Option<SlotDecision> {
         if candidates.is_empty() {
             return None;
         }
+        let use_v2 = self.scorer.input_dim() == SLOT_FEAT_V2_DIM;
+        let (min_src, max_src) = min_max(candidates, |c| c.dist_from_source_m);
+        let (min_out, max_out) = min_max(candidates, |c| c.dist_to_outbound_m);
+        let (min_lvl, max_lvl) = min_max(candidates, |c| c.level_height_m);
+        let (min_cong, max_cong) = min_max(candidates, |c| c.aisle_congestion);
+        let (min_gate, max_gate) = min_max(candidates, |c| c.dist_to_gate_m);
+
         let mut scored: smallvec::SmallVec<[(f32, usize); 64]> = smallvec::SmallVec::new();
         for (i, c) in candidates.iter().enumerate() {
-            let feat = [
-                c.dist_from_source_m / 100.0,
-                c.dist_to_outbound_m / 100.0,
-                c.level_height_m / 8.0,
-                c.aisle_congestion,
-                c.velocity_match,
-                c.weight_margin_ratio,
-            ];
             let mut out = [0.0f32; 1];
-            self.scorer.forward_stack::<128>(&feat, &mut out).ok()?;
-            scored.push((out[0], i));
+            if use_v2 {
+                let feat = [
+                    c.dist_from_source_m / 100.0,
+                    c.dist_to_outbound_m / 100.0,
+                    c.level_height_m / 8.0,
+                    c.aisle_congestion,
+                    c.velocity_match,
+                    c.weight_margin_ratio,
+                    c.velocity_class_code,
+                    c.dist_to_gate_m / 30.0,
+                    c.aisle_depth_ratio,
+                    (c.dist_from_source_m - min_src) / (max_src - min_src + 1.0),
+                    (c.dist_to_outbound_m - min_out) / (max_out - min_out + 1.0),
+                    (c.level_height_m - min_lvl) / (max_lvl - min_lvl + 0.5),
+                    (c.aisle_congestion - min_cong) / (max_cong - min_cong + 0.1),
+                    (c.dist_to_gate_m - min_gate) / (max_gate - min_gate + 1.0),
+                ];
+                self.scorer.forward_stack::<128>(&feat, &mut out).ok()?;
+            } else {
+                let feat = [
+                    c.dist_from_source_m / 100.0,
+                    c.dist_to_outbound_m / 100.0,
+                    c.level_height_m / 8.0,
+                    c.aisle_congestion,
+                    c.velocity_match,
+                    c.weight_margin_ratio,
+                ];
+                self.scorer.forward_stack::<128>(&feat, &mut out).ok()?;
+            }
+            let score = if let Some(scale) = self.scorer.residual_scale {
+                crate::wms::heuristic_slot_score(velocity, c) + scale * out[0]
+            } else {
+                out[0]
+            };
+            scored.push((score, i));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -635,26 +700,77 @@ impl Dispatcher for NeuralDispatcher {
             };
         }
 
+        let use_v2 = self.scorer.input_dim() == DISPATCH_FEAT_V2_DIM;
+        let has_tasks = candidates.iter().any(|c| !c.is_charger);
+        let task_mm = |f: fn(&DispatchCandidateFeatures) -> f32| -> (f32, f32) {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for c in candidates {
+                if has_tasks && c.is_charger {
+                    continue;
+                }
+                let v = f(c);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            if !lo.is_finite() { (0.0, 0.0) } else { (lo, hi) }
+        };
+        let (min_d, max_d) = task_mm(|c| c.dist_to_start_m);
+        let (min_len, max_len) = task_mm(|c| c.task_length_m);
+        let (min_urg, max_urg) = task_mm(|c| c.urgency);
+        let (min_tc, max_tc) = task_mm(|c| c.aisle_congestion);
+        let (min_sc, max_sc) = task_mm(|c| c.source_aisle_congestion);
+        let batch_size = (candidates.len() as f32 / 16.0).clamp(0.0, 2.0);
+
         let mut scored: smallvec::SmallVec<[(f32, usize); 64]> = smallvec::SmallVec::new();
         for (i, c) in candidates.iter().enumerate() {
-            let feat = [
-                if c.is_charger { 1.0 } else { 0.0 },
-                c.dist_to_start_m / 100.0,
-                c.task_length_m / 100.0,
-                c.urgency / 10.0,
-                c.priority / 10.0,
-                c.agent_soc,
-                c.aisle_congestion,
-            ];
             let mut out = [0.0f32; 1];
-            if self.scorer.forward_stack::<128>(&feat, &mut out).is_err() {
+            let ok = if use_v2 {
+                let feat = [
+                    if c.is_charger { 1.0 } else { 0.0 },
+                    c.dist_to_start_m / 100.0,
+                    c.task_length_m / 100.0,
+                    c.urgency / 10.0,
+                    c.priority / 10.0,
+                    c.agent_soc,
+                    c.aisle_congestion,
+                    c.task_kind_code,
+                    c.source_aisle_congestion,
+                    c.pending_pressure,
+                    batch_size,
+                    ((c.dist_to_start_m - min_d) / (max_d - min_d + 1.0)).clamp(0.0, 1.5),
+                    ((c.task_length_m - min_len) / (max_len - min_len + 1.0)).clamp(0.0, 1.5),
+                    ((c.urgency - min_urg) / (max_urg - min_urg + 0.1)).clamp(0.0, 1.5),
+                    ((c.aisle_congestion - min_tc) / (max_tc - min_tc + 0.1)).clamp(0.0, 1.5),
+                    ((c.source_aisle_congestion - min_sc) / (max_sc - min_sc + 0.1))
+                        .clamp(0.0, 1.5),
+                ];
+                self.scorer.forward_stack::<128>(&feat, &mut out).is_ok()
+            } else {
+                let feat = [
+                    if c.is_charger { 1.0 } else { 0.0 },
+                    c.dist_to_start_m / 100.0,
+                    c.task_length_m / 100.0,
+                    c.urgency / 10.0,
+                    c.priority / 10.0,
+                    c.agent_soc,
+                    c.aisle_congestion,
+                ];
+                self.scorer.forward_stack::<128>(&feat, &mut out).is_ok()
+            };
+            if !ok {
                 return DispatchDecision {
                     action: DispatchAction::Hold,
                     top_candidates: [CandidateScore::default(); 3],
                     candidate_count: 0,
                 };
             }
-            scored.push((out[0], i));
+            let score = if let Some(scale) = self.scorer.residual_scale {
+                crate::wms::heuristic_dispatch_score(wms, soc, c) + scale * out[0]
+            } else {
+                out[0]
+            };
+            scored.push((score, i));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -705,5 +821,74 @@ mod tests {
             raw["residual_scale"] = serde_json::json!(bad);
             assert!(MlpModel::from_bytes(&serde_json::to_vec(&raw).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn v2_residual_slotter_and_dispatcher_match_heuristics_at_zero() {
+        let mut sm = MlpModel::new(
+            "slot_v2",
+            1,
+            vec![
+                DenseLayer::zeros(SLOT_FEAT_V2_DIM, 16, Activation::Silu),
+                DenseLayer::zeros(16, 1, Activation::Tanh),
+            ],
+        )
+        .unwrap();
+        sm.residual_scale = Some(25.0);
+        assert!(sm.check_slotter_shape().is_ok());
+
+        let mut dm = MlpModel::new(
+            "disp_v2",
+            1,
+            vec![
+                DenseLayer::zeros(DISPATCH_FEAT_V2_DIM, 16, Activation::Silu),
+                DenseLayer::zeros(16, 1, Activation::Tanh),
+            ],
+        )
+        .unwrap();
+        dm.residual_scale = Some(40.0);
+        assert!(dm.check_dispatcher_shape().is_ok());
+
+        let world = ovo_schema::compiler::compile_layout(
+            &ovo_schema::generator::mega_warehouse_spec(&ovo_schema::generator::MegaWarehouseConfig {
+                forklift_count: 2,
+                ..ovo_schema::generator::MegaWarehouseConfig::hub()
+            }),
+        )
+        .unwrap();
+        let cands = [
+            SlotCandidateFeatures {
+                slot_id: ovo_schema::ids::SlotId(0),
+                dist_from_source_m: 12.0,
+                dist_to_outbound_m: 20.0,
+                level_height_m: 0.0,
+                aisle_congestion: 0.1,
+                velocity_match: 1.0,
+                weight_margin_ratio: 0.5,
+                velocity_class_code: 1.0,
+                dist_to_gate_m: 4.0,
+                aisle_depth_ratio: 0.2,
+            },
+            SlotCandidateFeatures {
+                slot_id: ovo_schema::ids::SlotId(1),
+                dist_from_source_m: 35.0,
+                dist_to_outbound_m: 50.0,
+                level_height_m: 4.0,
+                aisle_congestion: 0.8,
+                velocity_match: 0.0,
+                weight_margin_ratio: 0.5,
+                velocity_class_code: 1.0,
+                dist_to_gate_m: 18.0,
+                aisle_depth_ratio: 0.9,
+            },
+        ];
+        let h_dec = crate::wms::AbcCongestionSlotter
+            .select_slot(&world, 1, VelocityClass::A, 400.0, &cands)
+            .unwrap();
+        let n_dec = NeuralSlotter { scorer: sm }
+            .select_slot(&world, 1, VelocityClass::A, 400.0, &cands)
+            .unwrap();
+        assert_eq!(h_dec.chosen_slot, n_dec.chosen_slot);
+        assert!((h_dec.top_candidates[0].score - n_dec.top_candidates[0].score).abs() < 1e-4);
     }
 }

@@ -301,6 +301,19 @@ impl SlotFreeIndex {
                     } else {
                         0.0
                     };
+                    let (dist_to_gate_m, aisle_depth_ratio) =
+                        if aisle.is_valid() && aisle.index() < world.topology.aisles.len() {
+                            let a = &world.topology.aisles[aisle.index()];
+                            let d = sp.distance(a.start_pos).min(sp.distance(a.end_pos));
+                            (d, (d / (0.5 * a.length_m).max(1.0)).clamp(0.0, 1.0))
+                        } else {
+                            (0.0, 0.0)
+                        };
+                    let velocity_class_code = match velocity {
+                        VelocityClass::A => 1.0,
+                        VelocityClass::B => 0.5,
+                        VelocityClass::C => 0.0,
+                    };
                     out.push(SlotCandidateFeatures {
                         slot_id: sid,
                         dist_from_source_m: sp.distance(source_pos),
@@ -311,6 +324,9 @@ impl SlotFreeIndex {
                         weight_margin_ratio: ((world.slots.max_weight_kg[si] - mass_kg)
                             / world.slots.max_weight_kg[si].max(1.0))
                         .clamp(0.0, 1.0),
+                        velocity_class_code,
+                        dist_to_gate_m,
+                        aisle_depth_ratio,
                     });
                     taken += 1;
                 }
@@ -924,6 +940,7 @@ impl WmsState {
     ) {
         out.clear();
 
+        let pending_pressure = (self.pending_task_ids.len() as f32 / 32.0).clamp(0.0, 2.0);
         if soc <= self.opportunity_charge_soc {
             let mut best_ch: Option<(f32, ChargerId)> = None;
             for ch in &world.chargers {
@@ -957,6 +974,9 @@ impl WmsState {
                     },
                     agent_soc: soc,
                     aisle_congestion: 0.0,
+                    task_kind_code: -1.0,
+                    source_aisle_congestion: 0.0,
+                    pending_pressure,
                 });
             }
         }
@@ -994,6 +1014,17 @@ impl WmsState {
             } else {
                 0.0
             };
+            let src_aisle = world.slots.aisle_id[t.source_slot.index()];
+            let src_cong = if src_aisle.is_valid() && src_aisle.index() < aisle_congestion.len() {
+                aisle_congestion[src_aisle.index()]
+            } else {
+                0.0
+            };
+            let task_kind_code = match t.kind {
+                TaskKind::Putaway => 0.0,
+                TaskKind::Retrieve => 1.0,
+                _ => 0.5,
+            };
             let rem = t.deadline_tick.saturating_sub(tick) as f32;
             let urgency = (1000.0 / (rem + 100.0)).min(10.0);
             out.push(DispatchCandidateFeatures {
@@ -1006,6 +1037,9 @@ impl WmsState {
                 priority: t.priority as f32,
                 agent_soc: soc,
                 aisle_congestion: cong,
+                task_kind_code,
+                source_aisle_congestion: src_cong,
+                pending_pressure,
             });
         }
     }
@@ -1353,6 +1387,39 @@ impl WmsState {
     }
 }
 
+pub fn heuristic_slot_score(velocity: VelocityClass, c: &SlotCandidateFeatures) -> f32 {
+    let w_out = match velocity {
+        VelocityClass::A => 1.8,
+        VelocityClass::B => 1.0,
+        VelocityClass::C => 0.4,
+    };
+    let w_height = match velocity {
+        VelocityClass::A => 6.0,
+        VelocityClass::B => 2.5,
+        VelocityClass::C => 0.5,
+    };
+    -(0.6 * c.dist_from_source_m
+        + w_out * c.dist_to_outbound_m
+        + w_height * c.level_height_m
+        + 15.0 * c.aisle_congestion
+        - 10.0 * c.velocity_match)
+}
+
+pub fn heuristic_dispatch_score(wms: &WmsState, soc: f32, c: &DispatchCandidateFeatures) -> f32 {
+    if c.is_charger {
+        if soc <= wms.mandatory_charge_soc {
+            10_000.0 - c.dist_to_start_m
+        } else {
+            15.0 * (1.0 - soc) - 0.5 * c.dist_to_start_m
+        }
+    } else {
+        20.0 * c.priority + 35.0 * c.urgency
+            - 1.0 * c.dist_to_start_m
+            - 0.25 * c.task_length_m
+            - 12.0 * c.aisle_congestion
+    }
+}
+
 pub struct AbcCongestionSlotter;
 
 impl Slotter for AbcCongestionSlotter {
@@ -1371,25 +1438,9 @@ impl Slotter for AbcCongestionSlotter {
         if candidates.is_empty() {
             return None;
         }
-        let w_out = match velocity {
-            VelocityClass::A => 1.8,
-            VelocityClass::B => 1.0,
-            VelocityClass::C => 0.4,
-        };
-        let w_height = match velocity {
-            VelocityClass::A => 6.0,
-            VelocityClass::B => 2.5,
-            VelocityClass::C => 0.5,
-        };
-
         let mut scored: smallvec::SmallVec<[(f32, usize); 64]> = smallvec::SmallVec::new();
         for (i, c) in candidates.iter().enumerate() {
-            let cost = 0.6 * c.dist_from_source_m
-                + w_out * c.dist_to_outbound_m
-                + w_height * c.level_height_m
-                + 15.0 * c.aisle_congestion
-                - 10.0 * c.velocity_match;
-            scored.push((-cost, i));
+            scored.push((heuristic_slot_score(velocity, c), i));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -1439,19 +1490,7 @@ impl Dispatcher for HeuristicDispatcher {
 
         let mut scored: smallvec::SmallVec<[(f32, usize); 64]> = smallvec::SmallVec::new();
         for (i, c) in candidates.iter().enumerate() {
-            let score = if c.is_charger {
-                if soc <= wms.mandatory_charge_soc {
-                    10_000.0 - c.dist_to_start_m
-                } else {
-                    15.0 * (1.0 - soc) - 0.5 * c.dist_to_start_m
-                }
-            } else {
-                20.0 * c.priority + 35.0 * c.urgency
-                    - 1.0 * c.dist_to_start_m
-                    - 0.25 * c.task_length_m
-                    - 12.0 * c.aisle_congestion
-            };
-            scored.push((score, i));
+            scored.push((heuristic_dispatch_score(wms, soc, c), i));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 

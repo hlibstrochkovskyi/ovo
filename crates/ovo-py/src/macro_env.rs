@@ -1,6 +1,6 @@
 use super::*;
 use ovo_schema::world::CompiledWorld;
-use ovo_sim::nn::{DISPATCH_FEAT_DIM, NeuralDispatcher, NeuralSlotter, SLOT_FEAT_DIM};
+use ovo_sim::nn::{NeuralDispatcher, NeuralSlotter};
 use ovo_sim::traits::{Dispatcher, Slotter};
 use rayon::prelude::*;
 
@@ -13,13 +13,14 @@ pub struct PyVecMacroEnv {
     skus: u32,
 }
 
-fn scorer(json: Option<String>, features: usize) -> PyResult<Option<MlpModel>> {
+fn scorer(
+    json: Option<String>,
+    check: fn(&MlpModel) -> Result<(), &'static str>,
+) -> PyResult<Option<MlpModel>> {
     json.map(|s| {
         let model =
             MlpModel::from_bytes(s.as_bytes()).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        model
-            .check_shape(features, 1, 128)
-            .map_err(PyValueError::new_err)?;
+        check(&model).map_err(PyValueError::new_err)?;
         Ok(model)
     })
     .transpose()
@@ -89,11 +90,12 @@ impl PyVecMacroEnv {
         let pairs = policies
             .into_iter()
             .map(|(d, s)| {
-                let dispatcher: Box<dyn Dispatcher> = match scorer(d, DISPATCH_FEAT_DIM)? {
-                    Some(scorer) => Box::new(NeuralDispatcher { scorer }),
-                    None => Box::new(HeuristicDispatcher),
-                };
-                let slotter: Box<dyn Slotter> = match scorer(s, SLOT_FEAT_DIM)? {
+                let dispatcher: Box<dyn Dispatcher> =
+                    match scorer(d, MlpModel::check_dispatcher_shape)? {
+                        Some(scorer) => Box::new(NeuralDispatcher { scorer }),
+                        None => Box::new(HeuristicDispatcher),
+                    };
+                let slotter: Box<dyn Slotter> = match scorer(s, MlpModel::check_slotter_shape)? {
                     Some(scorer) => Box::new(NeuralSlotter { scorer }),
                     None => Box::new(AbcCongestionSlotter),
                 };

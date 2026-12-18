@@ -14,8 +14,7 @@ use ovo_sim::collision::{SimView, cast_virtual_lidar};
 use ovo_sim::engine::SimConfig;
 use ovo_sim::kpi::KpiSnapshot;
 use ovo_sim::nn::{
-    DISPATCH_FEAT_DIM, MICRO_OBS_DIM, MlpModel, NeuralDispatcher, NeuralPilot, NeuralSlotter,
-    SLOT_FEAT_DIM,
+    MICRO_OBS_DIM, MlpModel, NeuralDispatcher, NeuralPilot, NeuralSlotter,
 };
 use ovo_sim::pilot::DeterministicPilot;
 use ovo_sim::replay::{PackedForkliftFrame, ReplayRecorder};
@@ -155,8 +154,8 @@ impl Input {
             )
             .map(|_| ()),
             Self::SwapPilotNeural { model } => model.check_shape(MICRO_OBS_DIM, 2, 256),
-            Self::SwapSlotterNeural { model } => model.check_shape(SLOT_FEAT_DIM, 1, 128),
-            Self::SwapDispatcherNeural { model } => model.check_shape(DISPATCH_FEAT_DIM, 1, 128),
+            Self::SwapSlotterNeural { model } => model.check_slotter_shape(),
+            Self::SwapDispatcherNeural { model } => model.check_dispatcher_shape(),
             _ => Ok(()),
         }
     }
