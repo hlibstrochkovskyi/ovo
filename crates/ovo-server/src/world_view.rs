@@ -210,17 +210,20 @@ impl WorldView {
                 .iter()
                 .map(|p| pose(&p.spec_id, "parking", p.pose))
                 .collect(),
-            lanes: world
-                .topology
-                .edges
-                .iter()
-                .filter(|e| e.from.index() < e.to.index())
-                .map(|e| {
-                    let a = nodes[e.from.index()].pos;
-                    let b = nodes[e.to.index()].pos;
-                    [a.x, a.y, b.x, b.y]
-                })
-                .collect(),
+            lanes: {
+                let mut seen = std::collections::HashSet::new();
+                world
+                    .topology
+                    .edges
+                    .iter()
+                    .filter(|e| seen.insert((e.from.0.min(e.to.0), e.from.0.max(e.to.0))))
+                    .map(|e| {
+                        let a = nodes[e.from.index()].pos;
+                        let b = nodes[e.to.index()].pos;
+                        [a.x, a.y, b.x, b.y]
+                    })
+                    .collect()
+            },
             vehicles: world
                 .vehicles
                 .iter()

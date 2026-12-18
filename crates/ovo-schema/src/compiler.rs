@@ -102,6 +102,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
         cg
     };
 
+    let mut zone_cross_columns: Vec<Vec<Vec<NodeId>>> = Vec::new();
     for (z_idx, z_spec) in spec.zones.iter().enumerate() {
         if z_spec.kind != ZoneKind::StorageParametric {
             continue;
@@ -124,6 +125,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
             &mut uprights,
             &mut slots,
             &mut topology,
+            &mut zone_cross_columns,
             &mut alloc_cg,
         )?;
     }
@@ -148,13 +150,32 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
         )?;
     }
 
+    let half_width = connector_half_width(spec);
+    let mut divided_highways = Vec::new();
     for hw in &spec.highways {
-        compile_highway(hw, &mut topology, &mut alloc_cg);
+        if let Some(dh) = compile_highway(
+            hw,
+            spec,
+            &building_poly,
+            &exclusions,
+            &pillar_obbs,
+            &pillar_circles,
+            &bays,
+            half_width,
+            &mut topology,
+            &mut alloc_cg,
+        ) {
+            divided_highways.push(dh);
+        }
     }
+
+    connect_highway_intersections(&mut topology, spec, &divided_highways, &mut alloc_cg);
 
     connect_cross_aisle_network(
         &mut topology,
         spec,
+        &divided_highways,
+        &zone_cross_columns,
         &building_poly,
         &exclusions,
         &pillar_obbs,
@@ -171,8 +192,30 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
     {
         split_highway_at(&mut topology, Vec2::from_array(pos), None, &mut alloc_cg);
     }
-
-    let half_width = connector_half_width(spec);
+    if !divided_highways.is_empty() {
+        for d in &spec.docks {
+            let pos = Vec2::from_array(d.position);
+            if let Some(probe) = nearest_highway_point(&topology, pos, 12.0)
+                && divided_highways.iter().any(|dh| {
+                    crate::geom::point_segment_distance_sq(probe, dh.fwd_start, dh.fwd_end) < 0.25
+                        || crate::geom::point_segment_distance_sq(probe, dh.rev_start, dh.rev_end)
+                            < 0.25
+                })
+                && segment_is_clear(
+                    pos,
+                    probe,
+                    &building_poly,
+                    &exclusions,
+                    &pillar_obbs,
+                    &pillar_circles,
+                    &bays,
+                    half_width,
+                )
+            {
+                split_highway_at(&mut topology, pos, Some(12.0), &mut alloc_cg);
+            }
+        }
+    }
     let mut docks = Vec::with_capacity(spec.docks.len());
     for (i, d) in spec.docks.iter().enumerate() {
         let dock_id = DockId::new(i as u32);
@@ -461,6 +504,7 @@ fn compile_parametric_storage_zone(
     uprights: &mut Vec<Obb2>,
     slots: &mut SlotRegistry,
     topology: &mut TopologyGraph,
+    zone_cross_columns: &mut Vec<Vec<Vec<NodeId>>>,
     alloc_cg: &mut impl FnMut() -> ConflictGroupId,
 ) -> Result<(), SchemaError> {
     let rack = &fill.rack;
@@ -531,12 +575,13 @@ fn compile_parametric_storage_zone(
         ));
     }
     let mut cross_u_positions = vec![u_min + 0.5 * cross_w];
-    let mut bay_u_centers = Vec::new();
+    let mut bay_u_centers: Vec<(f32, usize)> = Vec::new();
     let interval = fill.cross_aisle_interval_bays.max(1) as usize;
     let mut cur_u = u_start;
     let mut bays_since_cross = 0usize;
     while cur_u + rack.bay_width_m <= u_end + 1e-4 {
-        bay_u_centers.push(cur_u + 0.5 * rack.bay_width_m);
+        let seg_idx = cross_u_positions.len() - 1;
+        bay_u_centers.push((cur_u + 0.5 * rack.bay_width_m, seg_idx));
         cur_u += rack.bay_width_m;
         bays_since_cross += 1;
         if bays_since_cross == interval && cur_u + cross_w + rack.bay_width_m <= u_end + 1e-4 {
@@ -546,17 +591,11 @@ fn compile_parametric_storage_zone(
         }
     }
     cross_u_positions.push(cur_u + 0.5 * cross_w);
+    let seg_count = cross_u_positions.len() - 1;
 
     let mut cross_aisle_nodes: Vec<Vec<(f32, NodeId)>> = vec![Vec::new(); cross_u_positions.len()];
 
     while aisle_v + 0.5 * fill.aisle_width_m + rack.rack_depth_m <= v_max + 1e-4 {
-        let aisle_id = AisleId::new(topology.aisles.len() as u32);
-        let aisle_cg = alloc_cg();
-        let aisle_label = format!(
-            "{}-{}{:02}",
-            zone_label, spec.addressing.aisle_prefix, local_aisle_idx
-        );
-
         let dir_policy = match fill.aisle_direction {
             AisleDirectionPolicy::AlternatingOneWay => {
                 if local_aisle_idx.is_multiple_of(2) {
@@ -568,7 +607,7 @@ fn compile_parametric_storage_zone(
             other => other,
         };
 
-        let mut aisle_nodes: Vec<(f32, NodeId, bool)> = Vec::new();
+        let mut gate_nodes = vec![None; cross_u_positions.len()];
         for (ci, &cu) in cross_u_positions.iter().enumerate() {
             let p = axis_u.scale(cu).add_vec(axis_v.scale(aisle_v));
             if point_is_free(
@@ -584,136 +623,193 @@ fn compile_parametric_storage_zone(
                     p,
                     Some(theta),
                     NodeKind::AisleGate,
-                    aisle_id,
+                    AisleId::INVALID,
                     u16::MAX,
                     alloc_cg(),
                 );
                 cross_aisle_nodes[ci].push((aisle_v, nid));
-                aisle_nodes.push((cu, nid, true));
+                gate_nodes[ci] = Some(nid);
             }
         }
 
-        let mut bay_node_map = Vec::with_capacity(bay_u_centers.len());
-        let mut aisle_bay_nodes = Vec::new();
-        for (b_idx, &bu) in bay_u_centers.iter().enumerate() {
-            let p = axis_u.scale(bu).add_vec(axis_v.scale(aisle_v));
-            if point_is_free(
-                p,
-                building_poly,
-                exclusions,
-                pillar_obbs,
-                pillar_circles,
-                0.4,
-            ) {
+        let mut bay_node_map: Vec<Option<(NodeId, AisleId)>> = vec![None; bay_u_centers.len()];
+        let mut row_aisle_id = AisleId::INVALID;
+        for seg_idx in 0..seg_count {
+            let mut free_bays: Vec<(usize, f32, Vec2)> = Vec::new();
+            for (b_idx, &(bu, b_seg)) in bay_u_centers.iter().enumerate() {
+                if b_seg != seg_idx {
+                    continue;
+                }
+                let p = axis_u.scale(bu).add_vec(axis_v.scale(aisle_v));
+                if point_is_free(
+                    p,
+                    building_poly,
+                    exclusions,
+                    pillar_obbs,
+                    pillar_circles,
+                    0.4,
+                ) {
+                    free_bays.push((b_idx, bu, p));
+                }
+            }
+            if free_bays.is_empty() {
+                continue;
+            }
+            let aisle_id = AisleId::new(topology.aisles.len() as u32);
+            if !row_aisle_id.is_valid() {
+                row_aisle_id = aisle_id;
+            }
+            let aisle_cg = alloc_cg();
+            let aisle_label = if seg_count > 1 {
+                format!(
+                    "{}-{}{:02}-S{}",
+                    zone_label, spec.addressing.aisle_prefix, local_aisle_idx, seg_idx
+                )
+            } else {
+                format!(
+                    "{}-{}{:02}",
+                    zone_label, spec.addressing.aisle_prefix, local_aisle_idx
+                )
+            };
+
+            let mut seg_nodes: Vec<(f32, NodeId, bool)> = Vec::with_capacity(free_bays.len() + 2);
+            let gate_south = gate_nodes[seg_idx].unwrap_or(NodeId::INVALID);
+            if gate_south.is_valid() {
+                seg_nodes.push((cross_u_positions[seg_idx], gate_south, true));
+            }
+            let mut aisle_bay_nodes = Vec::with_capacity(free_bays.len());
+            for (local_bay, &(b_idx, bu, p)) in free_bays.iter().enumerate() {
                 let nid = push_graph_node(
                     topology,
                     p,
                     Some(theta),
                     NodeKind::BayAlignment,
                     aisle_id,
-                    b_idx as u16,
+                    local_bay as u16,
                     aisle_cg,
                 );
-                aisle_nodes.push((bu, nid, false));
+                seg_nodes.push((bu, nid, false));
                 aisle_bay_nodes.push(nid);
-                bay_node_map.push(Some(nid));
-            } else {
-                bay_node_map.push(None);
+                bay_node_map[b_idx] = Some((nid, aisle_id));
             }
-        }
+            let gate_north = gate_nodes[seg_idx + 1].unwrap_or(NodeId::INVALID);
+            if gate_north.is_valid() {
+                seg_nodes.push((cross_u_positions[seg_idx + 1], gate_north, true));
+            }
 
-        aisle_nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut gate_south = NodeId::INVALID;
-        let mut gate_north = NodeId::INVALID;
-        for &(_, nid, is_gate) in &aisle_nodes {
-            if is_gate {
-                if !gate_south.is_valid() {
-                    gate_south = nid;
-                }
-                gate_north = nid;
-            }
-        }
+            seg_nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let mut segment_bays = 0usize;
-        for pair in aisle_nodes.windows(2) {
-            let (u0, n0, _) = pair[0];
-            let (u1, n1, _) = pair[1];
-            let dist = (u1 - u0).abs();
-            if dist < 1e-3 {
-                continue;
-            }
-            let p0 = topology.nodes[n0.index()].pos;
-            let p1 = topology.nodes[n1.index()].pos;
-            let mid = p0.add_vec(p1).scale(0.5);
-            if !point_is_free(
-                mid,
-                building_poly,
-                exclusions,
-                pillar_obbs,
-                pillar_circles,
-                0.3,
-            ) {
-                continue;
-            }
-            let speed = spec.traffic_policy.rack_aisle_speed_limit_mps;
-            let pen = spec.traffic_policy.rack_aisle_transit_penalty;
-            match dir_policy {
-                AisleDirectionPolicy::AllForward => {
-                    push_graph_edge(
-                        topology,
-                        n0,
-                        n1,
-                        dist,
-                        EdgeKind::RackAisle,
-                        fill.aisle_width_m,
-                        speed,
-                        pen,
-                        aisle_id,
-                        aisle_cg,
-                    );
+            let mut segment_edges = 0usize;
+            for pair in seg_nodes.windows(2) {
+                let (u0, n0, _) = pair[0];
+                let (u1, n1, _) = pair[1];
+                let dist = (u1 - u0).abs();
+                if dist < 1e-3 {
+                    continue;
                 }
-                AisleDirectionPolicy::AllReverse => {
-                    push_graph_edge(
-                        topology,
-                        n1,
-                        n0,
-                        dist,
-                        EdgeKind::RackAisle,
-                        fill.aisle_width_m,
-                        speed,
-                        pen,
-                        aisle_id,
-                        aisle_cg,
-                    );
+                let p0 = topology.nodes[n0.index()].pos;
+                let p1 = topology.nodes[n1.index()].pos;
+                let mid = p0.add_vec(p1).scale(0.5);
+                if !point_is_free(
+                    mid,
+                    building_poly,
+                    exclusions,
+                    pillar_obbs,
+                    pillar_circles,
+                    0.3,
+                ) {
+                    continue;
                 }
-                AisleDirectionPolicy::TwoWaySplit | AisleDirectionPolicy::AlternatingOneWay => {
-                    push_graph_edge(
-                        topology,
-                        n0,
-                        n1,
-                        dist,
-                        EdgeKind::RackAisle,
-                        fill.aisle_width_m,
-                        speed,
-                        pen,
-                        aisle_id,
-                        aisle_cg,
-                    );
-                    push_graph_edge(
-                        topology,
-                        n1,
-                        n0,
-                        dist,
-                        EdgeKind::RackAisle,
-                        fill.aisle_width_m,
-                        speed,
-                        pen,
-                        aisle_id,
-                        aisle_cg,
-                    );
+                let speed = spec.traffic_policy.rack_aisle_speed_limit_mps;
+                let pen = spec.traffic_policy.rack_aisle_transit_penalty;
+                match dir_policy {
+                    AisleDirectionPolicy::AllForward => {
+                        push_graph_edge(
+                            topology,
+                            n0,
+                            n1,
+                            dist,
+                            EdgeKind::RackAisle,
+                            fill.aisle_width_m,
+                            speed,
+                            pen,
+                            aisle_id,
+                            aisle_cg,
+                        );
+                    }
+                    AisleDirectionPolicy::AllReverse => {
+                        push_graph_edge(
+                            topology,
+                            n1,
+                            n0,
+                            dist,
+                            EdgeKind::RackAisle,
+                            fill.aisle_width_m,
+                            speed,
+                            pen,
+                            aisle_id,
+                            aisle_cg,
+                        );
+                    }
+                    AisleDirectionPolicy::TwoWaySplit | AisleDirectionPolicy::AlternatingOneWay => {
+                        push_graph_edge(
+                            topology,
+                            n0,
+                            n1,
+                            dist,
+                            EdgeKind::RackAisle,
+                            fill.aisle_width_m,
+                            speed,
+                            pen,
+                            aisle_id,
+                            aisle_cg,
+                        );
+                        push_graph_edge(
+                            topology,
+                            n1,
+                            n0,
+                            dist,
+                            EdgeKind::RackAisle,
+                            fill.aisle_width_m,
+                            speed,
+                            pen,
+                            aisle_id,
+                            aisle_cg,
+                        );
+                    }
                 }
+                segment_edges += 1;
             }
-            segment_bays += 1;
+
+            if segment_edges > 0 || !aisle_bay_nodes.is_empty() {
+                let start_pos = if gate_south.is_valid() {
+                    topology.nodes[gate_south.index()].pos
+                } else {
+                    topology.nodes[aisle_bay_nodes[0].index()].pos
+                };
+                let end_pos = if gate_north.is_valid() {
+                    topology.nodes[gate_north.index()].pos
+                } else {
+                    topology.nodes[aisle_bay_nodes.last().unwrap().index()].pos
+                };
+                topology.aisles.push(AisleMeta {
+                    id: aisle_id,
+                    label: aisle_label,
+                    start_pos,
+                    end_pos,
+                    axis_dir: axis_u,
+                    width_m: fill.aisle_width_m,
+                    length_m: start_pos.distance(end_pos),
+                    direction: dir_policy,
+                    gate_south,
+                    gate_north,
+                    bay_nodes: aisle_bay_nodes,
+                    conflict_group: aisle_cg,
+                    is_open_both_ends: gate_south.is_valid()
+                        && gate_north.is_valid()
+                        && gate_south != gate_north,
+                });
+            }
         }
 
         let sides = if rack.back_to_back || local_aisle_idx == 0 {
@@ -740,8 +836,8 @@ fn compile_parametric_storage_zone(
             let mut row_bay_count = 0u32;
             let mut upright_u_positions = FxHashSet::default();
 
-            for (b_idx, &bu) in bay_u_centers.iter().enumerate() {
-                let Some(approach_node) = bay_node_map[b_idx] else {
+            for (b_idx, &(bu, _)) in bay_u_centers.iter().enumerate() {
+                let Some((approach_node, aisle_id)) = bay_node_map[b_idx] else {
                     continue;
                 };
                 let center = axis_u.scale(bu).add_vec(axis_v.scale(row_v));
@@ -867,7 +963,7 @@ fn compile_parametric_storage_zone(
                     rack_row_id,
                     aisle_id,
                     zone_id,
-                    bay_index_in_aisle: b_idx as u16,
+                    bay_index_in_aisle: topology.nodes[approach_node.index()].bay_index,
                     center,
                     face_center,
                     face_normal,
@@ -889,7 +985,7 @@ fn compile_parametric_storage_zone(
                 racks.push(CompiledRackRow {
                     id: rack_row_id,
                     zone_id,
-                    aisle_id,
+                    aisle_id: row_aisle_id,
                     origin: axis_u.scale(u_start).add_vec(axis_v.scale(row_v)),
                     axis_dir: axis_u,
                     face_normal,
@@ -902,42 +998,16 @@ fn compile_parametric_storage_zone(
             }
         }
 
-        if segment_bays > 0 || !aisle_bay_nodes.is_empty() {
-            let start_pos = if gate_south.is_valid() {
-                topology.nodes[gate_south.index()].pos
-            } else {
-                axis_u.scale(u_start).add_vec(axis_v.scale(aisle_v))
-            };
-            let end_pos = if gate_north.is_valid() {
-                topology.nodes[gate_north.index()].pos
-            } else {
-                axis_u.scale(u_end).add_vec(axis_v.scale(aisle_v))
-            };
-            topology.aisles.push(AisleMeta {
-                id: aisle_id,
-                label: aisle_label,
-                start_pos,
-                end_pos,
-                axis_dir: axis_u,
-                width_m: fill.aisle_width_m,
-                length_m: start_pos.distance(end_pos),
-                direction: dir_policy,
-                gate_south,
-                gate_north,
-                bay_nodes: aisle_bay_nodes,
-                conflict_group: aisle_cg,
-                is_open_both_ends: gate_south.is_valid()
-                    && gate_north.is_valid()
-                    && gate_south != gate_north,
-            });
-        }
-
         aisle_v += pitch_v;
         local_aisle_idx += 1;
     }
 
+    let mut zone_cols: Vec<Vec<NodeId>> = Vec::new();
     for mut col in cross_aisle_nodes {
         col.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if col.len() >= 2 {
+            zone_cols.push(col.iter().map(|&(_, nid)| nid).collect());
+        }
         for pair in col.windows(2) {
             let n0 = pair[0].1;
             let n1 = pair[1].1;
@@ -974,6 +1044,9 @@ fn compile_parametric_storage_zone(
                 cg,
             );
         }
+    }
+    if !zone_cols.is_empty() {
+        zone_cross_columns.push(zone_cols);
     }
 
     Ok(())
@@ -1304,20 +1377,239 @@ fn split_highway_at(
     Some(nid)
 }
 
+struct DividedHighway {
+    fwd_start: Vec2,
+    fwd_end: Vec2,
+    rev_start: Vec2,
+    rev_end: Vec2,
+    right: Vec2,
+    offset: f32,
+}
+
+fn nearest_highway_point(graph: &TopologyGraph, pos: Vec2, reach_m: f32) -> Option<Vec2> {
+    let (point, dist) = graph
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::Highway)
+        .map(|e| {
+            let from = graph.nodes[e.from.index()].pos;
+            let delta = graph.nodes[e.to.index()].pos.sub_vec(from);
+            let t = (pos.sub_vec(from).dot(delta) / delta.norm_sq()).clamp(0.0, 1.0);
+            let point = from.add_vec(delta.scale(t));
+            (point, pos.distance(point))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    (dist <= reach_m).then_some(point)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_highway(
     hw: &crate::spec::HighwaySpec,
+    spec: &LayoutSpec,
+    building_poly: &Polygon2,
+    exclusions: &[Polygon2],
+    pillar_obbs: &[Obb2],
+    pillar_circles: &[(Vec2, f32)],
+    bays: &[CompiledBay],
+    half_width: f32,
     topology: &mut TopologyGraph,
     alloc_cg: &mut impl FnMut() -> ConflictGroupId,
-) {
+) -> Option<DividedHighway> {
     let start = Vec2::from_array(hw.start);
     let end = Vec2::from_array(hw.end);
     let total_len = start.distance(end);
     if total_len < 0.5 {
-        return;
+        return None;
     }
     let dir = end.sub_vec(start).scale(1.0 / total_len);
     let yaw = atan2_f32(dir.y, dir.x);
     let segs = ((total_len / 12.0).ceil() as usize).max(1);
+
+    let right = Vec2::new(dir.y, -dir.x);
+    let offset = (0.5 * hw.width_m - 1.5).clamp(1.45, 1.55);
+    let can_divide = hw.bidirectional && hw.width_m >= 5.5 && total_len >= 12.0 && {
+        let bay_near = spec
+            .parking_bays
+            .iter()
+            .map(|b| Vec2::from_array(b.position))
+            .chain(spec.chargers.iter().map(|c| Vec2::from_array(c.position)))
+            .any(|p| crate::geom::point_segment_distance_sq(p, start, end) < 4.5 * 4.5);
+        let fwd_start = start.add_vec(right.scale(offset));
+        let fwd_end = end.add_vec(right.scale(offset));
+        let rev_start = start.sub_vec(right.scale(offset));
+        let rev_end = end.sub_vec(right.scale(offset));
+        let slot_clear = |a: Vec2, b: Vec2| {
+            let min_d2 = (half_width + 0.7) * (half_width + 0.7);
+            spec.docks.iter().all(|d| {
+                crate::geom::point_segment_distance_sq(Vec2::from_array(d.position), a, b) >= min_d2
+            }) && spec.staging_lanes.iter().all(|lane| {
+                let o = Vec2::from_array(lane.origin);
+                let (sn, cs) = sincos_f32(lane.direction_deg.to_radians());
+                let ld = Vec2::new(cs, sn);
+                (0..lane.depth_slots.max(1)).all(|k| {
+                    let sp = o.add_vec(ld.scale(k as f32 * lane.slot_pitch_m));
+                    crate::geom::point_segment_distance_sq(sp, a, b) >= min_d2
+                })
+            })
+        };
+        !bay_near
+            && segment_is_clear(
+                fwd_start,
+                fwd_end,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                bays,
+                half_width,
+            )
+            && segment_is_clear(
+                rev_start,
+                rev_end,
+                building_poly,
+                exclusions,
+                pillar_obbs,
+                pillar_circles,
+                bays,
+                half_width,
+            )
+            && slot_clear(fwd_start, fwd_end)
+            && slot_clear(rev_start, rev_end)
+    };
+
+    if can_divide {
+        let fwd_start = start.add_vec(right.scale(offset));
+        let fwd_end = end.add_vec(right.scale(offset));
+        let rev_start = start.sub_vec(right.scale(offset));
+        let rev_end = end.sub_vec(right.scale(offset));
+        let lane_w = 0.5 * hw.width_m;
+        let rev_yaw = atan2_f32(-dir.y, -dir.x);
+
+        let mut fwd_first = NodeId::INVALID;
+        let mut fwd_last = NodeId::INVALID;
+        let mut prev = NodeId::INVALID;
+        for s in 0..=segs {
+            let p = fwd_start.add_vec(dir.scale(total_len * (s as f32 / segs as f32)));
+            let nid = find_or_push_junction(topology, p, yaw, 1.4, alloc_cg);
+            if !fwd_first.is_valid() {
+                fwd_first = nid;
+            }
+            fwd_last = nid;
+            if prev.is_valid() && prev != nid {
+                let d = topology.nodes[prev.index()]
+                    .pos
+                    .distance(topology.nodes[nid.index()].pos);
+                let cg = alloc_cg();
+                push_graph_edge(
+                    topology,
+                    prev,
+                    nid,
+                    d,
+                    EdgeKind::Highway,
+                    lane_w,
+                    hw.speed_limit_mps,
+                    0.0,
+                    AisleId::INVALID,
+                    cg,
+                );
+                push_graph_edge(
+                    topology,
+                    nid,
+                    prev,
+                    d,
+                    EdgeKind::Highway,
+                    lane_w,
+                    hw.speed_limit_mps,
+                    12.0,
+                    AisleId::INVALID,
+                    cg,
+                );
+            }
+            prev = nid;
+        }
+
+        let mut rev_first = NodeId::INVALID;
+        let mut rev_last = NodeId::INVALID;
+        prev = NodeId::INVALID;
+        for s in 0..=segs {
+            let p = rev_end.sub_vec(dir.scale(total_len * (s as f32 / segs as f32)));
+            let nid = find_or_push_junction(topology, p, rev_yaw, 1.4, alloc_cg);
+            if !rev_first.is_valid() {
+                rev_first = nid;
+            }
+            rev_last = nid;
+            if prev.is_valid() && prev != nid {
+                let d = topology.nodes[prev.index()]
+                    .pos
+                    .distance(topology.nodes[nid.index()].pos);
+                let cg = alloc_cg();
+                push_graph_edge(
+                    topology,
+                    prev,
+                    nid,
+                    d,
+                    EdgeKind::Highway,
+                    lane_w,
+                    hw.speed_limit_mps,
+                    0.0,
+                    AisleId::INVALID,
+                    cg,
+                );
+                push_graph_edge(
+                    topology,
+                    nid,
+                    prev,
+                    d,
+                    EdgeKind::Highway,
+                    lane_w,
+                    hw.speed_limit_mps,
+                    12.0,
+                    AisleId::INVALID,
+                    cg,
+                );
+            }
+            prev = nid;
+        }
+
+        let cross_len = 2.0 * offset;
+        for (a, b) in [(fwd_first, rev_last), (fwd_last, rev_first)] {
+            let cg = alloc_cg();
+            push_graph_edge(
+                topology,
+                a,
+                b,
+                cross_len,
+                EdgeKind::CrossAisle,
+                lane_w,
+                spec.traffic_policy.cross_aisle_speed_limit_mps,
+                0.0,
+                AisleId::INVALID,
+                cg,
+            );
+            push_graph_edge(
+                topology,
+                b,
+                a,
+                cross_len,
+                EdgeKind::CrossAisle,
+                lane_w,
+                spec.traffic_policy.cross_aisle_speed_limit_mps,
+                0.0,
+                AisleId::INVALID,
+                cg,
+            );
+        }
+
+        return Some(DividedHighway {
+            fwd_start,
+            fwd_end,
+            rev_start,
+            rev_end,
+            right,
+            offset,
+        });
+    }
+
     let mut prev = NodeId::INVALID;
     for s in 0..=segs {
         let p = start.add_vec(dir.scale(total_len * (s as f32 / segs as f32)));
@@ -1355,6 +1647,193 @@ fn compile_highway(
             }
         }
         prev = nid;
+    }
+    None
+}
+
+fn segment_intersection(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<Vec2> {
+    let r = b.sub_vec(a);
+    let s = d.sub_vec(c);
+    let denom = r.x * s.y - r.y * s.x;
+    if denom.abs() < 1e-5 {
+        return None;
+    }
+    let qp = c.sub_vec(a);
+    let t = (qp.x * s.y - qp.y * s.x) / denom;
+    let u = (qp.x * r.y - qp.y * r.x) / denom;
+    if (-1e-4..=1.0 + 1e-4).contains(&t) && (-1e-4..=1.0 + 1e-4).contains(&u) {
+        Some(a.add_vec(r.scale(t.clamp(0.0, 1.0))))
+    } else {
+        None
+    }
+}
+
+fn split_highway_edge_at_node(
+    graph: &mut TopologyGraph,
+    edge_cg: ConflictGroupId,
+    nid: NodeId,
+    alloc_cg: &mut impl FnMut() -> ConflictGroupId,
+) {
+    let point = graph.nodes[nid.index()].pos;
+    let other_group = alloc_cg();
+    let mut primary_from = NodeId::INVALID;
+    for idx in 0..graph.edges.len() {
+        let old = graph.edges[idx];
+        if old.kind != EdgeKind::Highway
+            || old.conflict_group != edge_cg
+            || old.from == nid
+            || old.to == nid
+        {
+            continue;
+        }
+        if !primary_from.is_valid() {
+            primary_from = old.from;
+        }
+        let (first, second) = if old.from == primary_from {
+            (edge_cg, other_group)
+        } else {
+            (other_group, edge_cg)
+        };
+        graph.edges[idx] = GraphEdge {
+            to: nid,
+            length_m: graph.nodes[old.from.index()].pos.distance(point),
+            conflict_group: first,
+            ..old
+        };
+        graph.edges.push(GraphEdge {
+            id: EdgeId::new(graph.edges.len() as u32),
+            from: nid,
+            length_m: graph.nodes[old.to.index()].pos.distance(point),
+            conflict_group: second,
+            ..old
+        });
+    }
+}
+
+fn connect_highway_intersections(
+    topology: &mut TopologyGraph,
+    spec: &LayoutSpec,
+    divided_highways: &[DividedHighway],
+    alloc_cg: &mut impl FnMut() -> ConflictGroupId,
+) {
+    for _ in 0..64 {
+        let mut seen_cg = FxHashSet::default();
+        let segs: Vec<(NodeId, NodeId, ConflictGroupId)> = topology
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Highway && seen_cg.insert(e.conflict_group))
+            .map(|e| (e.from, e.to, e.conflict_group))
+            .collect();
+        let mut split_hit: Option<(ConflictGroupId, ConflictGroupId, Vec2)> = None;
+        'outer: for i in 0..segs.len() {
+            let (a0, a1, cg_a) = segs[i];
+            let pa0 = topology.nodes[a0.index()].pos;
+            let pa1 = topology.nodes[a1.index()].pos;
+            for &(b0, b1, cg_b) in &segs[(i + 1)..] {
+                if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 {
+                    continue;
+                }
+                let pb0 = topology.nodes[b0.index()].pos;
+                let pb1 = topology.nodes[b1.index()].pos;
+                if let Some(ix) = segment_intersection(pa0, pa1, pb0, pb1) {
+                    split_hit = Some((cg_a, cg_b, ix));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((cg_a, cg_b, ix)) = split_hit else {
+            break;
+        };
+        let nid = find_or_push_junction(topology, ix, 0.0, 0.4, alloc_cg);
+        split_highway_edge_at_node(topology, cg_a, nid, alloc_cg);
+        split_highway_edge_at_node(topology, cg_b, nid, alloc_cg);
+    }
+
+    if divided_highways.is_empty() {
+        return;
+    }
+
+    let mut existing = FxHashSet::default();
+    for e in &topology.edges {
+        existing.insert((e.from.0.min(e.to.0), e.from.0.max(e.to.0)));
+    }
+    let hw_nodes: Vec<NodeId> = topology
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::HighwayJunction)
+        .map(|n| n.id)
+        .collect();
+    let speed = spec.traffic_policy.cross_aisle_speed_limit_mps;
+    for dh in divided_highways {
+        for (end_a, end_b) in [(dh.fwd_start, dh.rev_start), (dh.fwd_end, dh.rev_end)] {
+            let Some(na) = hw_nodes
+                .iter()
+                .copied()
+                .min_by(|&x, &y| {
+                    topology.nodes[x.index()]
+                        .pos
+                        .distance_sq(end_a)
+                        .total_cmp(&topology.nodes[y.index()].pos.distance_sq(end_a))
+                })
+            else {
+                continue;
+            };
+            let Some(nb) = hw_nodes
+                .iter()
+                .copied()
+                .min_by(|&x, &y| {
+                    topology.nodes[x.index()]
+                        .pos
+                        .distance_sq(end_b)
+                        .total_cmp(&topology.nodes[y.index()].pos.distance_sq(end_b))
+                })
+            else {
+                continue;
+            };
+            let max_d = dh.offset + 0.6;
+            for &u in &hw_nodes {
+                if u == na || u == nb {
+                    continue;
+                }
+                let pu = topology.nodes[u.index()].pos;
+                if crate::geom::point_segment_distance_sq(pu, end_a, end_b) < 1.0
+                    && pu.distance(topology.nodes[na.index()].pos) <= max_d
+                    && pu.distance(topology.nodes[nb.index()].pos) <= max_d
+                {
+                    for target in [na, nb] {
+                        let key = (u.0.min(target.0), u.0.max(target.0));
+                        if existing.insert(key) {
+                            let d = pu.distance(topology.nodes[target.index()].pos);
+                            let cg = alloc_cg();
+                            push_graph_edge(
+                                topology,
+                                u,
+                                target,
+                                d,
+                                EdgeKind::CrossAisle,
+                                3.0,
+                                speed,
+                                0.0,
+                                AisleId::INVALID,
+                                cg,
+                            );
+                            push_graph_edge(
+                                topology,
+                                target,
+                                u,
+                                d,
+                                EdgeKind::CrossAisle,
+                                3.0,
+                                speed,
+                                0.0,
+                                AisleId::INVALID,
+                                cg,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1402,6 +1881,8 @@ fn connector_half_width(spec: &LayoutSpec) -> f32 {
 fn connect_cross_aisle_network(
     topology: &mut TopologyGraph,
     spec: &LayoutSpec,
+    divided_highways: &[DividedHighway],
+    zone_cross_columns: &[Vec<Vec<NodeId>>],
     building_poly: &Polygon2,
     exclusions: &[Polygon2],
     pillar_obbs: &[Obb2],
@@ -1509,12 +1990,10 @@ fn connect_cross_aisle_network(
         let d = pu.distance(probe);
         let blocked = d > 12.0
             || junctions.iter().any(|&w| {
+                let pw = topology.nodes[w.index()].pos;
                 w != u
-                    && crate::geom::point_segment_distance_sq(
-                        topology.nodes[w.index()].pos,
-                        pu,
-                        probe,
-                    ) < 1.0
+                    && pw.distance_sq(probe) >= 1.0
+                    && crate::geom::point_segment_distance_sq(pw, pu, probe) < 1.0
             })
             || !segment_is_clear(
                 pu,
@@ -1536,8 +2015,14 @@ fn connect_cross_aisle_network(
             let neighbours: Vec<usize> = topology
                 .edges
                 .iter()
-                .filter(|e| e.from == v)
-                .map(|e| e.to.index())
+                .filter(|e| e.from == v || e.to == v)
+                .map(|e| {
+                    if e.from == v {
+                        e.to.index()
+                    } else {
+                        e.from.index()
+                    }
+                })
                 .collect();
             for w in neighbours {
                 unite(&mut parent, v.index(), w);
@@ -1556,21 +2041,98 @@ fn connect_cross_aisle_network(
                     cg,
                 );
             }
+            let pv = topology.nodes[v.index()].pos;
+            for dh in divided_highways {
+                let on_fwd = crate::geom::point_segment_distance_sq(pv, dh.fwd_start, dh.fwd_end)
+                    < 0.05;
+                let on_rev = crate::geom::point_segment_distance_sq(pv, dh.rev_start, dh.rev_end)
+                    < 0.05;
+                if !on_fwd && !on_rev {
+                    continue;
+                }
+                let opp = if on_fwd {
+                    pv.sub_vec(dh.right.scale(2.0 * dh.offset))
+                } else {
+                    pv.add_vec(dh.right.scale(2.0 * dh.offset))
+                };
+                if !segment_is_clear(
+                    pv,
+                    opp,
+                    building_poly,
+                    exclusions,
+                    pillar_obbs,
+                    pillar_circles,
+                    bays,
+                    half_width,
+                ) {
+                    continue;
+                }
+                if let Some(w) = split_highway_at(topology, opp, Some(0.5), alloc_cg) {
+                    while parent.len() < topology.nodes.len() {
+                        parent.push(parent.len());
+                    }
+                    let neighbours: Vec<usize> = topology
+                        .edges
+                        .iter()
+                        .filter(|e| e.from == w || e.to == w)
+                        .map(|e| {
+                            if e.from == w {
+                                e.to.index()
+                            } else {
+                                e.from.index()
+                            }
+                        })
+                        .collect();
+                    for nb in neighbours {
+                        unite(&mut parent, w.index(), nb);
+                    }
+                    let ckey = (v.0.min(w.0), v.0.max(w.0));
+                    if v != w && !existing_undirected.contains(&ckey) {
+                        let clen = pv.distance(topology.nodes[w.index()].pos);
+                        let ccg = alloc_cg();
+                        link_pair(
+                            topology,
+                            &mut existing_undirected,
+                            &mut parent,
+                            v,
+                            w,
+                            clen,
+                            ccg,
+                        );
+                    }
+                }
+            }
         }
     }
 
     let dead_end = |topology: &TopologyGraph, u: NodeId| {
-        topology.nodes[u.index()].kind == NodeKind::HighwayJunction
-            && topology
-                .edges
-                .iter()
-                .filter(|e| e.from == u && e.kind == EdgeKind::Highway)
-                .count()
-                <= 1
-            && !topology
+        if topology.nodes[u.index()].kind != NodeKind::HighwayJunction
+            || topology
                 .edges
                 .iter()
                 .any(|e| e.from == u && e.kind == EdgeKind::CrossAisle)
+        {
+            return false;
+        }
+        let mut first = NodeId::INVALID;
+        for e in &topology.edges {
+            if e.kind != EdgeKind::Highway {
+                continue;
+            }
+            let other = if e.from == u {
+                e.to
+            } else if e.to == u {
+                e.from
+            } else {
+                continue;
+            };
+            if !first.is_valid() {
+                first = other;
+            } else if other != first {
+                return false;
+            }
+        }
+        true
     };
     for &u in &junctions {
         let gate_without_exit =
@@ -1667,6 +2229,45 @@ fn connect_cross_aisle_network(
                 link_pair(topology, &mut existing_undirected, &mut parent, u, v, d, cg)
             }
             None => break,
+        }
+    }
+
+    let on_highway = |topology: &TopologyGraph, node: NodeId| {
+        topology.edges.iter().any(|e| {
+            e.from == node
+                && e.kind == EdgeKind::CrossAisle
+                && topology.nodes[e.to.index()].kind == NodeKind::HighwayJunction
+        })
+    };
+    let mut contra_pairs = FxHashSet::default();
+    for cols in zone_cross_columns {
+        if cols.len() < 3 {
+            continue;
+        }
+        let all_through = cols.iter().all(|col| {
+            col.len() >= 2
+                && on_highway(topology, col[0])
+                && on_highway(topology, *col.last().unwrap())
+        });
+        if !all_through {
+            continue;
+        }
+        for (ci, col) in cols.iter().enumerate() {
+            let northbound = ci.is_multiple_of(2);
+            for pair in col.windows(2) {
+                if northbound {
+                    contra_pairs.insert((pair[1], pair[0]));
+                } else {
+                    contra_pairs.insert((pair[0], pair[1]));
+                }
+            }
+        }
+    }
+    if !contra_pairs.is_empty() {
+        for e in &mut topology.edges {
+            if e.kind == EdgeKind::CrossAisle && contra_pairs.contains(&(e.from, e.to)) {
+                e.transit_penalty = 12.0;
+            }
         }
     }
 }

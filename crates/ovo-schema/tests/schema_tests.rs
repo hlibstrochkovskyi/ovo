@@ -342,3 +342,154 @@ fn coarse_raster_preserves_small_gaps_and_detects_contact_with_uprights() {
     let wall = Obb2::from_sincos(Vec2::new(0.05, 2.0), body.half_extents, 0.0, 1.0);
     assert!(world.static_clearance_obb(wall) <= 0.0);
 }
+
+#[test]
+fn parametric_aisles_split_at_cross_aisles_and_divide_wide_highways() {
+    use ovo_schema::topology::EdgeKind;
+    use std::collections::VecDeque;
+    let spec = mega_warehouse_spec(&MegaWarehouseConfig::hub());
+    let world = compile_layout(&spec).unwrap();
+    assert!(world.validation.is_valid(), "{:?}", world.validation.issues);
+    assert!(world.topology.aisles.len() >= 18);
+    let mut cgs = std::collections::HashSet::new();
+    for a in &world.topology.aisles {
+        assert!(cgs.insert(a.conflict_group));
+    }
+    let south = spec.highways.iter().find(|h| h.id == "HW-SOUTH").unwrap();
+    let y_mid = south.start[1];
+    let south_lanes: Vec<_> = world
+        .topology
+        .edges
+        .iter()
+        .filter(|e| {
+            e.kind == EdgeKind::Highway
+                && e.transit_penalty == 0.0
+                && (world.topology.nodes[e.from.index()].pos.y - y_mid).abs() < 3.0
+                && (world.topology.nodes[e.to.index()].pos.y - y_mid).abs() < 3.0
+        })
+        .collect();
+    let has_eastbound = south_lanes.iter().any(|e| {
+        let a = world.topology.nodes[e.from.index()].pos;
+        let b = world.topology.nodes[e.to.index()].pos;
+        a.y < y_mid - 1.0 && b.x > a.x
+    });
+    let has_westbound = south_lanes.iter().any(|e| {
+        let a = world.topology.nodes[e.from.index()].pos;
+        let b = world.topology.nodes[e.to.index()].pos;
+        a.y > y_mid + 1.0 && b.x < a.x
+    });
+    assert!(has_eastbound && has_westbound);
+    assert!(
+        world
+            .topology
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::Highway && e.transit_penalty > 0.0)
+    );
+    assert!(
+        world
+            .topology
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::CrossAisle && e.transit_penalty > 0.0)
+    );
+
+    let root = world.docks[0].approach_node;
+    let n = world.topology.nodes.len();
+    let mut fwd = vec![false; n];
+    let mut q = VecDeque::from([root]);
+    fwd[root.index()] = true;
+    while let Some(u) = q.pop_front() {
+        for &eid in world.topology.outgoing(u) {
+            let v = world.topology.edges[eid.index()].to;
+            if !fwd[v.index()] {
+                fwd[v.index()] = true;
+                q.push_back(v);
+            }
+        }
+    }
+    let mut rev = vec![false; n];
+    rev[root.index()] = true;
+    q.push_back(root);
+    while let Some(u) = q.pop_front() {
+        for &eid in world.topology.incoming(u) {
+            let v = world.topology.edges[eid.index()].from;
+            if !rev[v.index()] {
+                rev[v.index()] = true;
+                q.push_back(v);
+            }
+        }
+    }
+    for &sid in &world.slots.rack_slot_ids {
+        let node = world.slots.approach_node[sid.index()].index();
+        assert!(fwd[node] && rev[node]);
+    }
+}
+
+#[test]
+fn divided_highway_intersections_stay_strongly_connected() {
+    use ovo_schema::spec::HighwaySpec;
+    use std::collections::VecDeque;
+    let mut spec = mega_warehouse_spec(&MegaWarehouseConfig::hub());
+    spec.zones.clear();
+    spec.building.pillars.clear();
+    spec.highways = vec![
+        HighwaySpec {
+            id: "HW-H".into(),
+            start: [10.0, 20.0],
+            end: [90.0, 20.0],
+            width_m: 6.4,
+            speed_limit_mps: 4.5,
+            bidirectional: true,
+        },
+        HighwaySpec {
+            id: "HW-V-CROSS".into(),
+            start: [50.0, 10.0],
+            end: [50.0, 50.0],
+            width_m: 6.4,
+            speed_limit_mps: 4.5,
+            bidirectional: true,
+        },
+        HighwaySpec {
+            id: "HW-L-JOIN".into(),
+            start: [10.0, 20.0],
+            end: [10.0, 50.0],
+            width_m: 4.0,
+            speed_limit_mps: 4.5,
+            bidirectional: true,
+        },
+    ];
+    let world = compile_layout(&spec).unwrap();
+    let g = &world.topology;
+    let hw_nodes: Vec<_> = g
+        .nodes
+        .iter()
+        .filter(|n| n.kind == ovo_schema::topology::NodeKind::HighwayJunction)
+        .map(|n| n.id)
+        .collect();
+    assert!(hw_nodes.len() >= 10);
+    let root = hw_nodes[0];
+    let mut seen = vec![false; g.nodes.len()];
+    let mut q = VecDeque::from([root]);
+    seen[root.index()] = true;
+    while let Some(u) = q.pop_front() {
+        for &eid in g.outgoing(u) {
+            let v = g.edges[eid.index()].to;
+            if !seen[v.index()] {
+                seen[v.index()] = true;
+                q.push_back(v);
+            }
+        }
+    }
+    for &u in &hw_nodes {
+        assert!(seen[u.index()]);
+    }
+    let crossing_junctions = hw_nodes
+        .iter()
+        .filter(|&&u| {
+            let p = g.nodes[u.index()].pos;
+            (p.x - 50.0).abs() < 2.2 && (p.y - 20.0).abs() < 2.2 && g.outgoing(u).len() >= 3
+        })
+        .count();
+    assert!(crossing_junctions >= 4);
+}
