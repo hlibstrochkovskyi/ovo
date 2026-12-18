@@ -21,6 +21,7 @@ pub const SLOT_FEAT_DIM: usize = 6;
 pub const SLOT_FEAT_V2_DIM: usize = 14;
 pub const DISPATCH_FEAT_DIM: usize = 7;
 pub const DISPATCH_FEAT_V2_DIM: usize = 16;
+pub const ROUTER_FEAT_DIM: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -250,6 +251,10 @@ impl MlpModel {
             return Err("model dimensions do not match dispatcher target");
         }
         self.check_shape(dim, 1, 128)
+    }
+
+    pub fn check_router_shape(&self) -> Result<(), &'static str> {
+        self.check_shape(ROUTER_FEAT_DIM, 1, 128)
     }
 
     pub fn forward_stack<const MAX_W: usize>(
@@ -566,6 +571,30 @@ fn min_max<T>(items: &[T], mut f: impl FnMut(&T) -> f32) -> (f32, f32) {
         (0.0, 0.0)
     } else {
         (lo, hi)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NeuralRouter {
+    pub model: MlpModel,
+}
+
+impl NeuralRouter {
+    pub fn new(model: MlpModel) -> Self {
+        Self { model }
+    }
+
+    pub fn edge_penalty(&self, features: &[f32; ROUTER_FEAT_DIM]) -> f32 {
+        let mut out = [0.0f32; 1];
+        if self.model.forward_stack::<128>(features, &mut out).is_err() {
+            return 0.0;
+        }
+        if let Some(scale) = self.model.residual_scale {
+            (scale * out[0]).clamp(0.0, 30.0)
+        } else {
+            let x = out[0].clamp(-20.0, 30.0);
+            libm::log1pf(libm::expf(x)).clamp(0.0, 30.0)
+        }
     }
 }
 
@@ -890,5 +919,32 @@ mod tests {
             .unwrap();
         assert_eq!(h_dec.chosen_slot, n_dec.chosen_slot);
         assert!((h_dec.top_candidates[0].score - n_dec.top_candidates[0].score).abs() < 1e-4);
+    }
+
+    #[test]
+    fn neural_router_is_non_negative_and_zero_at_init() {
+        let mut rm = MlpModel::new(
+            "router",
+            1,
+            vec![DenseLayer::zeros(ROUTER_FEAT_DIM, 1, Activation::Tanh)],
+        )
+        .unwrap();
+        rm.residual_scale = Some(15.0);
+        assert!(rm.check_router_shape().is_ok());
+        let router = NeuralRouter::new(rm);
+        assert_eq!(router.edge_penalty(&[0.5; ROUTER_FEAT_DIM]), 0.0);
+
+        let mut layer = DenseLayer::zeros(ROUTER_FEAT_DIM, 1, Activation::Tanh);
+        layer.bias = vec![2.0];
+        let mut rm_hi = MlpModel::new("router_hi", 1, vec![layer]).unwrap();
+        rm_hi.residual_scale = Some(15.0);
+        let pen = NeuralRouter::new(rm_hi).edge_penalty(&[0.5; ROUTER_FEAT_DIM]);
+        assert!(pen > 10.0 && pen <= 30.0);
+
+        let mut neg_layer = DenseLayer::zeros(ROUTER_FEAT_DIM, 1, Activation::Tanh);
+        neg_layer.bias = vec![-2.0];
+        let mut rm_neg = MlpModel::new("router_neg", 1, vec![neg_layer]).unwrap();
+        rm_neg.residual_scale = Some(15.0);
+        assert_eq!(NeuralRouter::new(rm_neg).edge_penalty(&[0.5; ROUTER_FEAT_DIM]), 0.0);
     }
 }

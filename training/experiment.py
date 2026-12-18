@@ -124,7 +124,7 @@ def run(config, out, engine, jobs=1):
     inputs = {"runner": digest(Path(__file__).read_bytes()), "engine": digest(engine.read_bytes()), "plan": plan, "config": cfg,
               "base": digest(json.dumps(base, sort_keys=True).encode()), "models": {}}
     for name, models in variants.items():
-        if not set(models) <= {"dispatcher", "slotter", "pilot"}:
+        if not set(models) <= {"dispatcher", "slotter", "pilot", "router"}:
             raise ValueError("unknown policy role")
         inputs["models"][name] = {k: digest((root / path).read_bytes()) for k, path in models.items()}
     manifest = out / "manifest.json"

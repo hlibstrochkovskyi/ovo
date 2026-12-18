@@ -14,6 +14,7 @@ from ovo_env import ovo
 ROOT = Path(__file__).resolve().parents[1]
 SLOT_V2_DIM = 14
 DISPATCH_V2_DIM = 16
+ROUTER_FEAT_DIM = 8
 
 
 def reward(m):
@@ -244,6 +245,7 @@ def train(
     weight_decay=1e-4,
     init_dispatcher=None,
     init_slotter=None,
+    init_router=None,
     exclude_seeds=(7, 13),
 ):
     if min(rounds, episodes, validation_count, test_count) < 1 or population < 4:
@@ -251,41 +253,51 @@ def train(
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
 
-    roles = ["dispatcher", "slotter"]
+    roles = ["dispatcher", "slotter", "router"] if role == "router" else ["dispatcher", "slotter"]
     fixed_disp = json.loads(Path(init_dispatcher).read_text()) if init_dispatcher else None
     fixed_slot = json.loads(Path(init_slotter).read_text()) if init_slotter else None
+    fixed_router = json.loads(Path(init_router).read_text()) if init_router else None
 
-    if mode == "v2":
-        disp_net = (
-            Mlp.from_export(fixed_disp)
-            if fixed_disp is not None
-            else initial_v2_network(DISPATCH_V2_DIM, hidden, 25.0, seed + 11)
+    if role == "router":
+        router_net = (
+            Mlp.from_export(fixed_router)
+            if fixed_router is not None
+            else initial_v2_network(ROUTER_FEAT_DIM, hidden, 15.0, seed + 47)
         )
-        slot_net = (
-            Mlp.from_export(fixed_slot)
-            if fixed_slot is not None
-            else initial_v2_network(SLOT_V2_DIM, hidden, 20.0, seed + 29)
-        )
+        active_nets = [None, None, router_net]
+        fixed_models = [fixed_disp, fixed_slot, None]
     else:
-        disp_net = (
-            Mlp.from_export(fixed_disp)
-            if fixed_disp is not None
-            else initial_network([-0.25, -1, -0.25, 3.5, 2, 0, -0.12])
-        )
-        slot_net = (
-            Mlp.from_export(fixed_slot)
-            if fixed_slot is not None
-            else initial_network([-0.6, -1, -0.25, -0.15, 0.1, 0])
-        )
+        if mode == "v2":
+            disp_net = (
+                Mlp.from_export(fixed_disp)
+                if fixed_disp is not None
+                else initial_v2_network(DISPATCH_V2_DIM, hidden, 25.0, seed + 11)
+            )
+            slot_net = (
+                Mlp.from_export(fixed_slot)
+                if fixed_slot is not None
+                else initial_v2_network(SLOT_V2_DIM, hidden, 20.0, seed + 29)
+            )
+        else:
+            disp_net = (
+                Mlp.from_export(fixed_disp)
+                if fixed_disp is not None
+                else initial_network([-0.25, -1, -0.25, 3.5, 2, 0, -0.12])
+            )
+            slot_net = (
+                Mlp.from_export(fixed_slot)
+                if fixed_slot is not None
+                else initial_network([-0.6, -1, -0.25, -0.15, 0.1, 0])
+            )
 
-    active_nets = [
-        disp_net if role in ("both", "dispatcher") else None,
-        slot_net if role in ("both", "slotter") else None,
-    ]
-    fixed_models = [
-        None if role in ("both", "dispatcher") else fixed_disp,
-        None if role in ("both", "slotter") else fixed_slot,
-    ]
+        active_nets = [
+            disp_net if role in ("both", "dispatcher") else None,
+            slot_net if role in ("both", "slotter") else None,
+        ]
+        fixed_models = [
+            None if role in ("both", "dispatcher") else fixed_disp,
+            None if role in ("both", "slotter") else fixed_slot,
+        ]
 
     center = pack_params(active_nets)
     sigma = np.full(center.shape, sigma_init, dtype=np.float64)
@@ -376,10 +388,15 @@ def train(
     for model in winner:
         if model is not None:
             write(out / (model["name"] + ".json"), model)
-    d, s = winner
     report["test_seeds"] = test
-    eval_list = [(None, None), (d, None), (None, s), winner]
-    report["test"] = dict(zip(["baseline", "dispatcher", "slotter", "both"], evaluate(env, test, eval_list)))
+    if role == "router":
+        d, s, r = winner
+        eval_list = [(None, None, None), (d, s, None), (None, None, r), (d, s, r)]
+        report["test"] = dict(zip(["baseline", "macro", "router", "all"], evaluate(env, test, eval_list)))
+    else:
+        d, s = winner
+        eval_list = [(None, None), (d, None), (None, s), winner]
+        report["test"] = dict(zip(["baseline", "dispatcher", "slotter", "both"], evaluate(env, test, eval_list)))
     write(out / "progress.json", report)
     return report
 
@@ -397,7 +414,7 @@ if __name__ == "__main__":
     parser.add_argument("--rate", type=float, default=720)
     parser.add_argument("--algorithm", choices=("cem", "es"), default="es")
     parser.add_argument("--mode", choices=("v1", "v2"), default="v2")
-    parser.add_argument("--role", choices=("both", "dispatcher", "slotter"), default="both")
+    parser.add_argument("--role", choices=("both", "dispatcher", "slotter", "router"), default="both")
     parser.add_argument("--hidden", type=int, default=16)
     parser.add_argument("--sigma", type=float, default=0.08)
     parser.add_argument("--sigma-min", type=float, default=0.02)
@@ -405,6 +422,8 @@ if __name__ == "__main__":
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--init-dispatcher", type=Path, default=None)
     parser.add_argument("--init-slotter", type=Path, default=None)
+    parser.add_argument("--init-router", type=Path, default=None)
+    parser.add_argument("--fixed-pilot", type=Path, default=None)
     parser.add_argument("--physical", action="store_true")
     parser.add_argument("--preset", default="hub")
     parser.add_argument("--fleets", type=int, nargs="+", default=[20, 60])
@@ -430,6 +449,7 @@ if __name__ == "__main__":
             drain_seconds=args.drain_seconds,
             jobs=args.jobs,
             threads=args.threads,
+            fixed_pilot=args.fixed_pilot,
         )
     else:
         env = ovo.PyVecMacroEnv(
@@ -457,4 +477,5 @@ if __name__ == "__main__":
         weight_decay=args.weight_decay,
         init_dispatcher=args.init_dispatcher,
         init_slotter=args.init_slotter,
+        init_router=args.init_router,
     )

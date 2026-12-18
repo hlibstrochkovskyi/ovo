@@ -255,6 +255,7 @@ pub struct TrafficCoordinator {
     agent_reserved_aisles: Vec<SmallVec<[AisleId; 4]>>,
     colocated: Vec<SmallVec<[NodeId; 2]>>,
     scratch: SippScratch,
+    pub router: Option<crate::nn::NeuralRouter>,
 }
 
 impl TrafficCoordinator {
@@ -355,6 +356,7 @@ impl TrafficCoordinator {
             agent_reserved_aisles: vec![SmallVec::new(); n_agents],
             colocated: colocated_nodes(&world.topology),
             scratch: SippScratch::new(world.topology.nodes.len()),
+            router: None,
         }
     }
 
@@ -1106,7 +1108,55 @@ impl TrafficCoordinator {
                 } else {
                     0.0
                 };
-                let score_v = arrive_v + (g - ready) + transit_pen + cong_pen + pressure;
+                let neural_pen = if let Some(router) = &self.router {
+                    let horizon_end = ready + 20.0;
+                    let mut res_count = 0u32;
+                    for cg in [e.conflict_group, graph.nodes[v.index()].conflict_group] {
+                        if cg.is_valid() && cg.index() < self.group_reservations.len() {
+                            for r in &self.group_reservations[cg.index()] {
+                                if r.holder != agent && r.end_s > ready && r.start_s < horizon_end {
+                                    res_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    let lock_state = self
+                        .lock_blocker(agent, e.conflict_group)
+                        .or_else(|| self.lock_blocker(agent, graph.nodes[v.index()].conflict_group))
+                        .map_or(0.0, |(holder, _)| {
+                            if self.waiting_on[holder.index()].is_valid() {
+                                1.0
+                            } else {
+                                0.5
+                            }
+                        });
+                    let aisle_c =
+                        if e.aisle_id.is_valid() && e.aisle_id.index() < self.aisle_congestion.len()
+                        {
+                            self.aisle_congestion[e.aisle_id.index()]
+                        } else {
+                            0.0
+                        };
+                    let feat = [
+                        (e.length_m / 20.0).clamp(0.0, 2.0),
+                        if e.kind == EdgeKind::Highway { 1.0 } else { 0.0 },
+                        if e.kind == EdgeKind::RackAisle {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        (graph.outgoing(v).len() as f32 / 4.0).clamp(0.0, 2.0),
+                        aisle_c,
+                        (res_count as f32 / 4.0).clamp(0.0, 3.0),
+                        lock_state,
+                        ((earliest_depart - ready) / 10.0).clamp(0.0, 3.0),
+                    ];
+                    router.edge_penalty(&feat)
+                } else {
+                    0.0
+                };
+                let score_v =
+                    arrive_v + (g - ready) + transit_pen + cong_pen + pressure + neural_pen;
                 let vi = v.index();
                 let prev_best = if self.scratch.node_stamps[vi] == stamp {
                     self.scratch.best_g[vi]

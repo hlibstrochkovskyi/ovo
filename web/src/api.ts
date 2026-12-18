@@ -141,6 +141,7 @@ export interface Status {
   pilot: string;
   dispatcher?: string;
   slotter?: string;
+  router?: string;
   shield_enabled: boolean;
   latest_tick: number;
   active_tasks: number;

@@ -44,6 +44,13 @@ impl TimedInput {
             input: Input::SwapPilotNeural { model },
         }
     }
+
+    pub fn swap_router_neural(tick: u64, model: ovo_sim::nn::MlpModel) -> Self {
+        Self {
+            tick,
+            input: Input::SwapRouterNeural { model },
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +85,7 @@ pub struct RunReport {
     pub pilot: &'static str,
     pub dispatcher: &'static str,
     pub slotter: &'static str,
+    pub router: &'static str,
     pub shield_enabled: bool,
     pub latest_tick: u64,
     pub input_count: usize,
@@ -113,6 +121,11 @@ impl Session {
             pilot: self.sim.pilot.name(),
             dispatcher: self.sim.dispatcher.name(),
             slotter: self.sim.slotter.name(),
+            router: if self.sim.traffic.router.is_some() {
+                "neural_sipp_router"
+            } else {
+                "sipp_heuristic"
+            },
             shield_enabled: self.sim.engine.config.shield.enabled,
             latest_tick: self.latest_tick,
             input_count: self.inputs.len(),

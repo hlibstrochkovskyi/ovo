@@ -346,6 +346,10 @@ impl WarehouseSimulation {
         self.pilot = pilot;
     }
 
+    pub fn swap_router(&mut self, router: Option<crate::nn::NeuralRouter>) {
+        self.traffic.router = router;
+    }
+
     pub fn set_shield_enabled(&mut self, enabled: bool) {
         self.engine.config.shield.enabled = enabled;
     }

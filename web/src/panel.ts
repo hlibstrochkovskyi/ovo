@@ -170,6 +170,35 @@ export class Panel {
         this.toast(`Pilot unavailable: ${error instanceof Error ? error.message : error}`);
       }
     };
+    el("ai-heuristic").onclick = async () => {
+      await this.control({ action: "swap_dispatcher_heuristic" });
+      await this.control({ action: "swap_slotter_heuristic" });
+      await this.control({ action: "swap_router_heuristic" });
+      await this.control({ action: "swap_pilot_deterministic" });
+    };
+    el("ai-router").onclick = async () => {
+      try {
+        await this.control({ action: "swap_router_neural", model: await api.shippedModel("router") });
+      } catch (error) {
+        this.toast(`Router unavailable: ${error instanceof Error ? error.message : error}`);
+      }
+    };
+    el("ai-stack").onclick = async () => {
+      try {
+        const [disp, slot, rtr, plt] = await Promise.all([
+          api.shippedModel("dispatcher"),
+          api.shippedModel("slotter"),
+          api.shippedModel("router"),
+          api.shippedModel("warehouse"),
+        ]);
+        await this.control({ action: "swap_dispatcher_neural", model: disp });
+        await this.control({ action: "swap_slotter_neural", model: slot });
+        await this.control({ action: "swap_router_neural", model: rtr });
+        await this.control({ action: "swap_pilot_neural", model: plt });
+      } catch (error) {
+        this.toast(`AI stack unavailable: ${error instanceof Error ? error.message : error}`);
+      }
+    };
     el<HTMLInputElement>("pilot-file").onchange = async (e) => {
       const input = e.target as HTMLInputElement;
       const file = input.files?.[0];
@@ -298,6 +327,12 @@ export class Panel {
     }
     el("pilot-algorithm").classList.toggle("on", s.pilot !== "neural_mlp_pilot");
     el("pilot-rl").classList.toggle("on", s.pilot === "neural_mlp_pilot");
+    const hasRouter = s.router === "neural_sipp_router";
+    const hasMacro = s.dispatcher === "neural_topk_dispatcher" && s.slotter === "neural_topk_slotter";
+    const hasFullAi = hasRouter && hasMacro && s.pilot === "neural_mlp_pilot";
+    el("ai-heuristic").classList.toggle("on", !hasRouter && !hasMacro && s.pilot !== "neural_mlp_pilot");
+    el("ai-router").classList.toggle("on", hasRouter && !hasFullAi);
+    el("ai-stack").classList.toggle("on", hasFullAi);
     el("shield").classList.toggle("on", s.shield_enabled);
     el("shield").textContent = s.shield_enabled ? "Safety shield on" : "Safety shield off";
     const tiles: [string, string, string?][] = [

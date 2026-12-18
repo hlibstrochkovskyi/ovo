@@ -235,7 +235,12 @@ async fn execute() -> Result<()> {
     let report = state.report().await;
     let start = report.kpi.tick;
     let mut models = Vec::new();
-    for flag in ["--pilot-model", "--dispatcher-model", "--slotter-model"] {
+    for flag in [
+        "--pilot-model",
+        "--dispatcher-model",
+        "--slotter-model",
+        "--router-model",
+    ] {
         if let Some(path) = options.take(flag) {
             if report.latest_tick > start {
                 return Err(format!(
@@ -248,6 +253,7 @@ async fn execute() -> Result<()> {
             models.push(match flag {
                 "--pilot-model" => TimedInput::swap_pilot_neural(start, model),
                 "--dispatcher-model" => TimedInput::swap_dispatcher_neural(start, model),
+                "--router-model" => TimedInput::swap_router_neural(start, model),
                 _ => TimedInput::swap_slotter_neural(start, model),
             });
         }

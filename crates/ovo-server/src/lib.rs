@@ -14,7 +14,7 @@ use ovo_sim::collision::{SimView, cast_virtual_lidar};
 use ovo_sim::engine::SimConfig;
 use ovo_sim::kpi::KpiSnapshot;
 use ovo_sim::nn::{
-    MICRO_OBS_DIM, MlpModel, NeuralDispatcher, NeuralPilot, NeuralSlotter,
+    MICRO_OBS_DIM, MlpModel, NeuralDispatcher, NeuralPilot, NeuralRouter, NeuralSlotter,
 };
 use ovo_sim::pilot::DeterministicPilot;
 use ovo_sim::replay::{PackedForkliftFrame, ReplayRecorder};
@@ -103,6 +103,10 @@ enum Input {
     SwapDispatcherNeural {
         model: MlpModel,
     },
+    SwapRouterHeuristic,
+    SwapRouterNeural {
+        model: MlpModel,
+    },
 }
 
 enum Effect {
@@ -156,6 +160,7 @@ impl Input {
             Self::SwapPilotNeural { model } => model.check_shape(MICRO_OBS_DIM, 2, 256),
             Self::SwapSlotterNeural { model } => model.check_slotter_shape(),
             Self::SwapDispatcherNeural { model } => model.check_dispatcher_shape(),
+            Self::SwapRouterNeural { model } => model.check_router_shape(),
             _ => Ok(()),
         }
     }
@@ -225,6 +230,10 @@ impl Input {
                 sim.swap_dispatcher(Box::new(NeuralDispatcher {
                     scorer: model.clone(),
                 }))
+            }
+            Self::SwapRouterHeuristic => sim.swap_router(None),
+            Self::SwapRouterNeural { model } => {
+                sim.swap_router(Some(NeuralRouter::new(model.clone())))
             }
         }
         Effect::Control
@@ -373,6 +382,7 @@ const SHIPPED_MANEUVER: &str = include_str!("../../../models/maneuver_pilot.json
 const SHIPPED_CROSSING: &str = include_str!("../../../models/shared_crossing.json");
 const SHIPPED_DISPATCHER: &str = include_str!("../../../models/dispatcher.json");
 const SHIPPED_SLOTTER: &str = include_str!("../../../models/slotter.json");
+const SHIPPED_ROUTER: &str = include_str!("../../../models/router.json");
 
 async fn shipped_pilot() -> impl IntoResponse {
     (
@@ -389,6 +399,7 @@ async fn shipped_model(Path(name): Path<String>) -> Result<impl IntoResponse, St
         "crossing" => SHIPPED_CROSSING,
         "dispatcher" => SHIPPED_DISPATCHER,
         "slotter" => SHIPPED_SLOTTER,
+        "router" => SHIPPED_ROUTER,
         _ => return Err(StatusCode::NOT_FOUND),
     };
     Ok((

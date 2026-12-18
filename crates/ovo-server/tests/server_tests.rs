@@ -850,6 +850,7 @@ async fn experiments_api_lists_configs_serves_runs_and_guards_names() {
         "crossing",
         "dispatcher",
         "slotter",
+        "router",
     ] {
         let model = call(
             &app,
@@ -860,6 +861,29 @@ async fn experiments_api_lists_configs_serves_runs_and_guards_names() {
         .await;
         assert!(model["layers"].is_array());
     }
+    let router_model = call(&app, "/api/models/router", Value::Null, StatusCode::OK).await;
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"swap_router_neural","model":router_model}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        call(&app, "/api/sim/status", Value::Null, StatusCode::OK).await["router"],
+        "neural_sipp_router"
+    );
+    call(
+        &app,
+        CONTROL,
+        json!({"action":"swap_router_heuristic"}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        call(&app, "/api/sim/status", Value::Null, StatusCode::OK).await["router"],
+        "sipp_heuristic"
+    );
     call(
         &app,
         "/api/models/unknown",
