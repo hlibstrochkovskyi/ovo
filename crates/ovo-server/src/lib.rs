@@ -626,6 +626,7 @@ struct AgentTelemetryResponse {
     task: Option<TaskView>,
     lidar_ranges: Vec<f32>,
     time: ovo_sim::diagnostics::AgentTime,
+    activity: Vec<[u64; 6]>,
     sweep: Vec<[[f32; 2]; 4]>,
     waiting_group: Option<u32>,
     route_points: Vec<[f32; 2]>,
@@ -718,6 +719,7 @@ async fn agent_telemetry(
         task,
         lidar_ranges: lidar.to_vec(),
         time: sim.diagnostics.agents[idx],
+        activity: session.history.activity(idx, &sim.diagnostics.agents[idx]),
         sweep: analytics::sweep(sim, idx),
         waiting_group: Some(sim.traffic.waiting_for_group[idx])
             .filter(|g| g.is_valid())

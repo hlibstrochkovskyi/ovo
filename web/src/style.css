@@ -242,3 +242,6 @@ button.primary.on::before { width: 3px; height: 10px; border: solid currentColor
 #shift-options:not([hidden]) { display: grid; gap: 8px; }
 #shift-options p { align-self: center; }
 #shift-operations { white-space: pre-line; font-variant-numeric: tabular-nums; color: var(--muted); line-height: 1.5; }
+.activity { display: block; width: 100%; shape-rendering: crispEdges; }
+.activity-key { display: flex; flex-wrap: wrap; gap: 3px 12px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+.activity-key i { display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: 2px; }

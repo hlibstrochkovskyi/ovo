@@ -5,9 +5,23 @@ use ovo_sim::diagnostics::{AgentTime, CELL_METRES, CellTime};
 use ovo_sim::kinematics::integrate_arc;
 use std::fmt::Write;
 
+type Totals = [u64; 6];
+type Sample = (KpiSnapshot, Box<[Totals]>);
+
+fn totals(t: &AgentTime) -> Totals {
+    [
+        t.moving_ticks,
+        t.docking_ticks,
+        t.wait_ticks,
+        t.charging_ticks,
+        t.fault_ticks,
+        t.idle_ticks,
+    ]
+}
+
 pub(super) struct History {
     period: u64,
-    rows: Vec<KpiSnapshot>,
+    rows: Vec<Sample>,
 }
 
 impl History {
@@ -23,12 +37,37 @@ impl History {
         }
         if self.rows.len() >= 2048 {
             self.period = self.period.saturating_mul(2);
-            self.rows.retain(|row| row.tick.is_multiple_of(self.period));
+            self.rows
+                .retain(|(row, _)| row.tick.is_multiple_of(self.period));
         }
-        self.rows.push(KpiSnapshot::collect(sim));
+        self.rows.push((
+            KpiSnapshot::collect(sim),
+            sim.diagnostics.agents.iter().map(totals).collect(),
+        ));
+    }
+
+    pub fn activity(&self, idx: usize, current: &AgentTime) -> Vec<Totals> {
+        let mut result = Vec::new();
+        let stride = self.rows.len().div_ceil(96).max(1);
+        let mut previous = [0; 6];
+        for sample in self
+            .rows
+            .iter()
+            .step_by(stride)
+            .skip(1)
+            .map(|(_, agents)| agents[idx])
+            .chain([totals(current)])
+        {
+            let delta = std::array::from_fn(|i| sample[i] - previous[i]);
+            if delta != [0; 6] {
+                result.push(delta);
+            }
+            previous = sample;
+        }
+        result
     }
     fn snapshot(&self, sim: &WarehouseSimulation) -> Vec<KpiSnapshot> {
-        let mut rows = self.rows.clone();
+        let mut rows: Vec<_> = self.rows.iter().map(|(row, _)| *row).collect();
         rows.push(KpiSnapshot::collect(sim));
         rows
     }

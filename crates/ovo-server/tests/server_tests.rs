@@ -703,12 +703,30 @@ async fn analytics_rewind_with_the_physical_state_and_export_numeric_samples() {
     assert_eq!(before["history"].as_array().unwrap().len(), 4);
     assert_eq!(before["history"][3]["tick"], 450);
     assert_eq!(before["agents"][0]["idle_ticks"], 450);
+    let agent = "/api/sim/agent/0/telemetry";
+    let activity = call(&app, agent, Value::Null, ok).await["activity"].clone();
+    assert_eq!(
+        activity,
+        json!([
+            [0, 0, 0, 0, 0, 200],
+            [0, 0, 0, 0, 0, 200],
+            [0, 0, 0, 0, 0, 50]
+        ])
+    );
     call(&app, CONTROL, json!({"action":"seek","tick":1}), ok).await;
     let early = call(&app, url, Value::Null, ok).await;
     assert_eq!(early["history"].as_array().unwrap().len(), 2);
     assert_eq!(early["agents"][0]["idle_ticks"], 1);
+    assert_eq!(
+        call(&app, agent, Value::Null, ok).await["activity"],
+        json!([[0, 0, 0, 0, 0, 1]])
+    );
     call(&app, CONTROL, json!({"action":"seek","tick":450}), ok).await;
     assert_eq!(call(&app, url, Value::Null, ok).await, before);
+    assert_eq!(
+        call(&app, agent, Value::Null, ok).await["activity"],
+        activity
+    );
     let response = app
         .oneshot(
             Request::get("/api/sim/history.csv")

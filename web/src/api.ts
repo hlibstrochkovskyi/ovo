@@ -167,6 +167,7 @@ export interface Times {
 }
 export interface Telemetry {
   time?: Times;
+  activity?: number[][];
   sweep?: Vec2[][];
   waiting_group?: number | null;
   forklift_id: number;

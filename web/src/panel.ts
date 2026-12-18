@@ -56,6 +56,32 @@ function clock(seconds: number) {
   return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
+function activityChart(t: Telemetry) {
+  if (!t.activity?.length || !t.tick) return "";
+  const names = ["Travel", "Handling", "Waiting", "Charge", "Fault", "Idle"];
+  const colors = ["#5fc2f2", "#58ddad", "#e7ae54", "#b39bff", "#ff726d", "#49596a"];
+  const totals = names.map(() => 0);
+  const dt = t.tick_seconds ?? 0.05;
+  let tick = 0;
+  const bars = t.activity.map((times) => {
+    const duration = times.reduce((a, b) => a + b, 0);
+    const start = tick;
+    tick += duration;
+    let y = 0;
+    const rects = times.map((n, i) => {
+      if (!n) return "";
+      totals[i] += n;
+      const height = 32 * n / duration;
+      y += height;
+      return `<rect x="${300 * start / t.tick}" y="${32 - y}" width="${300 * duration / t.tick}" height="${height}" fill="${colors[i]}"/>`;
+    }).join("");
+    const label = times.map((n, i) => n ? names[i] + " " + (n * dt).toFixed(1) + " s" : "").filter(Boolean);
+    return `<g><title>${clock(start * dt)} – ${clock(tick * dt)} · ${label.join(" · ")}</title>${rects}</g>`;
+  }).join("");
+  const key = totals.map((n, i) => n ? `<span><i style="background:${colors[i]}"></i>${names[i]} ${(100 * n / tick).toFixed(1)}%</span>` : "").join("");
+  return `<h4>Activity · 0 to ${clock(tick * dt)}</h4><svg class="activity" viewBox="0 0 300 32" role="img" aria-label="Time spent by activity">${bars}</svg><div class="activity-key">${key}</div>`;
+}
+
 function traceRow(t: Trace, hasBlockerIds: boolean) {
   const name = REASONS[t.reason_code] ?? `${words(t.layer)} ${t.reason_code}`;
   const other = t.reason_code === 101 && hasBlockerIds ? ` from forklift #${t.chosen_id}`
@@ -360,7 +386,8 @@ export class Panel {
         <dt>Battery</dt><dd><div class="meter"><div style="width:${soc}%"></div></div>${soc}%</dd>
       </dl>
       <div class="chips">${chips}</div>
-      <h4>Why — decision log</h4>
+      ${activityChart(t)}
+      <h4>Decision log</h4>
       <ul class="traces">${t.recent_traces.slice().reverse().map((row) => traceRow(row, "stopped_by" in t)).join("") || `<li class="muted">No decisions yet</li>`}</ul>`;
     card.scrollTop = scroll;
   }
