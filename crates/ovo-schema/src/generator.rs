@@ -41,6 +41,18 @@ impl Default for MegaWarehouseConfig {
 }
 
 impl MegaWarehouseConfig {
+    pub fn large() -> Self {
+        Self {
+            width_m: 300.,
+            depth_m: 200.,
+            forklift_count: 320,
+            charger_count: 60,
+            inbound_docks: 20,
+            outbound_docks: 20,
+            ..Self::default()
+        }
+    }
+
     pub fn hub() -> Self {
         MegaWarehouseConfig {
             width_m: 120.0,

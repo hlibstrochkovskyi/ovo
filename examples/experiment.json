@@ -1,0 +1,17 @@
+{
+  "plan": "waves.json",
+  "preset": "hub",
+  "fleet": [20, 40, 60],
+  "aisle_m": [4.1],
+  "chargers": ["original"],
+  "policies": {
+    "heuristic": {},
+    "dispatcher": {"dispatcher": "../models/dispatcher.json"},
+    "slotter": {"slotter": "../models/slotter.json"},
+    "both": {"dispatcher": "../models/dispatcher.json", "slotter": "../models/slotter.json"}
+  },
+  "seeds": [7, 13],
+  "drain_seconds": 300,
+  "threads": 2,
+  "costs": {"vehicle_hour": 4.0, "kwh": 0.25}
+}

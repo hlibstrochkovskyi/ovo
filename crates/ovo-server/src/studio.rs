@@ -39,15 +39,7 @@ async fn preset(Path(name): Path<String>) -> Result<Json<LayoutSpec>, StatusCode
             g_shaped: true,
             ..MegaWarehouseConfig::hub()
         },
-        "large" => MegaWarehouseConfig {
-            width_m: 300.,
-            depth_m: 200.,
-            forklift_count: 320,
-            charger_count: 60,
-            inbound_docks: 20,
-            outbound_docks: 20,
-            ..Default::default()
-        },
+        "large" => MegaWarehouseConfig::large(),
         _ => return Err(StatusCode::NOT_FOUND),
     };
     Ok(Json(mega_warehouse_spec(&cfg)))

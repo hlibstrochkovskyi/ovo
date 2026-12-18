@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OVO · Physical shift comparison</title>
+<style>
+:root { color-scheme: dark; font: 14px/1.5 system-ui,sans-serif; background: #101721; color: #e3edf6; }
+body { margin: auto; max-width: 1240px; padding: 3vw; }
+header,nav { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+header { border-bottom: 1px solid #364451; padding-bottom: 16px; }
+strong { color:#80d2ff; } h1 { font-size: 19px; font-weight: 580; margin:0 auto 0 0; }
+a { color: #90d9ff; } p, small, label { color:#aabed0; }
+nav { margin: 24px 0 12px; }
+select { padding:7px; color:inherit; background:#1b2835; border:1px solid #435466; border-radius:4px; }
+main { overflow-x:auto; }
+table { width:100%; border-spacing:0; text-align:right; white-space:nowrap; font-variant-numeric: tabular-nums; }
+th,td { border-bottom:1px solid #2d3844; padding:9px; }
+th { color:#aabed0; font-size:12px; font-weight:500; }
+td:first-child, th:first-child { text-align:left; }
+tr:hover { background:#1b2634; }
+td.metric { min-width: 165px; }
+.bar { background:linear-gradient(to right,#25536a var(--w),transparent var(--w)); padding:3px 6px; border-left:2px solid #73d6ff; }
+.warn { color:#ffc16a; }
+</style>
+<header><strong>OVO</strong><h1>Physical shift comparison</h1><a href="runs.csv">Raw CSV</a><a href="summary.json">Summary JSON</a><a href="manifest.json">Inputs</a></header>
+<p id="info"></p>
+<nav><label>Metric <select id="metric"></select></label><label>Policy <select id="policy"><option value="">All policies</option></select></label><label>Order <select id="sort"><option value="fleet">Fleet size</option><option value="high">Highest first</option><option value="low">Lowest first</option></select></label></nav>
+<main><table>
+<thead><tr><th>Policy</th><th>Fleet</th><th>Aisle (m)</th><th>Chargers</th><th id="field"></th><th>Orders/h ± SD</th><th>Unfulfilled</th><th>Deadlocks</th><th>Collisions</th></tr></thead>
+<tbody></tbody></table></main>
+<p id="note"></p>
+<small>Values are means over matched seeds. Throughput includes the drain period. Unfulfilled includes rejected, expired, out-of-stock and unfinished requests. The cost estimate covers fleet time and energy. Distributed charging exchanges charger locations with evenly sampled parking bays, which can also change initial vehicle positions.</small>
+<script>
+const data = __EXPERIMENT__;
+const $=id=>document.getElementById(id);
+const fields={orders_per_hour:"Orders/h",putaways_per_hour:"Putaways/h",unfulfilled:"Unfulfilled",traffic_wait_s:"Waiting (s)",deadlocks_broken:"Deadlocks broken",safety_shield_triggers:"Shield interventions",total_energy_wh:"Energy (Wh)",real_time_factor:"Simulation speed (×)"};
+if(Object.keys(data.costs).length) fields.cost_per_completion="Cost per completion";
+for(const [key,name] of Object.entries(fields)) $("metric").add(new Option(name,key));
+for(const policy of new Set(data.groups.map(g=>g.policy))) $("policy").add(new Option(policy,policy));
+$("info").textContent=data.groups.length+" complete groups · "+data.seeds.length+" seeds · "+data.failed+" failed runs · "+data.duration+" min of demand + "+data.drain+" s drain";
+if(data.failed)$("info").className="warn";
+const fmt=v=>v==null?"—":v.toLocaleString("en",{maximumFractionDigits:2});
+$("note").textContent=data.smallest_fleet_at_95pct_peak_orders==null?"No qualifying group.":"Smallest fleet reaching 95% of peak mean orders/h among collision-free groups · "+data.smallest_fleet_at_95pct_peak_orders+" trucks";
+function render(){
+  const k=$("metric").value;
+  $("field").textContent=fields[k];
+  const rows=data.groups.filter(g=>!$("policy").value||g.policy===$("policy").value);
+  const max=Math.max(1,...rows.map(r=>r[k]??0));
+  const order=$("sort").value;
+  rows.sort((a,b)=>order==="fleet"?a.fleet-b.fleet:a[k]==null?1:b[k]==null?-1:(a[k]-b[k])*(order==="high"?-1:1));
+  const body=document.querySelector("tbody");
+  body.replaceChildren();
+  for(const g of rows){
+    const row=body.insertRow();
+    for(const text of [g.policy,g.fleet,g.aisle_m??"As built",g.chargers])row.insertCell().textContent=text;
+    const cell=row.insertCell();
+    cell.className="metric";
+    const bar=document.createElement("div");
+    bar.className="bar"; bar.style.setProperty("--w",100*g[k]/max+"%");bar.textContent=fmt(g[k]);cell.append(bar);
+    row.insertCell().textContent=fmt(g.orders_per_hour)+" ± "+fmt(g.orders_per_hour_sd);
+    for(const v of [g.unfulfilled,g.deadlocks_broken,g.total_collisions])row.insertCell().textContent=fmt(v);
+    if(g.total_collisions)row.lastChild.className="warn";
+  }
+}
+document.querySelector("nav").onchange=render;
+render();
+</script>
+</html>

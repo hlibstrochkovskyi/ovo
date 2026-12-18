@@ -29,7 +29,9 @@ ovo-server shift [--hours 8] [--rate 300] [--fill 0.45] [--skus 500] [--seed 42]
 ovo-server layout [--format json|yaml]
 ovo-server validate
 
-Choose --preset hub|mega|school or --layout FILE.json|FILE.yaml for any new session.
+Choose --preset hub|mega|large|school or --layout FILE.json|FILE.yaml for any new session.
+Generated warehouses support --fleet N, --aisle-width M and --chargers N.
+For paired physical experiments use python3 training/experiment.py examples/experiment.json --out training/runs/comparison
 The default hub has 64 forklifts. The server listens on localhost and starts paused.
 Serve opens Mission Control at the root URL from web/dist or --web DIR.
 Use --demo to queue inbound pallets across the available inbound docks.
@@ -105,12 +107,23 @@ impl Options {
                 LayoutSpec::from_json(&text)?
             });
         }
-        match self.take("--preset").as_deref().unwrap_or("hub") {
-            "hub" => Ok(mega_warehouse_spec(&MegaWarehouseConfig::hub())),
-            "mega" => Ok(mega_warehouse_spec(&MegaWarehouseConfig::default())),
-            "school" => Ok(driving_school_spec(4.2)),
-            other => Err(format!("unknown preset {other}").into()),
+        let mut cfg = match self.take("--preset").as_deref().unwrap_or("hub") {
+            "hub" => MegaWarehouseConfig::hub(),
+            "mega" => MegaWarehouseConfig::default(),
+            "large" => MegaWarehouseConfig::large(),
+            "school" => return Ok(driving_school_spec(4.2)),
+            other => return Err(format!("unknown preset {other}").into()),
+        };
+        cfg.forklift_count = self.number("--fleet", cfg.forklift_count)?;
+        cfg.aisle_width_m = self.number("--aisle-width", cfg.aisle_width_m)?;
+        cfg.charger_count = self.number("--chargers", cfg.charger_count)?;
+        if !(1..=512).contains(&cfg.forklift_count)
+            || !(1..=256).contains(&cfg.charger_count)
+            || !(1.0..=30.0).contains(&cfg.aisle_width_m)
+        {
+            return Err("expected 1–512 forklifts, 1–256 chargers and 1–30 m aisles".into());
         }
+        Ok(mega_warehouse_spec(&cfg))
     }
 }
 
@@ -267,7 +280,13 @@ async fn execute() -> Result<()> {
         state.run_until(events, start).await?;
         return serve(state, port, web).await;
     }
-    let ticks = options.number("--ticks", default_ticks)?;
+    let mut ticks = options.number("--ticks", default_ticks)?;
+    if default_ticks > 0 {
+        let drain = options.number("--drain-seconds", 0u32)?;
+        ticks = ticks
+            .checked_add((f64::from(drain) / f64::from(report.tick_seconds)).round() as u64)
+            .ok_or("drain duration overflow")?;
+    }
     let end = start.checked_add(ticks).ok_or("tick overflow")?;
     let save = options.take("--save");
     options.finish()?;
