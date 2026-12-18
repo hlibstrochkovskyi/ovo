@@ -1,0 +1,15 @@
+{
+  "plan": "waves.json",
+  "preset": "hub",
+  "fleet": [20, 40, 60],
+  "aisle_m": [4.1],
+  "chargers": ["original"],
+  "policies": {
+    "algorithm": {},
+    "warehouse_pilot": {"pilot": "../models/warehouse_pilot.json"},
+    "maneuver_pilot": {"pilot": "../models/maneuver_pilot.json"}
+  },
+  "seeds": [7, 13],
+  "drain_seconds": 300,
+  "threads": 2
+}

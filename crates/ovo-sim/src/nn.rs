@@ -407,7 +407,10 @@ impl MotionPilot for NeuralPilot {
             if self.model.forward_stack::<256>(&obs, &mut act).is_ok() {
                 let speed = act[0].clamp(-1., 1.) * spec.max_speed_empty_mps;
                 let steer = act[1].clamp(-1., 1.) * spec.max_steer_rad();
-                if speed * cmd.target_v_rear > 0.0 && (steer - cmd.target_steer_rad).abs() < 0.25 {
+                if speed * cmd.target_v_rear > 0.0
+                    && speed.abs() >= 0.35 * cmd.target_v_rear.abs()
+                    && (steer - cmd.target_steer_rad).abs() < 0.25
+                {
                     cmd.target_v_rear = speed.signum() * speed.abs().min(cmd.target_v_rear.abs());
                     cmd.target_steer_rad = steer;
                 }
@@ -432,12 +435,28 @@ impl MotionPilot for NeuralPilot {
             world.pallets[load.archetype_idx as usize].length_m,
         );
         let goal_z = world.slots.pos_z[task.source_slot.index()];
+        if goal_z > 0.1 && (f.mast_h[agent_idx] - goal_z).abs() > 0.15 {
+            return cmd;
+        }
         let mut obs = [0.0f32; MICRO_OBS_DIM];
         build_micro_observation(view, agent_idx, goal_pose, goal_z, &mut obs);
         let mut act = [0.0f32; 2];
         if self.model.forward_stack::<256>(&obs, &mut act).is_ok() {
-            cmd.target_v_rear = act[0].clamp(-1.0, 1.0) * spec.max_speed_empty_mps;
-            cmd.target_steer_rad = act[1].clamp(-1.0, 1.0) * spec.max_steer_rad();
+            let max_v = if f.mast_h[agent_idx] > spec.elevated_threshold_m {
+                spec.max_elevated_speed_mps
+            } else {
+                spec.max_speed_empty_mps
+            };
+            let speed = act[0].clamp(-1.0, 1.0) * spec.max_speed_empty_mps;
+            let steer = act[1].clamp(-1.0, 1.0) * spec.max_steer_rad();
+            if speed * cmd.target_v_rear > 0.0
+                && speed.abs() >= 0.35 * cmd.target_v_rear.abs()
+                && (steer - cmd.target_steer_rad).abs() < 0.25
+            {
+                cmd.target_v_rear = speed.signum()
+                    * speed.abs().min(cmd.target_v_rear.abs().max(0.25)).min(max_v);
+                cmd.target_steer_rad = steer;
+            }
         }
         cmd
     }

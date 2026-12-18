@@ -8,6 +8,7 @@ use ovo_sim::wms::CommandAck;
 use std::sync::Arc;
 
 const PILOT: &[u8] = include_bytes!("../../../models/driving_school_pilot.json");
+const WAREHOUSE_PILOT: &[u8] = include_bytes!("../../../models/warehouse_pilot.json");
 
 #[test]
 fn shipped_school_pilot_completes_warehouse_putaways() {
@@ -60,4 +61,41 @@ fn shipped_school_pilot_completes_warehouse_putaways() {
             "{address}: {insert_ticks}"
         );
     }
+}
+
+#[test]
+fn unified_warehouse_pilot_completes_multi_truck_wave_shift() {
+    use ovo_sim::shift::ShiftPlan;
+    use ovo_sim::shift::operations::OperationsPlan;
+    let model = MlpModel::from_bytes(WAREHOUSE_PILOT).unwrap();
+    model.check_shape(MICRO_OBS_DIM, 2, 256).unwrap();
+    let cfg = MegaWarehouseConfig {
+        forklift_count: 8,
+        ..MegaWarehouseConfig::hub()
+    };
+    let world = Arc::new(compile_layout(&mega_warehouse_spec(&cfg)).unwrap());
+    let mut sim = WarehouseSimulation::new(world, Default::default());
+    sim.engine.config.parallel = false;
+    sim.swap_pilot(Box::new(NeuralPilot::new(model)));
+    sim.start_shift(ShiftPlan {
+        hours: 0.12,
+        start_hour: 9.0,
+        inbound_per_hour: 40.0,
+        outbound_per_hour: 60.0,
+        initial_fill: 0.25,
+        skus: 40,
+        seed: 7,
+        operations: Some(OperationsPlan {
+            wave_minutes: 3,
+            burst_share: 0.6,
+            ..Default::default()
+        }),
+    })
+    .unwrap();
+    for _ in 0..10000 {
+        sim.step();
+    }
+    assert!(sim.wms.completed_putaways >= 2);
+    assert!(sim.wms.completed_orders >= 2);
+    assert_eq!(sim.engine.total_collisions, 0);
 }
