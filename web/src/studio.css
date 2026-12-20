@@ -43,7 +43,7 @@
   background: var(--panel);
   padding: 4px 6px;
   color: var(--text);
-  font: 11px var(--mono);
+  font-size: 11px;
   width: 100%;
 }
 #studio #project-name {

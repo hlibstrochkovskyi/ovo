@@ -116,7 +116,8 @@
 }
 .exp-card strong {
   display: block;
-  font: 600 16px var(--mono);
+  font-size: 16px;
+  font-weight: 600;
   margin-top: 2px;
 }
 .exp-chart {

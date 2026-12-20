@@ -372,7 +372,13 @@ export class Panel {
     el("ai-stack").classList.toggle("on", hasFullAi);
     const badge = el("ai-badge");
     if (badge) {
-      badge.textContent = `D:${hasDisp ? "RL" : "H"} S:${hasSlot ? "RL" : "H"} R:${hasRouter ? "RL" : "H"} P:${hasPilot ? "RL" : "A"}`;
+      const parts = [
+        hasDisp && "Disp",
+        hasSlot && "Slot",
+        hasRouter && "Router",
+        hasPilot && "Pilot",
+      ].filter(Boolean);
+      badge.textContent = hasFullAi ? "All RL" : parts.length ? parts.join(" · ") : "Heuristic";
     }
     el("shield").classList.toggle("on", s.shield_enabled);
     el("shield").textContent = s.shield_enabled ? "Shield: ON" : "Shield: OFF";

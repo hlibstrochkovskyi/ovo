@@ -47,7 +47,6 @@
   background: var(--panel);
   border-radius: 3px;
   padding: 4px 6px;
-  font-family: var(--mono);
 }
 #lab #lab-seed {
   width: 80px;
@@ -100,7 +99,8 @@
 }
 #lab-state {
   color: var(--accent);
-  font: 500 10px var(--mono);
+  font-size: 10px;
+  font-weight: 500;
 }
 .lab-stage {
   display: grid;
