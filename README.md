@@ -45,7 +45,7 @@ Click a forklift in the [viewer](crates/ovo-server/src/lib.rs) to see its route 
 The [driving network](models/warehouse_pilot.json) takes 52 inputs $x$, including lidar readings, truck motion and target position. It predicts two corrections $f_\theta(x)$, one for speed and one for steering. The pilot scales them and adds them to the controller’s normalized command $u_0$.
 
 $$
-\hat u = \mathrm{clip}(u_0 + 0.55\,f_\theta(x), -1, 1)
+\hat u = \mathrm{clip}(u_0 + 0.55\cdot f_\theta(x), -1, 1)
 $$
 
 Each network output lies between −1 and 1, so it can change either command by at most 0.55 on that scale. The controller rejects proposals that reverse direction or steer too far from the original command. A separate [safety check](crates/ovo-sim/src/shield.rs) can still brake.
@@ -78,16 +78,16 @@ Both jobs had the same priority and urgency. The shorter loaded trip gave job 36
 
 The [pilot](training/train_pilot.py) first copies an expert controller. Then it drives and learns from the expert’s corrections, a method called DAgger. [PPO fine-tuning](training/finetune_ppo.py) can further adjust the pilot using rewards from simulated maneuvers.
 
-The [fleet trainer](training/train_macro.py) scores dispatch, storage and routing over a whole shift. In the physical simulation, each shipped order or pallet put away earns one point. If $N$ is their combined count, the score is
+The [fleet trainer](training/train_macro.py) scores dispatch, storage and routing over a whole shift. In the physical simulation, each shipped order or pallet put away earns one point. If $`N`$ is their combined count, the score is
 
-$$
+```math
 \begin{aligned}
-R &= N - 0.5T - W/600 - D/40 \\
+R &= N - 0.5T - W/600 - D/40 \\[2pt]
   &\quad - 2\ln(1 + H/20) - 50K
 \end{aligned}
-$$
+```
 
-The penalties cover late orders $T$, combined seconds waiting in traffic $W$, deadlocks broken $D$, safety interventions $H$ and collisions $K$. Ten trucks waiting one minute each cost one point, cancelling the gain from one extra shipment.
+The penalties cover late orders $`T`$, combined seconds waiting in traffic $`W`$, deadlocks broken $`D`$, safety interventions $`H`$ and collisions $`K`$. Ten trucks waiting one minute each cost one point, cancelling the gain from one extra shipment.
 
 The trainer tests two versions of the same model on identical orders. It adds a small random change to the weights in one version and subtracts it in the other. The difference in their ranks tells the trainer which direction to favor. This is an evolution strategy.
 
