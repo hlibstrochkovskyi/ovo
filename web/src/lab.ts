@@ -14,6 +14,7 @@ type Model = { name: string; version: number; pilot_stages?: number[]; layers: u
 type Frame = { tick: number; trucks: number[][]; lidar: number[]; reward: number };
 type Trial = {
   frames: Frame[];
+  lidar_height_m?: number;
   world: World;
   slot: number | null;
   goal: { x: number; y: number; yaw: number };
@@ -151,7 +152,7 @@ class Replay {
     );
   }
   show(tick: number, height: number, side: number) {
-    const { frames, slot } = this.trial;
+    const { frames, slot, lidar_height_m = 0.4 } = this.trial;
     const f = frames[Math.min(tick, frames.length - 1)];
     for (let i = 0; i < f.trucks.length; i++) {
       const truck = f.trucks[i],
@@ -164,9 +165,9 @@ class Replay {
     const [x, y, yaw, speed] = f.trucks[0];
     const attr = this.lidar.geometry.getAttribute("position");
     f.lidar.forEach((dist, i) => {
-      const angle = yaw + (i * Math.PI) / 16;
-      attr.setXYZ(2 * i, x, y, 0.28);
-      attr.setXYZ(2 * i + 1, x + dist * Math.cos(angle), y + dist * Math.sin(angle), 0.28);
+      const angle = yaw + (i * 2 * Math.PI) / f.lidar.length;
+      attr.setXYZ(2 * i, x, y, lidar_height_m);
+      attr.setXYZ(2 * i + 1, x + dist * Math.cos(angle), y + dist * Math.sin(angle), lidar_height_m);
     });
     attr.needsUpdate = true;
     this.lidar.visible = input("lab-radar").checked;

@@ -1,4 +1,4 @@
-use crate::collision::{SimView, cast_virtual_lidar};
+use crate::collision::{LIDAR_RANGE_M, LIDAR_RAYS, SimView, lidar_scan};
 use crate::engine::ideal_dock_pose;
 use crate::kinematics::ControlCmd;
 use crate::pilot::DeterministicPilot;
@@ -16,7 +16,7 @@ use ovo_schema::spec::VelocityClass;
 use ovo_schema::world::CompiledWorld;
 use serde::{Deserialize, Serialize};
 
-pub const MICRO_OBS_DIM: usize = 52;
+pub const MICRO_OBS_DIM: usize = 20 + LIDAR_RAYS;
 pub const SLOT_FEAT_DIM: usize = 6;
 pub const SLOT_FEAT_V2_DIM: usize = 14;
 pub const DISPATCH_FEAT_DIM: usize = 7;
@@ -354,9 +354,9 @@ pub fn build_micro_observation(
     out[18] = (world.static_sdf.sample(fork_tip_l) / 3.0).clamp(-1.0, 1.0);
     out[19] = (world.static_sdf.sample(fork_tip_r) / 3.0).clamp(-1.0, 1.0);
 
-    let lidar = cast_virtual_lidar::<32>(view, agent_idx, 12.0);
+    let lidar = lidar_scan(view, agent_idx);
     for (k, &r) in lidar.iter().enumerate() {
-        out[20 + k] = (r / 12.0).clamp(0.0, 1.0);
+        out[20 + k] = (r / LIDAR_RANGE_M).clamp(0.0, 1.0);
     }
 }
 
@@ -508,7 +508,7 @@ impl MotionPilot for NeuralPilot {
                 let brake_v =
                     ovo_schema::geom::sqrt_f32(2.0 * spec.max_decel_mps2 * 0.7 * dist_to_stop);
                 let min_sdf = obs[14..20].iter().copied().fold(1.0f32, f32::min) * 3.0;
-                let front_clear = obs[20].min(obs[21]).min(obs[51]) * 12.0;
+                let front_clear = obs[20].min(obs[21]).min(obs[MICRO_OBS_DIM - 1]) * LIDAR_RANGE_M;
                 let open_corridor = !parking
                     && cmd.target_v_rear > 0.0
                     && !turning

@@ -193,6 +193,10 @@ export interface Telemetry {
     target: string | null;
     created_tick: number;
   } | null;
+  x: number;
+  y: number;
+  yaw: number;
+  lidar_height_m?: number;
   lidar_ranges: number[];
   route_points: Vec2[];
   recent_traces: Trace[];

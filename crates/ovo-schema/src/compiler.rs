@@ -448,6 +448,12 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
     let bay_obbs: Vec<Obb2> = bays.iter().map(|b| b.obb).collect();
     let bay_grid = StaticSpatialGrid::build(bounds, 4.0, &bay_obbs);
 
+    // Index each slot once, including docks and staging lanes. Occupancy changes at runtime.
+    let slot_centers: Vec<_> = (0..slots.len())
+        .map(|i| Obb2::new(Vec2::new(slots.pos_x[i], slots.pos_y[i]), Vec2::ZERO, 0.0))
+        .collect();
+    let slot_center_grid = StaticSpatialGrid::build(bounds, 4.0, &slot_centers);
+
     let fleet_spawns = resolve_fleet_spawns(
         spec,
         &parking_bays,
@@ -468,6 +474,7 @@ pub fn compile_layout(spec: &LayoutSpec) -> Result<CompiledWorld, SchemaError> {
         uprights,
         upright_grid,
         bay_grid,
+        slot_center_grid,
         zones,
         racks,
         bays,

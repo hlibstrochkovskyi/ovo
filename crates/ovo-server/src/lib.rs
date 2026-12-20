@@ -10,7 +10,7 @@ use ovo_schema::geom::Vec2;
 use ovo_schema::ids::ForkliftId;
 use ovo_schema::spec::{LayoutSpec, WmsCommand};
 use ovo_schema::validator::ValidationReport;
-use ovo_sim::collision::{SimView, cast_virtual_lidar};
+use ovo_sim::collision::{LIDAR_HEIGHT_M, SimView, lidar_scan};
 use ovo_sim::engine::SimConfig;
 use ovo_sim::kpi::KpiSnapshot;
 use ovo_sim::nn::{
@@ -658,6 +658,7 @@ struct AgentTelemetryResponse {
     fault_until_tick: Option<u64>,
     tick_seconds: f32,
     task: Option<TaskView>,
+    lidar_height_m: f32,
     lidar_ranges: Vec<f32>,
     time: ovo_sim::diagnostics::AgentTime,
     activity: Vec<[u64; 6]>,
@@ -696,7 +697,7 @@ async fn agent_telemetry(
         spatial: &sim.engine.spatial,
         obstacles: &sim.engine.obstacle_bodies,
     };
-    let lidar = cast_virtual_lidar::<32>(view, idx, 15.0);
+    let lidar = lidar_scan(view, idx);
     let route_points = sim.traffic.routes[idx]
         .as_ref()
         .map(|r| {
@@ -751,6 +752,7 @@ async fn agent_telemetry(
             .filter(|&until| until > sim.engine.tick),
         tick_seconds: sim.engine.config.dt,
         task,
+        lidar_height_m: LIDAR_HEIGHT_M,
         lidar_ranges: lidar.to_vec(),
         time: sim.diagnostics.agents[idx],
         activity: session.history.activity(idx, &sim.diagnostics.agents[idx]),

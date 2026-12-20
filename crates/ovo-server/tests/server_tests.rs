@@ -390,6 +390,14 @@ async fn mission_control_reads_world_occupancy_agents_and_static_files() {
     )
     .await;
     assert_eq!(agent.get("stopped_by"), Some(&Value::Null));
+    assert!((agent["lidar_height_m"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+    let ranges = agent["lidar_ranges"].as_array().unwrap();
+    assert_eq!(ranges.len(), 32);
+    assert!(
+        ranges
+            .iter()
+            .all(|r| (0.0..=12.0).contains(&r.as_f64().unwrap()))
+    );
     assert_eq!(agent["task"]["kind"], "Putaway");
     assert_eq!(agent["pilot"], "deterministic_rear_steer_pilot");
     assert!(agent["task"]["target"].is_string());
@@ -791,6 +799,7 @@ async fn school_compares_matching_initial_states_without_mutating_the_live_wareh
     let mut trial = json!({"episodes":3,"stage":8,"width":4.2,"seed":123,"shield":true});
     let reference = call(&app, url, trial.clone(), ok).await;
     assert_eq!(reference["success"], 3);
+    assert!((reference["lidar_height_m"].as_f64().unwrap() - 0.4).abs() < 1e-6);
     assert_eq!(
         reference["frames"][0]["trucks"].as_array().unwrap().len(),
         2

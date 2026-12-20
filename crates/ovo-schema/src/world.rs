@@ -291,6 +291,7 @@ pub struct CompiledWorld {
     pub uprights: Vec<Obb2>,
     pub upright_grid: StaticSpatialGrid,
     pub bay_grid: StaticSpatialGrid,
+    pub slot_center_grid: StaticSpatialGrid,
     pub zones: Vec<CompiledZone>,
     pub racks: Vec<CompiledRackRow>,
     pub bays: Vec<CompiledBay>,

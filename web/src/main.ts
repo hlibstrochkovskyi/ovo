@@ -300,20 +300,22 @@ function drawTelemetry(t: Telemetry) {
   const f = t.forklift_id * 4;
   const x = fleet.current[f];
   const y = fleet.current[f + 1];
-  const yaw = fleet.current[f + 2];
+
   const route = routeLine.geometry.getAttribute("position") as THREE.BufferAttribute;
   const points = Math.min(MAX_ROUTE - 1, t.route_points.length);
   route.setXYZ(0, x, y, 0.08);
   for (let k = 0; k < points; k++) route.setXYZ(k + 1, t.route_points[k][0], t.route_points[k][1], 0.08);
   route.needsUpdate = true;
   routeLine.geometry.setDrawRange(0, points > 0 ? points + 1 : 0);
+  // Ranges belong to the sampled pose, even while the fleet interpolates between frames.
+  const z = t.lidar_height_m ?? 0.4;
   const rays = lidarLines.geometry.getAttribute("position") as THREE.BufferAttribute;
   const n = Math.min(MAX_RAYS, t.lidar_ranges.length);
   for (let k = 0; k < n; k++) {
-    const a = yaw + (k / t.lidar_ranges.length) * Math.PI * 2;
+    const a = t.yaw + (k / t.lidar_ranges.length) * Math.PI * 2;
     const r = t.lidar_ranges[k];
-    rays.setXYZ(2 * k, x, y, 0.4);
-    rays.setXYZ(2 * k + 1, x + Math.cos(a) * r, y + Math.sin(a) * r, 0.4);
+    rays.setXYZ(2 * k, t.x, t.y, z);
+    rays.setXYZ(2 * k + 1, t.x + Math.cos(a) * r, t.y + Math.sin(a) * r, z);
   }
   rays.needsUpdate = true;
   lidarLines.geometry.setDrawRange(0, 2 * n);
@@ -358,9 +360,11 @@ async function pollAgent() {
       }
     } catch {
       telemetry = null;
+      lidarLines.geometry.setDrawRange(0, 0);
+      dirty = true;
     }
   }
-  setTimeout(pollAgent, 250);
+  setTimeout(pollAgent, selected !== null && showLidar ? 50 : 250);
 }
 pollAgent();
 

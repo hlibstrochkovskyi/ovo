@@ -1,7 +1,7 @@
 use crate::kinematics::compute_mast_stages;
 use crate::spatial::DynamicSpatialHash;
 use crate::state::{ForkliftStateSoA, PalletStore, SlotOccupancy, SlotStateSoA};
-use ovo_schema::geom::{Obb2, Pose2D, Vec2, sincos_f32};
+use ovo_schema::geom::{Aabb2, Obb2, Pose2D, Vec2, sincos_f32};
 use ovo_schema::ids::{ForkliftId, PalletId, SlotId};
 use ovo_schema::spec::{PalletSpec, VehicleSpec};
 use ovo_schema::world::CompiledWorld;
@@ -287,6 +287,56 @@ pub fn ray_obb_distance(origin: Vec2, dir: Vec2, obb: Obb2, max_dist: f32) -> Op
     }
 }
 
+pub const LIDAR_HEIGHT_M: f32 = 0.4;
+pub const LIDAR_RANGE_M: f32 = 12.0;
+pub const LIDAR_RAYS: usize = 32;
+
+pub fn lidar_scan(view: SimView<'_>, agent_idx: usize) -> [f32; LIDAR_RAYS] {
+    cast_virtual_lidar(view, agent_idx, LIDAR_RANGE_M)
+}
+
+// Horizontal slice through the load or forks, tilted about the mast base.
+fn lidar_front_slice(view: SimView<'_>, i: usize) -> Option<Obb2> {
+    let f = view.forklifts;
+    let spec = &view.world.vehicles[f.archetype_idx[i] as usize];
+    let (length, width, height) = match view.pallets.get(f.carried_pallet[i]) {
+        Some(record) => {
+            let p = &view.world.pallets[record.archetype_idx as usize];
+            (p.length_m, p.width_m, p.height_m)
+        }
+        None => (
+            spec.fork_length_m,
+            spec.fork_spacing_m + spec.fork_width_m,
+            spec.fork_thickness_m,
+        ),
+    };
+    let (s, c) = sincos_f32(f.mast_tilt_deg[i].to_radians());
+    // At local distance u along the forks, local height is (scan_z + u sin θ) / cos θ.
+    let bottom = f.mast_h[i] * c - LIDAR_HEIGHT_M;
+    let top = bottom + height * c;
+    let (near, far) = if s.abs() < 1e-7 {
+        if bottom > 0.0 || top < 0.0 {
+            return None;
+        }
+        (0.0, length)
+    } else {
+        let a = bottom / s;
+        let b = top / s;
+        (a.min(b).max(0.0), a.max(b).min(length))
+    };
+    if near >= far {
+        return None;
+    }
+    let along = |u| spec.front_overhang_m + (u + LIDAR_HEIGHT_M * s) / c;
+    Some(Obb2::from_local_box(
+        f.pose(i),
+        along(near),
+        along(far),
+        -width * 0.5,
+        width * 0.5,
+    ))
+}
+
 pub fn cast_virtual_lidar<const RAYS: usize>(
     view: SimView<'_>,
     agent_idx: usize,
@@ -300,19 +350,50 @@ pub fn cast_virtual_lidar<const RAYS: usize>(
     let origin = pose.position();
     let mut ranges = [max_range_m; RAYS];
 
-    let mut nearby = smallvec::SmallVec::<[Obb2; 16]>::new();
+    let mut nearby = smallvec::SmallVec::<[Obb2; 32]>::new();
+    // Mask the sensor's own chassis, but a low carried load occludes forward rays.
+    if forklifts.carried_pallet[agent_idx].is_valid() {
+        nearby.extend(lidar_front_slice(view, agent_idx));
+    }
     spatial.query_radius(origin, max_range_m + 3.5, |other_raw| {
-        if other_raw as usize == agent_idx {
+        let oi = other_raw as usize;
+        if oi == agent_idx {
             return;
         }
-        let oi = other_raw as usize;
-        let o_pose = forklifts.pose(oi);
-        let o_spec = &world.vehicles[forklifts.archetype_idx[oi] as usize];
-        let o_carried = pallets
-            .get(forklifts.carried_pallet[oi])
-            .map(|r| &world.pallets[r.archetype_idx as usize]);
-        nearby.push(o_spec.chassis_obb(o_pose));
-        nearby.push(forklift_front_obb(o_spec, o_pose, o_carried));
+        let spec = &world.vehicles[forklifts.archetype_idx[oi] as usize];
+        nearby.push(spec.chassis_obb(forklifts.pose(oi)));
+        nearby.extend(lidar_front_slice(view, oi));
+    });
+
+    // A pallet can protrude into the scan even when its center is outside the range.
+    let margin = world
+        .pallets
+        .iter()
+        .map(|p| 0.5 * Vec2::new(p.length_m, p.width_m).norm())
+        .fold(0.0, f32::max);
+    let radius = max_range_m + margin;
+    let search = Aabb2::from_center_half(origin, Vec2::new(radius, radius));
+    world.slot_center_grid.query_aabb(search, |raw| {
+        let i = raw as usize;
+        let z = world.slots.pos_z[i];
+        if z > LIDAR_HEIGHT_M
+            || !matches!(
+                view.slots.occupancy[i],
+                SlotOccupancy::Occupied | SlotOccupancy::ReservedOutbound
+            )
+        {
+            return;
+        }
+        let Some(record) = pallets.get(view.slots.pallet_id[i]) else {
+            return;
+        };
+        let p = &world.pallets[record.archetype_idx as usize];
+        if z + p.height_m >= LIDAR_HEIGHT_M {
+            let body = slot_pallet_obb(world, i, Some(p));
+            if body.center.distance_sq(origin) <= radius * radius {
+                nearby.push(body);
+            }
+        }
     });
     nearby.extend(
         view.obstacles

@@ -1,4 +1,5 @@
 use super::*;
+use ovo_sim::collision::{LIDAR_RANGE_M, LIDAR_RAYS};
 use ovo_sim::micro_env::{CurriculumStage, MicroArena, VecMicroEnv};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -45,7 +46,7 @@ struct Trial {
 struct Frame {
     tick: u32,
     trucks: Vec<[f32; 9]>,
-    lidar: [f32; 32],
+    lidar: [f32; LIDAR_RAYS],
     reward: f32,
 }
 impl Frame {
@@ -68,7 +69,7 @@ impl Frame {
                     ]
                 })
                 .collect(),
-            lidar: std::array::from_fn(|i| obs[20 + i] * 12.0),
+            lidar: std::array::from_fn(|i| obs[20 + i] * LIDAR_RANGE_M),
             reward,
         }
     }
@@ -142,7 +143,7 @@ fn run_trial(trial: Trial, stage: CurriculumStage) -> Result<Json<Value>, Error>
         }
     }
     Ok(Json(
-        json!({"world":world,"goal":goal,"partner_goal":partner_goal,"slot":slot,"dt":a.engine.config.dt,"frames":frames,"outcome":outcome,"success":success,"collisions":collisions,"timeouts":timeout,"shield":shield,"episodes":trial.episodes,"mean_steps":steps as f64/trial.episodes as f64,"mean_reward":reward/trial.episodes as f64}),
+        json!({"world":world,"goal":goal,"partner_goal":partner_goal,"slot":slot,"dt":a.engine.config.dt,"lidar_height_m":LIDAR_HEIGHT_M,"frames":frames,"outcome":outcome,"success":success,"collisions":collisions,"timeouts":timeout,"shield":shield,"episodes":trial.episodes,"mean_steps":steps as f64/trial.episodes as f64,"mean_reward":reward/trial.episodes as f64}),
     ))
 }
 
