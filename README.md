@@ -1,6 +1,8 @@
 # OVO
 
-OVO is a warehouse simulator for autonomous forklifts. Run the same shift twice, change how the fleet picks jobs or routes around traffic, and count how many orders make it out the door.
+## Abstract
+
+OVO simulates autonomous forklifts sharing a warehouse. We ran 30 shifts to see how dispatch, storage, routing and driving decisions affect the number of orders shipped. With 20 trucks, the fleet shipped the most orders on average when all four models were enabled. With 40 or 60 trucks, enabling only the learned router worked best.
 
 ![Three loaded forklifts passing each other between the racks and the shipping docks](docs/media/traffic.webp)
 
@@ -38,7 +40,13 @@ About 80 seconds into the shift, forklift **006** picks up the pallet at dock **
 
 Click a forklift to see its planned route in blue and **32 lidar rays** in red. Watch the rays from **016** shorten as **035** passes. The [viewer](crates/ovo-server/src/lib.rs) shows up to 15 m. The [pilot](crates/ovo-sim/src/nn.rs) uses a 12 m range. The clip runs at 2× speed.
 
-The pilot adjusts the driving controller’s speed and steering commands. A separate [safety check](crates/ovo-sim/src/shield.rs) looks ahead and can brake before a collision.
+The [driving network](models/warehouse_pilot.json) takes 52 inputs $x$, including lidar readings, truck motion and target position. It predicts two corrections $f_\theta(x)$, one for speed and one for steering. The pilot scales them and adds them to the controller’s normalized command $u_0$.
+
+$$
+\hat u = \mathrm{clip}(u_0 + 0.55\,f_\theta(x), -1, 1)
+$$
+
+Each network output lies between −1 and 1, so it can change either command by at most 0.55 on that scale. The controller rejects proposals that reverse direction or steer too far from the original command. A separate [safety check](crates/ovo-sim/src/shield.rs) can still brake.
 
 ## How the fleet picks a job
 
@@ -64,11 +72,22 @@ The [trained dispatcher](models/dispatcher.json) adds $25\tanh(w^\top x + b)$ to
 The rules favored job 37, which had a shorter loaded trip and a tighter deadline. With the model enabled, the truck took job 53.
 
 <details>
-<summary>How the models learn</summary>
+<summary>How the models learn and how a shift is scored</summary>
 
 The [pilot](training/train_pilot.py) first copies an expert controller. Then it drives and learns from the expert’s corrections, a method called DAgger. [PPO fine-tuning](training/finetune_ppo.py) can further adjust the pilot using rewards from simulated maneuvers.
 
-The [fleet trainer](training/train_macro.py) evaluates dispatch, storage and routing over whole shifts. In its evolution strategy, it nudges the weights in opposite directions and tests both versions on the same orders. Completing more jobs helps. Late orders, waiting, deadlocks, safety interventions and collisions all lower the score in the physical simulation.
+The [fleet trainer](training/train_macro.py) scores dispatch, storage and routing over a whole shift. In the physical simulation, each shipped order or pallet put away earns one point. If $N$ is their combined count, the score is
+
+$$
+\begin{aligned}
+R &= N - 0.5T - W/600 - D/40 \\
+  &\quad - 2\ln(1 + H/20) - 50K
+\end{aligned}
+$$
+
+The penalties cover late orders $T$, combined seconds waiting in traffic $W$, deadlocks broken $D$, safety interventions $H$ and collisions $K$. Ten trucks waiting one minute each cost one point, cancelling the gain from one extra shipment.
+
+The trainer tests two versions of the same model on identical orders. It adds a small random change to the weights in one version and subtracts it in the other. The difference in their ranks tells the trainer which direction to favor. This is an evolution strategy.
 
 </details>
 
@@ -90,3 +109,7 @@ python3 training/experiment.py \
 ~~~
 
 Open `training/runs/readme/report.html` for the charts. The [experiment runner](training/experiment.py) also writes `runs.csv` and checks that every run with the same seed received the same orders.
+
+## License
+
+[MIT](LICENSE) © 2026 hlibstrochkovskyi
