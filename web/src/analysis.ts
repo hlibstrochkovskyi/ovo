@@ -148,28 +148,28 @@ export class Analytics {
       if (!res.ok) throw new Error();
       const d: Analysis = await res.json();
       this.data = d;
-      el("sample").textContent = "Tick " + d.tick;
+      el("sample").textContent = "t " + d.tick;
       this.paint();
       this.chart();
       const k = d.history.at(-1)!;
       el("traffic-totals").innerHTML =
-        row("Fleet wait · total", time(k.traffic_wait_s)) +
-        row("Longest wait", time(k.longest_wait_s)) +
-        row("Yields / revoked routes", k.reservations_yielded + " / " + k.routes_revoked) +
-        row("Charging · total", time(k.charging_s)) +
-        row("Order cycle · P95", d.cycle_p95_s == null ? "—" : time(d.cycle_p95_s)) +
-        row("Energy / transfer", fmt(k.energy_per_transfer_wh) + " Wh");
+        row("Wait total", time(k.traffic_wait_s)) +
+        row("Max wait", time(k.longest_wait_s)) +
+        row("Yield / revoke", k.reservations_yielded + " / " + k.routes_revoked) +
+        row("Charging", time(k.charging_s)) +
+        row("Cycle P95", d.cycle_p95_s == null ? "—" : time(d.cycle_p95_s)) +
+        row("Wh / move", fmt(k.energy_per_transfer_wh) + " Wh");
       const queue = d.agents.filter((a) => a.cause).sort((a, b) => b.current_wait_ticks - a.current_wait_ticks);
       el("blockers").innerHTML =
         queue
           .slice(0, 6)
           .map((a) => {
             const cause = a.cause!.replaceAll("_", " ");
-            const by = a.blocker == null ? "" : ` → #${a.blocker}`;
-            const resource = a.waiting_group == null ? "" : ` · group ${a.waiting_group}`;
+            const by = a.blocker == null ? "" : `→#${a.blocker}`;
+            const resource = a.waiting_group == null ? "" : ` · g${a.waiting_group}`;
             return `<button value="${a.id}" class="shift-row"><span>#${a.id}${by} · ${cause}${resource}</span><b>${time(a.current_wait_ticks * d.dt)}</b></button>`;
           })
-          .join("") || "No trucks waiting";
+          .join("") || "None";
       bars("cycle-dist", d.cycle_bins, ["0–1", "1–2", "2–3", "3–5", "5–10", "10–15", "15+"]);
       bars(
         "battery-dist",

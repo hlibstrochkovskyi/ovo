@@ -367,8 +367,8 @@ select("method").onchange = () => {
   const strategy = select("method").value === "macro";
   el("syllabus").hidden = strategy;
   el("train-note").textContent = strategy
-    ? "Event simulation · 20 vehicles · 30 min · 720 arrivals/h. Ranks policy pairs on 8 validation seeds, then tests on 16 fresh seeds."
-    : "Training runs separately from the warehouse. Select any saved version to replay it.";
+    ? "20 units · 30 min · 720/h · 8 val / 16 test seeds"
+    : "";
 };
 async function describePolicies() {
   const s = await api.status();

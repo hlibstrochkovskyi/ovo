@@ -5,7 +5,7 @@
   max-height: none;
   margin: 0;
   border: 0;
-  background: #10161e;
+  background: var(--bg);
   color: var(--text);
   padding: 0;
 }
@@ -20,39 +20,42 @@
 .runs div div {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 #studio header {
-  padding: 10px 14px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--line);
 }
 #studio header b {
-  font-size: 15px;
-  margin-right: 12px;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  margin-right: 10px;
 }
 #studio header b span {
-  margin: 0 6px;
-  color: #63798a;
+  margin: 0 5px;
+  color: var(--muted);
 }
 #studio input:not([type="file"], [type="checkbox"]) {
   min-width: 0;
-  border: 1px solid #344352;
-  border-radius: 4px;
-  background: #101721;
-  padding: 5px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--panel);
+  padding: 4px 6px;
   color: var(--text);
-  font-size: 12px;
+  font: 11px var(--mono);
   width: 100%;
 }
 #studio #project-name {
   flex: 1;
-  max-width: 370px;
+  max-width: 340px;
   margin-right: auto;
+  font-family: inherit;
 }
 #studio .launch {
   background: var(--good);
-  color: #0a2521;
+  color: #091812;
+  border-color: transparent;
   font-weight: 650;
 }
 #studio button:disabled {
@@ -60,19 +63,19 @@
   cursor: default;
 }
 #studio #close-studio {
-  font-size: 19px;
+  font-size: 16px;
   line-height: 1;
 }
 .studio-content {
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 315px;
+  grid-template-columns: minmax(0, 1fr) 300px;
 }
 .drawing {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto auto;
   min-height: 0;
-  background: #141f2b;
+  background: #0e131a;
 }
 .drawing-tools {
   padding: 9px 14px;

@@ -28,10 +28,10 @@ export class ShiftControls {
       fill.disabled = !status.can_seed_inventory;
       if (fill.disabled) fill.value = "0";
       document.getElementById("shift-note")!.textContent = fill.disabled
-        ? "Continuing with existing stock and jobs. Initial fill is available before the first job."
-        : "Initial fill adds pallets to eligible rack slots. The seed reproduces the same demand and stock.";
+        ? "Existing stock retained; init fill disabled."
+        : "";
       document.getElementById("shift-playback")!.textContent = status.running
-        ? "Simulation is running." : "Press Run afterwards to advance time.";
+        ? "Running" : "Paused";
       this.error.hidden = true;
       this.dialog.showModal();
     };
@@ -95,7 +95,7 @@ export class ShiftControls {
     const { shift, kpi } = status;
     const active = shift && kpi.tick < shift.end_tick;
     this.action.hidden = shift === undefined;
-    this.action.textContent = active ? "Stop demand" : "New shift";
+    this.action.textContent = active ? "Stop shift" : "Shift";
     document.getElementById("shift-summary")!.hidden = !shift;
     document.getElementById("shift-policy")!.hidden = kpi.queued_orders == null;
     if (!shift) return;
@@ -103,19 +103,21 @@ export class ShiftControls {
     const elapsed = Math.min(end_tick, kpi.tick) - start_tick;
     const dt = status.tick_seconds!;
     const set = (id: string, value: string) => { document.getElementById("shift-" + id)!.textContent = value; };
-    set("state", shift.stopped ? "Demand stopped" : active ? (status.running ? "Shift active" : "Shift paused") : "Shift ended");
+    set("state", shift.stopped ? "Stopped" : active ? (status.running ? "Active" : "Paused") : "Ended");
     set("time", clock(elapsed * dt) + " / " + clock(Math.round(plan.hours * 3600)));
     const progress = document.querySelector<HTMLProgressElement>("#shift-progress")!;
     progress.max = shift.stopped ? Math.round(plan.hours * 3600 / dt) : end_tick - start_tick;
     progress.value = elapsed;
-    set("parameters", `${plan.inbound_per_hour} in/h · ${plan.outbound_per_hour} out/h · Seed ${plan.seed} · ${shift.seeded_pallets} seeded`);
-    set("in", `${stats.inbound_requested} · ${stats.inbound_rejected} rejected`);
-    set("out", `${stats.outbound_requested} · ${stats.outbound_rejected} rejected`);
-    set("operations", plan.operations
-      ? `${stats.waves_released} waves · ${kpi.queued_orders} queued · ${kpi.expired_orders} expired
-Planned moves · ${stats.replenishments} replenishment · ${stats.reslots} reslot · ${stats.consolidations} consolidation
-Demand ${shift.demand_hash}`
-      : "");
-    set("shortage", stats.outbound_without_stock ? `${stats.outbound_without_stock} without stock` : "");
+    set("parameters", `${plan.inbound_per_hour}/${plan.outbound_per_hour} h⁻¹ · seed ${plan.seed} · ${shift.seeded_pallets} init`);
+    set("in", `${stats.inbound_requested} (${stats.inbound_rejected} rej)`);
+    set("out", `${stats.outbound_requested} (${stats.outbound_rejected} rej)`);
+    const hash = shift.demand_hash ? shift.demand_hash.slice(0, 8) : "";
+    const opsEl = document.getElementById("shift-operations")!;
+    opsEl.title = shift.demand_hash ?? "";
+    opsEl.textContent = plan.operations
+      ? `waves ${stats.waves_released} · q ${kpi.queued_orders} · exp ${kpi.expired_orders}
+rep ${stats.replenishments} · reslot ${stats.reslots} · cons ${stats.consolidations}${hash ? ` · #${hash}` : ""}`
+      : "";
+    set("shortage", stats.outbound_without_stock ? `${stats.outbound_without_stock} stockout` : "");
   }
 }

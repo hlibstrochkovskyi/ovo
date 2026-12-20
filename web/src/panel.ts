@@ -131,7 +131,7 @@ export class Panel {
     addEventListener("keydown", (e) => e.key === "Escape" && this.arm(false));
     el("world-name").textContent = world.name;
     const count = world.forklift_archetypes.length;
-    el("fleet-size").textContent = `${count} forklift${count === 1 ? "" : "s"} · ${world.slots.x.length} slots`;
+    el("fleet-size").textContent = `${count} units · ${world.slots.x.length} slots`;
     const speed = el<HTMLSelectElement>("speed");
     speed.innerHTML = SPEEDS.map((s) => `<option value="${s}">${s}×</option>`).join("");
     el("play").onclick = () => this.control({ action: this.status?.running ? "pause" : "resume" });
@@ -154,7 +154,7 @@ export class Panel {
     timeline.onpointerup = () => {
       if (Number(timeline.value) === this.status?.kpi.tick) this.seeking = false;
     };
-    el("view-mode").onclick = () => (el("view-mode").textContent = actions.toggleView() ? "3D view" : "2D map");
+    el("view-mode").onclick = () => (el("view-mode").textContent = actions.toggleView() ? "3D" : "2D");
     el("pilot-algorithm").onclick = () => this.control({ action: "swap_pilot_deterministic" });
     el("pilot-rl").onclick = async () => {
       try {
@@ -293,7 +293,7 @@ export class Panel {
   private arm(on: boolean) {
     this.armed = on;
     el("obstacle-drop").classList.toggle("on", on);
-    el("obstacle-drop").textContent = on ? "Click the floor… (Esc)" : "Drop obstacle";
+    el("obstacle-drop").textContent = on ? "Click floor (Esc)" : "Place";
     this.actions.armObstacle(on ? OBSTACLE_SIZES[el<HTMLSelectElement>("obstacle-size").value] : null);
   }
 
@@ -304,7 +304,7 @@ export class Panel {
     this.arm(false);
     if (await this.control({ action: "place_obstacle", center: [x, y], size, yaw: 0, duration_ticks })) {
       this.actions.refreshObstacles();
-      this.toast("Obstacle placed — traffic is rerouting");
+      this.toast("Obstacle placed");
     }
   }
 
@@ -328,12 +328,12 @@ export class Panel {
         root.append(item);
       }
       item.querySelector("small")!.textContent =
-        o.until_tick == null ? "until cleared" : clock(Math.max(0, o.until_tick - tick) * dt);
+        o.until_tick == null ? "manual" : clock(Math.max(0, o.until_tick - tick) * dt);
     }
     if (!list.length) {
       const empty = document.createElement("li");
       empty.className = "muted";
-      empty.textContent = "No obstacles";
+      empty.textContent = "None";
       root.append(empty);
     }
   }
@@ -353,7 +353,7 @@ export class Panel {
     el("play").classList.toggle("on", s.running);
     el<HTMLSelectElement>("speed").value = String(s.speed);
     el("clock").textContent = clock(k.sim_time_s);
-    el("tick").textContent = `tick ${k.tick}`;
+    el("tick").textContent = `t ${k.tick}`;
     const timeline = el<HTMLInputElement>("timeline");
     timeline.max = String(Math.max(1, s.latest_tick));
     if (!this.seeking) {
@@ -370,20 +370,24 @@ export class Panel {
     el("ai-heuristic").classList.toggle("on", !hasRouter && !hasDisp && !hasSlot && !hasPilot);
     el("ai-router").classList.toggle("on", hasRouter && !hasFullAi);
     el("ai-stack").classList.toggle("on", hasFullAi);
+    const badge = el("ai-badge");
+    if (badge) {
+      badge.textContent = `D:${hasDisp ? "RL" : "H"} S:${hasSlot ? "RL" : "H"} R:${hasRouter ? "RL" : "H"} P:${hasPilot ? "RL" : "A"}`;
+    }
     el("shield").classList.toggle("on", s.shield_enabled);
-    el("shield").textContent = s.shield_enabled ? "Safety shield on" : "Safety shield off";
+    el("shield").textContent = s.shield_enabled ? "Shield: ON" : "Shield: OFF";
     const tiles: [string, string, string?][] = [
       ["Putaways", String(k.completed_putaways)],
       ["Orders", String(k.completed_orders), `${k.orders_per_hour.toFixed(0)}/h`],
-      ["Order cycle", k.avg_order_cycle_s ? `${k.avg_order_cycle_s.toFixed(0)} s` : "—", `${k.late_orders} late`],
-      ["Inbound queue", String(k.queued_inbound), `${k.pending_tasks} pending`],
-      ["Active tasks", String(s.active_tasks), `${k.awaiting_shipment} to ship`],
-      ["Loaded travel", `${(k.loaded_distance_ratio * 100).toFixed(0)}%`],
-      ["Avg battery", `${(k.avg_soc * 100).toFixed(0)}%`, `${k.charging_agents} charging`],
-      ["Energy", (k.total_energy_wh / 1000).toFixed(1), "kWh"],
-      ["Shield", String(k.safety_shield_triggers), "interventions"],
-      ["Deadlocks", String(k.deadlocks_broken), "broken"],
-      ["Collisions", String(k.total_collisions), k.faulted_agents ? `${k.faulted_agents} faulted` : undefined],
+      ["Cycle", k.avg_order_cycle_s ? `${k.avg_order_cycle_s.toFixed(0)}s` : "—", k.late_orders ? `${k.late_orders} late` : undefined],
+      ["Queue", String(k.queued_inbound), `${k.pending_tasks} pend`],
+      ["Active", String(s.active_tasks), k.awaiting_shipment ? `${k.awaiting_shipment} ship` : undefined],
+      ["Loaded", `${(k.loaded_distance_ratio * 100).toFixed(0)}%`],
+      ["Battery", `${(k.avg_soc * 100).toFixed(0)}%`, k.charging_agents ? `${k.charging_agents} chg` : undefined],
+      ["Energy", `${(k.total_energy_wh / 1000).toFixed(1)} kWh`],
+      ["Shield", String(k.safety_shield_triggers)],
+      ["Deadlocks", String(k.deadlocks_broken)],
+      ["Collisions", String(k.total_collisions), k.faulted_agents ? `${k.faulted_agents} fault` : undefined],
       ["Free slots", String(k.free_rack_slots)],
     ];
     el("kpis").innerHTML = tiles
@@ -407,7 +411,7 @@ export class Panel {
       const remaining = Math.max(0, (until - t.tick) * dt);
       countdown.textContent = `Repair in ${clock(Math.ceil(remaining))}`;
     }
-    action.textContent = until == null ? "Simulate fault" : "Repair now";
+    action.textContent = until == null ? "Fault" : "Repair";
     action.onclick = async () => {
       if (this.status && this.status.latest_tick > this.status.kpi.tick
           && !confirm("This change replaces the recorded future. Continue?")) return;
@@ -433,11 +437,11 @@ export class Panel {
     blocker.hidden = other == null;
     if (other != null) {
       blocker.value = String(other);
-      const reason = t?.stopped_by != null ? "Safety stop" : "Route reserved";
-      blocker.textContent = `${reason} · Inspect forklift #${other}`;
+      const reason = t?.stopped_by != null ? "Shield" : "Lock";
+      blocker.textContent = `${reason} → #${other}`;
     }
     if (id === null) return;
-    el("agent-title").textContent = `Forklift #${id}`;
+    el("agent-title").textContent = `#${id}`;
     if (!t) {
       card.scrollTop = 0;
       el("agent-body").innerHTML = `<p class="muted">Loading…</p>`;

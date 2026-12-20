@@ -8,9 +8,9 @@
     <option value="large">Large · 320</option>
   </select>
   <label class="file">Import<input type="file" id="import-layout" accept=".json,.yaml,.yml"></label>
-  <button id="save-json">JSON ↓</button><button id="save-yaml">YAML ↓</button>
-  <button id="start-draft" class="launch" disabled>Run copy ↗</button>
-  <button id="close-studio" aria-label="Close Studio">×</button>
+  <button id="save-json">JSON</button><button id="save-yaml">YAML</button>
+  <button id="start-draft" class="launch" disabled>Launch</button>
+  <button id="close-studio" aria-label="Close">×</button>
 </header>
 <div class="studio-content">
   <div class="drawing">
@@ -33,11 +33,11 @@
     <div class="pick-object">
       <select id="category" aria-label="Object type"></select>
       <select id="object" aria-label="Selected object"></select>
-      <div><button id="insert">+ New</button><button id="copy">Duplicate</button><button id="remove">Delete</button></div>
+      <div><button id="insert">+ New</button><button id="copy">Clone</button><button id="remove">Delete</button></div>
     </div>
     <div id="fields"></div>
     <div id="asset-editor"></div>
-    <details class="runs" open><summary>Independent runs</summary><div id="run-list"></div></details>
+    <details class="runs" open><summary>Runs</summary><div id="run-list"></div></details>
   </aside>
 </div>
 <footer id="studio-state" role="status"></footer>
