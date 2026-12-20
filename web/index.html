@@ -28,15 +28,6 @@
         <span id="world-name"></span>
         <small id="fleet-size"></small>
       </div>
-      <div class="transport">
-        <span id="link" class="link"></span>
-        <div class="clock"><b id="clock">00:00:00</b><small id="tick">0</small></div>
-        <div class="transport-group">
-          <button id="play" class="primary">Run</button>
-          <button id="step" title="Advance 1 second">+1s</button>
-          <select id="speed" title="Speed"></select>
-        </div>
-      </div>
       <div class="views">
         <button id="fit-view" title="Fit view" aria-label="Fit view"><svg viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg><span>Fit</span></button>
         <button id="view-mode">2D</button>
@@ -247,7 +238,21 @@
       </div>
       <div id="agent-body"></div>
     </article>
-    <footer class="timeline"><input aria-label="Timeline" id="timeline" type="range" min="0" max="1" value="0" /><span id="timeline-label"></span></footer>
+    <footer class="timeline">
+      <div class="transport-group">
+        <button id="play" class="primary" title="Run / Pause (Space)">Run</button>
+        <select id="speed" title="Playback speed"></select>
+      </div>
+      <span id="clock" class="timeline-now">00:00:00</span>
+      <input aria-label="Timeline" id="timeline" type="range" min="0" max="1" value="0" />
+      <div class="timeline-end">
+        <span id="timeline-total" hidden>00:00:00</span>
+        <button id="jump-live" type="button" class="live-pill" disabled>
+          <span id="link" class="link"></span>
+          <span id="live-label">Live</span>
+        </button>
+      </div>
+    </footer>
     <div id="toast" class="toast"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

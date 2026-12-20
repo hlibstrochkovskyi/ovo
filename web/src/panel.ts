@@ -128,31 +128,68 @@ export class Panel {
     this.shifts = new ShiftControls(world, status => this.showStatus(status), message => this.toast(message));
     el("obstacle-drop").onclick = () => this.arm(!this.armed);
     el<HTMLSelectElement>("obstacle-size").onchange = () => this.armed && this.arm(true);
-    addEventListener("keydown", (e) => e.key === "Escape" && this.arm(false));
+    addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        this.arm(false);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        e.metaKey || e.ctrlKey || e.altKey ||
+        target?.closest("input, textarea, select, button, dialog")
+      ) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        this.control({ action: this.status?.running ? "pause" : "resume" });
+      } else if (e.key === "." && this.status && !this.status.running) {
+        e.preventDefault();
+        this.control({ action: "step", ticks: Math.max(1, Math.round(1 / this.tickSeconds())) });
+      }
+    });
     el("world-name").textContent = world.name;
     const count = world.forklift_archetypes.length;
     el("fleet-size").textContent = `${count} units · ${world.slots.x.length} slots`;
     const speed = el<HTMLSelectElement>("speed");
     speed.innerHTML = SPEEDS.map((s) => `<option value="${s}">${s}×</option>`).join("");
     el("play").onclick = () => this.control({ action: this.status?.running ? "pause" : "resume" });
-    el("step").onclick = () => this.control({ action: "step", ticks: Math.max(1, Math.round(1 / this.tickSeconds())) });
     speed.onchange = () => this.control({ action: "speed", ticks_per_step: Number(speed.value) });
     const timeline = el<HTMLInputElement>("timeline");
-    timeline.oninput = () => {
-      this.seeking = true;
-      el("timeline-label").textContent = clock(Number(timeline.value) * this.tickSeconds());
+    const setFill = (val: number, max: number) => {
+      const pct = max > 0 ? Math.max(0, Math.min(100, (100 * val) / max)) : 0;
+      timeline.style.setProperty("--pct", `${pct.toFixed(2)}%`);
     };
-    timeline.onchange = async () => {
-      const target = Number(timeline.value);
+    const seekTo = async (target: number) => {
       const current = this.status?.kpi.tick ?? 0;
       const replay = target < current ? target : target - current;
       if (replay < 4000 || confirm(`Replaying ${replay} ticks holds the simulation for a while. Continue?`)) {
-        await this.control({ action: "seek", tick: target });
+        return await this.control({ action: "seek", tick: target });
       }
+      return false;
+    };
+    timeline.oninput = () => {
+      this.seeking = true;
+      const val = Number(timeline.value);
+      const max = Number(timeline.max) || 1;
+      setFill(val, max);
+      el("clock").textContent = clock(val * this.tickSeconds());
+      el("clock").title = `Tick ${val.toLocaleString()}`;
+      if (this.status) {
+        const total = el("timeline-total");
+        total.hidden = val >= this.status.latest_tick;
+        total.textContent = `/ ${clock(this.status.latest_tick * this.tickSeconds())}`;
+      }
+    };
+    timeline.onchange = async () => {
+      const ok = await seekTo(Number(timeline.value));
       this.seeking = false;
+      if (!ok && this.status) this.showStatus(this.status);
     };
     timeline.onpointerup = () => {
       if (Number(timeline.value) === this.status?.kpi.tick) this.seeking = false;
+    };
+    el("jump-live").onclick = async () => {
+      if (!this.status || this.status.kpi.tick >= this.status.latest_tick) return;
+      await seekTo(this.status.latest_tick);
     };
     el("view-mode").onclick = () => (el("view-mode").textContent = actions.toggleView() ? "3D" : "2D");
     el("pilot-algorithm").onclick = () => this.control({ action: "swap_pilot_deterministic" });
@@ -286,8 +323,17 @@ export class Panel {
 
   private showLink() {
     const on = this.socketUp && this.httpUp;
+    const behind = Boolean(this.status && this.status.kpi.tick < this.status.latest_tick);
     el("link").classList.toggle("on", on);
-    el("link").title = on ? "Connected" : !this.socketUp ? "Frame stream reconnecting" : "Server not responding";
+    const pill = el<HTMLButtonElement>("jump-live");
+    pill.classList.toggle("behind", on && behind);
+    pill.disabled = !on || !behind;
+    pill.title = !on
+      ? (!this.socketUp ? "Frame stream reconnecting" : "Server not responding")
+      : behind
+        ? "Jump back to live head"
+        : "Connected · live";
+    el("live-label").textContent = on ? "Live" : "Offline";
   }
 
   private arm(on: boolean) {
@@ -349,16 +395,23 @@ export class Panel {
     this.refreshDocks();
     this.setOnline(true);
     const k = s.kpi;
+    const dt = this.tickSeconds();
+    const maxTick = Math.max(1, s.latest_tick);
     el("play").textContent = s.running ? "Pause" : "Run";
     el("play").classList.toggle("on", s.running);
     el<HTMLSelectElement>("speed").value = String(s.speed);
-    el("clock").textContent = clock(k.sim_time_s);
-    el("tick").textContent = `t ${k.tick}`;
     const timeline = el<HTMLInputElement>("timeline");
-    timeline.max = String(Math.max(1, s.latest_tick));
+    timeline.max = String(maxTick);
     if (!this.seeking) {
       timeline.value = String(k.tick);
-      el("timeline-label").textContent = `${clock(k.sim_time_s)} / ${clock(s.latest_tick * this.tickSeconds())}`;
+      const pct = s.latest_tick > 0 ? Math.max(0, Math.min(100, (100 * k.tick) / s.latest_tick)) : 0;
+      timeline.style.setProperty("--pct", `${pct.toFixed(2)}%`);
+      el("clock").textContent = clock(k.sim_time_s);
+      el("clock").title = `Tick ${k.tick.toLocaleString()}`;
+      const behind = k.tick < s.latest_tick;
+      const total = el("timeline-total");
+      total.hidden = !behind;
+      total.textContent = `/ ${clock(s.latest_tick * dt)}`;
     }
     el("pilot-algorithm").classList.toggle("on", s.pilot !== "neural_mlp_pilot");
     el("pilot-rl").classList.toggle("on", s.pilot === "neural_mlp_pilot");
