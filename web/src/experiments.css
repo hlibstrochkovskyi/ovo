@@ -32,16 +32,19 @@
   margin: 0 5px;
 }
 .exp-link {
-  color: var(--accent);
+  color: var(--text);
   text-decoration: none;
-  padding: 4px 8px;
-  border: 1px solid var(--line-strong);
-  border-radius: 3px;
+  padding: 0 10px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 6px;
   background: var(--surface);
-  font-size: 11px;
+  font-size: 12px;
 }
 .exp-link:hover {
-  border-color: #4b586d;
+  border-color: var(--line-strong);
   background: var(--surface-hover);
 }
 .exp-grid {
@@ -89,12 +92,17 @@
 .exp-side input[type="number"],
 .exp-side select,
 #sweeps header select {
-  background: var(--panel);
+  background-color: var(--well);
   color: var(--text);
-  border: 1px solid var(--line-strong);
-  border-radius: 3px;
-  padding: 4px 7px;
-  font-size: 11px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0 8px;
+  height: 28px;
+  font-size: 12px;
+}
+.exp-side select,
+#sweeps header select {
+  padding-right: 24px;
 }
 .exp-cards {
   display: grid;
@@ -104,27 +112,25 @@
 .exp-card {
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 3px;
-  padding: 8px 10px;
+  border-radius: 8px;
+  padding: 10px 12px;
 }
 .exp-card span {
   display: block;
   color: var(--muted);
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  font-size: 11px;
 }
 .exp-card strong {
   display: block;
-  font-size: 16px;
+  font-size: 18px;
   font-weight: 600;
   margin-top: 2px;
 }
 .exp-chart {
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 3px;
-  padding: 10px;
+  border-radius: 8px;
+  padding: 12px;
 }
 .exp-chart svg {
   width: 100%;
@@ -134,7 +140,7 @@
 .exp-table-wrap {
   overflow: auto;
   border: 1px solid var(--line);
-  border-radius: 3px;
+  border-radius: 8px;
 }
 .exp-table {
   width: 100%;

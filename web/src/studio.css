@@ -38,12 +38,13 @@
 }
 #studio input:not([type="file"], [type="checkbox"]) {
   min-width: 0;
-  border: 1px solid var(--line-strong);
-  border-radius: 3px;
-  background: var(--panel);
-  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--well);
+  padding: 0 8px;
+  height: 28px;
   color: var(--text);
-  font-size: 11px;
+  font-size: 12px;
   width: 100%;
 }
 #studio #project-name {
@@ -53,10 +54,13 @@
   font-family: inherit;
 }
 #studio .launch {
-  background: var(--accent);
-  color: #ffffff;
-  border-color: var(--accent);
+  background: #f2f2f5;
+  color: #0c0c0e;
+  border-color: transparent;
   font-weight: 600;
+}
+#studio .launch:hover {
+  background: #ffffff;
 }
 #studio button:disabled {
   opacity: 0.4;

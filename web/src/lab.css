@@ -41,12 +41,13 @@
   margin: 0 5px;
 }
 #lab input[type="number"] {
-  width: 60px;
+  width: 64px;
   color: var(--text);
-  border: 1px solid var(--line-strong);
-  background: var(--panel);
-  border-radius: 3px;
-  padding: 4px 6px;
+  border: 1px solid var(--line);
+  background: var(--well);
+  border-radius: 6px;
+  padding: 0 8px;
+  height: 28px;
 }
 #lab #lab-seed {
   width: 80px;
@@ -57,10 +58,13 @@
   font-size: 11px;
 }
 #lab button.run {
-  background: var(--accent);
-  color: #ffffff;
-  border-color: var(--accent);
+  background: #f2f2f5;
+  color: #0c0c0e;
+  border-color: transparent;
   font-weight: 600;
+}
+#lab button.run:hover {
+  background: #ffffff;
 }
 #lab button:disabled {
   opacity: 0.4;

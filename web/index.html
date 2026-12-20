@@ -3,26 +3,33 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%232680eb' d='M1 6 12 0l11 6-11 6zM1 9l10 5v10L1 18zm12 5 10-5v9l-10 6z'/%3E%3C/svg%3E" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23161618'/%3E%3Cpath fill='%23f4f4f6' d='M12 4.5 18.5 8v8L12 19.5 5.5 16V8L12 4.5zm0 2.1L7.5 9.1v5.8l4.5 2.5 4.5-2.5V9.1L12 6.6z'/%3E%3C/svg%3E" />
     <title>OVO</title>
   </head>
   <body>
     <main class="viewport">
       <canvas id="view" aria-label="Warehouse simulation"></canvas>
       <div class="reference" aria-hidden="true">
-        <svg id="axes" width="58" height="58" viewBox="-29 -29 58 58">
-          <g stroke-width="1.5" stroke-linecap="round">
-            <line stroke="#d75a5a"/><line stroke="#4eb585"/><line stroke="#4b94e6"/>
+        <svg id="axes" width="54" height="54" viewBox="-27 -27 54 54">
+          <g stroke-width="1.4" stroke-linecap="round">
+            <line stroke="#e06c75"/><line stroke="#50c896"/><line stroke="#61afef"/>
           </g>
-          <circle r="1.8" fill="#cccccc"/>
-          <text fill="#d75a5a">X</text><text fill="#4eb585">Y</text><text fill="#4b94e6">Z</text>
+          <circle r="1.6" fill="#d4d4d8"/>
+          <text fill="#e06c75">X</text><text fill="#50c896">Y</text><text fill="#61afef">Z</text>
         </svg>
         <span id="scale" hidden></span>
       </div>
     </main>
     <header class="bar">
       <div class="brand">
-        <span class="app-mark" aria-hidden="true">OV</span>
+        <span class="app-mark" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round">
+            <path d="M12 2.5 20.5 7.2v9.6L12 21.5 3.5 16.8V7.2L12 2.5Z"/>
+            <path d="M12 12 20.5 7.2M12 12v9.5M12 12 3.5 7.2"/>
+          </svg>
+        </span>
+        <b>OVO</b>
+        <span class="sep" aria-hidden="true">/</span>
         <span id="world-name"></span>
         <small id="fleet-size"></small>
       </div>
@@ -31,21 +38,21 @@
         <div class="clock"><b id="clock">00:00:00</b><small id="tick">0</small></div>
         <div class="transport-group">
           <button id="play" class="primary">Run</button>
-          <button id="step" title="Advance 1 s">+1s</button>
+          <button id="step" title="Advance 1 second">+1s</button>
           <select id="speed" title="Speed"></select>
         </div>
       </div>
       <div class="views">
         <button id="fit-view" title="Fit view" aria-label="Fit view"><svg viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg><span>Fit</span></button>
         <button id="view-mode">2D</button>
-        <button id="tools" title="Inspector" aria-label="Inspector" aria-expanded="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="1.5"/><path d="M12 3v14"/></svg></button>
+        <button id="tools" title="Inspector" aria-label="Inspector" aria-expanded="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="2"/><path d="M12 3v14"/></svg></button>
       </div>
     </header>
     <aside class="side">
       <div id="model-warning" hidden></div>
       <nav class="tabs" id="workspace-tabs" hidden aria-label="Workspace">
         <div class="tab-group">
-          <button id="operations-tab" aria-pressed="true">Properties</button>
+          <button id="operations-tab" aria-pressed="true">Overview</button>
           <button id="analysis-tab" aria-pressed="false">Analysis</button>
         </div>
         <div class="tab-links">
@@ -54,13 +61,13 @@
           <button id="sweeps-tab">Sweeps</button>
         </div>
       </nav>
-      <a id="return-live" href="/" hidden>Studio run · Return</a>
+      <a id="return-live" href="/" hidden>Studio run, return to live session</a>
       <div id="analysis" hidden>
         <details class="sec" open>
           <summary><span>Overlay</span><small id="sample"></small></summary>
           <div class="sec-body">
             <select id="layer" aria-label="Map overlay">
-              <option value="route">Routes &amp; locks</option>
+              <option value="route">Routes and locks</option>
               <option value="waiting">Wait time</option>
               <option value="moving">Travel time</option>
               <option value="idle">Idle time</option>
@@ -80,24 +87,24 @@
               <option value="orders_per_hour">Orders / h</option>
               <option value="putaways_per_hour">Putaways / h</option>
               <option value="pending_tasks">Pending tasks</option>
-              <option value="avg_order_cycle_s">Cycle (s)</option>
+              <option value="avg_order_cycle_s">Order cycle (s)</option>
               <option value="charging_agents">Charging</option>
-              <option value="energy_per_transfer_wh">Wh / move</option>
+              <option value="energy_per_transfer_wh">Energy / move (Wh)</option>
               <option value="avg_retrieval_height_m">Pick height (m)</option>
-              <option value="safety_shield_triggers">Shield</option>
+              <option value="safety_shield_triggers">Shield triggers</option>
             </select>
             <div id="trend"></div>
             <div id="traffic-totals" class="prop-list"></div>
           </div>
         </details>
         <details class="sec" open>
-          <summary><span>Active Waits</span></summary>
+          <summary><span>Active waits</span></summary>
           <div class="sec-body"><div id="blockers"></div></div>
         </details>
         <details class="sec" open>
           <summary><span>Distributions</span></summary>
           <div class="sec-body">
-            <div class="sub-label">Cycle (min)</div>
+            <div class="sub-label">Cycle time (min)</div>
             <div id="cycle-dist" class="dist"></div>
             <div class="sub-label">Battery (%)</div>
             <div id="battery-dist" class="dist"></div>
@@ -112,7 +119,7 @@
         <details class="sec" open>
           <summary><span>Session</span></summary>
           <div class="sec-body">
-            <div id="kpis" class="prop-grid"></div>
+            <div id="kpis" class="prop-stack"></div>
           </div>
         </details>
         <details class="sec" open>
@@ -127,8 +134,8 @@
               <div id="shift-operations"></div>
             </div>
             <div class="btn-row">
-              <button id="shift-action" hidden>New Shift</button>
-              <a class="recording" href="/api/sim/recording" download="ovo-recording.json" title="Export session recording">Export</a>
+              <button id="shift-action" hidden>New shift</button>
+              <a class="recording" href="/api/sim/recording" download="ovo-recording.json" title="Export recording">Export</a>
             </div>
           </div>
         </details>
@@ -153,18 +160,18 @@
             </div>
             <div class="btn-row">
               <button id="shield" class="toggle-btn">Shield</button>
-              <label class="file">Import…<input id="pilot-file" type="file" accept=".json,application/json" /></label>
+              <label class="file">Import JSON<input id="pilot-file" type="file" accept=".json,application/json" /></label>
             </div>
           </div>
         </details>
         <details class="sec" open>
-          <summary><span>Inbound &amp; Fleet</span></summary>
+          <summary><span>Inbound &amp; fleet</span></summary>
           <div class="sec-body">
             <div class="btn-row">
-              <button id="inbound-6">+6 Pallets</button>
-              <button id="inbound-24">+24 Pallets</button>
+              <button id="inbound-6">+6 pallets</button>
+              <button id="inbound-24">+24 pallets</button>
             </div>
-            <form id="find" class="find"><input id="find-id" type="number" min="0" placeholder="Unit #" /><button>Inspect</button></form>
+            <form id="find" class="find"><input id="find-id" type="number" min="0" placeholder="Forklift #" /><button>Inspect</button></form>
             <details id="dock-details">
               <summary>Docks</summary>
               <div id="dock-content"></div>
@@ -176,9 +183,9 @@
           <div class="sec-body">
             <div class="btn-row">
               <select id="obstacle-size" aria-label="Obstacle size">
-                <option value="box">Box · 1.2 m</option>
-                <option value="spill">Spill · 2.4 m</option>
-                <option value="cleaning">Zone · 4.0 m</option>
+                <option value="box">Box, 1.2 m</option>
+                <option value="spill">Spill, 2.4 m</option>
+                <option value="cleaning">Zone, 4.0 m</option>
               </select>
               <select id="obstacle-duration" aria-label="Duration">
                 <option value="60">1 min</option>
@@ -186,22 +193,22 @@
                 <option value="0">Manual</option>
               </select>
             </div>
-            <button id="obstacle-drop" class="wide">Place Obstacle</button>
+            <button id="obstacle-drop" class="wide">Place obstacle</button>
             <ul id="obstacle-list" class="obstacles"></ul>
           </div>
         </details>
         <div class="legend">
-          <span><i style="background:#2d9d78"></i>Normal</span>
-          <span><i style="background:#8b7ad8"></i>Yield</span>
-          <span><i style="background:#e68619"></i>Shield</span>
-          <span><i style="background:#38a9c4"></i>Charge</span>
-          <span><i style="background:#d7373f"></i>Fault</span>
+          <span><i style="background:#34c38f"></i>Normal</span>
+          <span><i style="background:#9d8cf2"></i>Yield</span>
+          <span><i style="background:#e5a93c"></i>Shield</span>
+          <span><i style="background:#38bcd4"></i>Charge</span>
+          <span><i style="background:#e5534b"></i>Fault</span>
         </div>
       </div>
     </aside>
     <dialog id="shift-dialog" aria-labelledby="shift-heading">
       <form id="shift-form">
-        <header><h2 id="shift-heading">New Shift</h2><button id="shift-close" type="button" aria-label="Close">×</button></header>
+        <header><h2 id="shift-heading">New shift</h2><button id="shift-close" type="button" aria-label="Close">×</button></header>
         <div class="shift-fields">
           <label>Start<input name="start" type="time" required value="09:00"></label>
           <label>Duration (min)<input name="minutes" type="number" min="1" max="4320" value="60" required></label>
@@ -222,8 +229,8 @@
               <label>Charge gap (s)<input name="spacing" type="number" min="0" max="3600" placeholder="Auto"></label>
             </div>
             <label><input type="checkbox" name="replenish" checked> Pre-wave replenish</label>
-            <label><input type="checkbox" name="reslot"> Reslot heavy &amp; hot SKUs</label>
-            <label><input type="checkbox" name="night"> Night consolidation (22:00–06:00)</label>
+            <label><input type="checkbox" name="reslot"> Reslot heavy and hot SKUs</label>
+            <label><input type="checkbox" name="night"> Night consolidation (22:00 to 06:00)</label>
           </fieldset>
         </section>
         <p id="shift-note"></p>

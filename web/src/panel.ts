@@ -382,22 +382,24 @@ export class Panel {
     }
     el("shield").classList.toggle("on", s.shield_enabled);
     el("shield").textContent = s.shield_enabled ? "Shield on" : "Shield off";
-    const tiles: [string, string, string?][] = [
-      ["Putaways", String(k.completed_putaways)],
-      ["Orders", String(k.completed_orders), `${k.orders_per_hour.toFixed(0)}/h`],
-      ["Cycle", k.avg_order_cycle_s ? `${k.avg_order_cycle_s.toFixed(0)} s` : "—", k.late_orders ? `${k.late_orders} late` : undefined],
-      ["Active", String(s.active_tasks), k.awaiting_shipment ? `${k.awaiting_shipment} ship` : undefined],
-      ["Queue", String(k.queued_inbound), k.pending_tasks ? `${k.pending_tasks} pend` : undefined],
-      ["Loaded", `${(k.loaded_distance_ratio * 100).toFixed(0)}%`],
-      ["Battery", `${(k.avg_soc * 100).toFixed(0)}%`, k.charging_agents ? `${k.charging_agents} chg` : undefined],
+    const hero = `<div class="prop-hero">
+      <div class="prop-hero-item"><span>Putaways</span><b>${k.completed_putaways}</b></div>
+      <div class="prop-hero-item"><span>Orders</span><b>${k.completed_orders}<em>${k.orders_per_hour.toFixed(0)}/h</em></b></div>
+    </div>`;
+    const rows: [string, string, string?][] = [
+      ["Order cycle", k.avg_order_cycle_s ? `${k.avg_order_cycle_s.toFixed(0)} s` : "-", k.late_orders ? `${k.late_orders} late` : undefined],
+      ["Active tasks", String(s.active_tasks), k.awaiting_shipment ? `${k.awaiting_shipment} shipping` : undefined],
+      ["Inbound queue", String(k.queued_inbound), k.pending_tasks ? `${k.pending_tasks} pending` : undefined],
+      ["Loaded travel", `${(k.loaded_distance_ratio * 100).toFixed(0)}%`],
+      ["Battery", `${(k.avg_soc * 100).toFixed(0)}%`, k.charging_agents ? `${k.charging_agents} charging` : undefined],
       ["Energy", `${(k.total_energy_wh / 1000).toFixed(1)} kWh`],
-      ["Shield", String(k.safety_shield_triggers)],
-      ["Deadlocks", String(k.deadlocks_broken)],
-      ["Collisions", String(k.total_collisions), k.faulted_agents ? `${k.faulted_agents} fault` : undefined],
+      ["Shield triggers", String(k.safety_shield_triggers)],
+      ["Deadlocks broken", String(k.deadlocks_broken)],
+      ["Collisions", String(k.total_collisions), k.faulted_agents ? `${k.faulted_agents} faulted` : undefined],
       ["Free slots", String(k.free_rack_slots)],
     ];
-    el("kpis").innerHTML = tiles
-      .map(([label, value, sub]) => `<div class="prop-cell${label === "Collisions" && k.total_collisions ? " bad" : ""}"><span>${label}</span><b>${value}${sub ? `<em>${sub}</em>` : ""}</b></div>`)
+    el("kpis").innerHTML = hero + rows
+      .map(([label, value, sub]) => `<div class="prop-row${label === "Collisions" && k.total_collisions ? " bad" : ""}"><span>${label}</span><b>${value}${sub ? `<em>${sub}</em>` : ""}</b></div>`)
       .join("");
   }
 

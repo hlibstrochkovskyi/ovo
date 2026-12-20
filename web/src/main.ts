@@ -33,7 +33,7 @@ const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x181818);
+scene.background = new THREE.Color(0x0d0d0f);
 scene.add(new THREE.HemisphereLight(0xf3f8ff, 0xb9c6d6, 1.94));
 const sun = new THREE.DirectionalLight(0xfff4e3, 1.91);
 sun.position.set(-0.49, -0.63, 1);

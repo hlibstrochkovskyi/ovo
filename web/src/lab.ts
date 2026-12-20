@@ -139,7 +139,7 @@ class Replay {
     }
     this.lidar.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(32 * 6), 3));
     this.lidar.frustumCulled = false;
-    this.scene.background = new THREE.Color(0x1a1a1a);
+    this.scene.background = new THREE.Color(0x0d0d0f);
     this.scene.add(
       light,
       new THREE.HemisphereLight(0xf3f8ff, 0xb9c6d6, 1.94),
