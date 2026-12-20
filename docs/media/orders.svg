@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="912" height="286" viewBox="0 0 912 286" role="img" aria-labelledby="title description">
+  <title id="title">Mean outbound orders shipped out of 24</title>
+  <desc id="description">All four models led with 20 forklifts. The router alone led with 40 and 60. Each value averages two runs.</desc>
+  <style>
+    text { font: 18px Arial, sans-serif; fill: #edf2f6; font-variant-numeric: tabular-nums }
+    .heading { font-weight: bold }
+    .best { fill: #ffc044; font-weight: bold }
+    .track { fill: #33404b }
+    .bar { fill: #97aec1 }
+  </style>
+  <rect width="912" height="286" fill="#172029" rx="12"/>
+  <path d="M24 55H888" stroke="#43505c"/>
+  <text x="24" y="36" class="heading">Policy</text>
+  <text x="24" y="91">Heuristics</text>
+  <text x="24" y="133">Router only</text>
+  <text x="24" y="175">Dispatcher + slotter</text>
+  <text x="24" y="217">Pilot only</text>
+  <text x="24" y="259">All four models</text>
+  <g transform="translate(220 0)">
+    <text y="36" class="heading">20 forklifts</text>
+    <rect class="track" y="78" width="156" height="13" rx="3"/>
+    <rect class="bar" y="78" width="78" height="13" rx="3"/>
+    <text x="206" y="91" text-anchor="end">12</text>
+    <rect class="track" y="120" width="156" height="13" rx="3"/>
+    <rect class="bar" y="120" width="91" height="13" rx="3"/>
+    <text x="206" y="133" text-anchor="end">14</text>
+    <rect class="track" y="162" width="156" height="13" rx="3"/>
+    <rect class="bar" y="162" width="94.25" height="13" rx="3"/>
+    <text x="206" y="175" text-anchor="end">14.5</text>
+    <rect class="track" y="204" width="156" height="13" rx="3"/>
+    <rect class="bar" y="204" width="97.5" height="13" rx="3"/>
+    <text x="206" y="217" text-anchor="end">15</text>
+    <rect class="track" y="246" width="156" height="13" rx="3"/>
+    <rect class="best" y="246" width="110.5" height="13" rx="3"/>
+    <text x="206" y="259" text-anchor="end" class="best">17</text>
+  </g>
+  <g transform="translate(450 0)">
+    <text y="36" class="heading">40 forklifts</text>
+    <rect class="track" y="78" width="156" height="13" rx="3"/>
+    <rect class="bar" y="78" width="104" height="13" rx="3"/>
+    <text x="206" y="91" text-anchor="end">16</text>
+    <rect class="track" y="120" width="156" height="13" rx="3"/>
+    <rect class="best" y="120" width="110.5" height="13" rx="3"/>
+    <text x="206" y="133" text-anchor="end" class="best">17</text>
+    <rect class="track" y="162" width="156" height="13" rx="3"/>
+    <rect class="bar" y="162" width="107.25" height="13" rx="3"/>
+    <text x="206" y="175" text-anchor="end">16.5</text>
+    <rect class="track" y="204" width="156" height="13" rx="3"/>
+    <rect class="bar" y="204" width="87.75" height="13" rx="3"/>
+    <text x="206" y="217" text-anchor="end">13.5</text>
+    <rect class="track" y="246" width="156" height="13" rx="3"/>
+    <rect class="bar" y="246" width="104" height="13" rx="3"/>
+    <text x="206" y="259" text-anchor="end">16</text>
+  </g>
+  <g transform="translate(680 0)">
+    <text y="36" class="heading">60 forklifts</text>
+    <rect class="track" y="78" width="156" height="13" rx="3"/>
+    <rect class="bar" y="78" width="91" height="13" rx="3"/>
+    <text x="206" y="91" text-anchor="end">14</text>
+    <rect class="track" y="120" width="156" height="13" rx="3"/>
+    <rect class="best" y="120" width="126.75" height="13" rx="3"/>
+    <text x="206" y="133" text-anchor="end" class="best">19.5</text>
+    <rect class="track" y="162" width="156" height="13" rx="3"/>
+    <rect class="bar" y="162" width="104" height="13" rx="3"/>
+    <text x="206" y="175" text-anchor="end">16</text>
+    <rect class="track" y="204" width="156" height="13" rx="3"/>
+    <rect class="bar" y="204" width="107.25" height="13" rx="3"/>
+    <text x="206" y="217" text-anchor="end">16.5</text>
+    <rect class="track" y="246" width="156" height="13" rx="3"/>
+    <rect class="bar" y="246" width="107.25" height="13" rx="3"/>
+    <text x="206" y="259" text-anchor="end">16.5</text>
+  </g>
+</svg>
