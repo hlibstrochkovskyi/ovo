@@ -93,15 +93,37 @@ button.primary.on::before { width: 2px; height: 7px; border: solid currentColor;
   position: fixed; inset: 0 0 auto; height: var(--header); gap: 16px; padding: 0 14px;
   border-bottom: 1px solid var(--line); background: var(--chrome);
 }
-.brand { gap: 8px; min-width: 0; margin-right: auto; white-space: nowrap; }
+.brand { gap: 10px; min-width: 0; margin-right: auto; white-space: nowrap; }
 .app-mark {
-  display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 6px;
-  background: var(--surface); border: 1px solid var(--line-strong); color: var(--text);
+  display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 6px;
+  background: var(--surface); border: 1px solid var(--line); perspective: 72px; flex: none;
 }
-.brand b { font-size: 13px; font-weight: 600; letter-spacing: -0.01em; }
-.brand .sep { color: var(--dim); font-weight: 400; }
+.logo-cube {
+  position: relative; width: 10px; height: 10px;
+  transform-style: preserve-3d;
+  animation: logo-spin 11s linear infinite;
+}
+.logo-cube i {
+  position: absolute; inset: 0; display: block;
+  border: 1px solid rgba(237, 237, 240, 0.82);
+  background: rgba(255, 255, 255, 0.04);
+  backface-visibility: visible;
+}
+.logo-cube i:nth-child(1) { transform: translateZ(5px); }
+.logo-cube i:nth-child(2) { transform: rotateY(180deg) translateZ(5px); }
+.logo-cube i:nth-child(3) { transform: rotateY(90deg) translateZ(5px); }
+.logo-cube i:nth-child(4) { transform: rotateY(-90deg) translateZ(5px); }
+.logo-cube i:nth-child(5) { transform: rotateX(90deg) translateZ(5px); background: rgba(255, 255, 255, 0.1); }
+.logo-cube i:nth-child(6) { transform: rotateX(-90deg) translateZ(5px); }
+@keyframes logo-spin {
+  from { transform: rotateX(-26deg) rotateY(0deg); }
+  to { transform: rotateX(-26deg) rotateY(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .logo-cube { animation: none; transform: rotateX(-26deg) rotateY(38deg); }
+}
 #world-name { font-weight: 500; font-size: 12.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
-.brand small { color: var(--muted); font-size: 11.5px; margin-left: 4px; }
+.brand small { color: var(--muted); font-size: 11.5px; }
 .link { width: 6px; height: 6px; border-radius: 50%; background: var(--bad); flex: none; }
 .link.on { background: var(--good); }
 .transport { gap: 10px; }
@@ -340,7 +362,7 @@ button.primary.on::before { width: 2px; height: 7px; border: solid currentColor;
 }
 @media (max-width: 870px) {
   .bar { gap: 8px; padding-inline: 10px; }
-  #world-name, .brand .sep, #fit-view span { display: none; }
+  #world-name, #fit-view span { display: none; }
 }
 @media (max-width: 760px) {
   body, body.inspecting { --inspector: 0px; --rail: 0px; --header: 44px; }
