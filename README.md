@@ -36,11 +36,11 @@ Forklift **006** picks up the pallet at **IN-03** about 2½ minutes into the shi
 
 ## What the forklift sees
 
-![Forklift 016 drives alongside a rack and stops. Red lidar rays end at stored pallets and shorten as forklift 035 passes. The blue line shows the planned route.](docs/media/lidar.webp)
+![Overhead view of forklift 016 scanning the bottom rack level. Red dots mark hits on pallets, rack posts and passing forklift 035.](docs/media/lidar-ground-level.webp)
 
-Click a forklift to see its route in blue and **32 lidar rays** in red. Watch the rays from **016** stop at the pallets along the rack, then shorten on the other side as **035** passes. The clip runs at 2× speed.
+This 2× replay hides the upper shelves so you can see the gaps between pallets. **Red dots mark where the rays hit.** Watch the dots move along the rack as **016** drives past, then trace **035** as it passes below.
 
-The [viewer](crates/ovo-server/src/lib.rs) and [pilot](crates/ovo-sim/src/nn.rs) share the same [12 m scan](crates/ovo-sim/src/collision.rs). Each ray measures the first obstacle **40 cm above the floor**. A low load blocks the truck’s own forward view. Lift it above that height and the rays pass underneath.
+Click a forklift in the [viewer](crates/ovo-server/src/lib.rs) to see its route in blue and the same [32 lidar rays](crates/ovo-sim/src/collision.rs) the [pilot](crates/ovo-sim/src/nn.rs) uses. Each ray travels up to **12 m** at **40 cm above the floor**. A low load blocks the truck’s forward view. Lift it above the scan and the rays pass underneath.
 
 The [driving network](models/warehouse_pilot.json) takes 52 inputs $x$, including lidar readings, truck motion and target position. It predicts two corrections $f_\theta(x)$, one for speed and one for steering. The pilot scales them and adds them to the controller’s normalized command $u_0$.
 
