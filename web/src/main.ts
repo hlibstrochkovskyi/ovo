@@ -4,6 +4,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { api, decodeFrames, runPrefix, type Telemetry } from "./api";
 import { Analytics } from "./analysis";
 import { Fleet } from "./fleet";
+import { initLogoCube } from "./logo";
 import { cargo } from "./model";
 import { Obstacles } from "./obstacles";
 import { Panel } from "./panel";
@@ -12,6 +13,7 @@ import { Warehouse } from "./warehouse";
 import "./style.css";
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+initLogoCube();
 initCustomSelects();
 
 if (runPrefix) {
