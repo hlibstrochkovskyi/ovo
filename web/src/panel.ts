@@ -381,13 +381,13 @@ export class Panel {
       badge.textContent = hasFullAi ? "All RL" : parts.length ? parts.join(" · ") : "Heuristic";
     }
     el("shield").classList.toggle("on", s.shield_enabled);
-    el("shield").textContent = s.shield_enabled ? "Shield: ON" : "Shield: OFF";
+    el("shield").textContent = s.shield_enabled ? "Shield on" : "Shield off";
     const tiles: [string, string, string?][] = [
       ["Putaways", String(k.completed_putaways)],
       ["Orders", String(k.completed_orders), `${k.orders_per_hour.toFixed(0)}/h`],
-      ["Cycle", k.avg_order_cycle_s ? `${k.avg_order_cycle_s.toFixed(0)}s` : "—", k.late_orders ? `${k.late_orders} late` : undefined],
-      ["Queue", String(k.queued_inbound), `${k.pending_tasks} pend`],
+      ["Cycle", k.avg_order_cycle_s ? `${k.avg_order_cycle_s.toFixed(0)} s` : "—", k.late_orders ? `${k.late_orders} late` : undefined],
       ["Active", String(s.active_tasks), k.awaiting_shipment ? `${k.awaiting_shipment} ship` : undefined],
+      ["Queue", String(k.queued_inbound), k.pending_tasks ? `${k.pending_tasks} pend` : undefined],
       ["Loaded", `${(k.loaded_distance_ratio * 100).toFixed(0)}%`],
       ["Battery", `${(k.avg_soc * 100).toFixed(0)}%`, k.charging_agents ? `${k.charging_agents} chg` : undefined],
       ["Energy", `${(k.total_energy_wh / 1000).toFixed(1)} kWh`],
@@ -397,7 +397,7 @@ export class Panel {
       ["Free slots", String(k.free_rack_slots)],
     ];
     el("kpis").innerHTML = tiles
-      .map(([label, value, sub]) => `<div class="kpi${label === "Collisions" && k.total_collisions ? " bad" : ""}"><span>${label}</span><b>${value}</b>${sub ? `<i>${sub}</i>` : ""}</div>`)
+      .map(([label, value, sub]) => `<div class="prop-cell${label === "Collisions" && k.total_collisions ? " bad" : ""}"><span>${label}</span><b>${value}${sub ? `<em>${sub}</em>` : ""}</b></div>`)
       .join("");
   }
 

@@ -57,10 +57,10 @@
   font-size: 11px;
 }
 #lab button.run {
-  background: var(--good);
-  color: #091812;
-  border-color: transparent;
-  font-weight: 650;
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+  font-weight: 600;
 }
 #lab button:disabled {
   opacity: 0.4;
@@ -123,7 +123,7 @@
 }
 .lab-models strong,
 #lab-result th:first-child {
-  color: #73cef8;
+  color: var(--accent);
 }
 .lab-models label:last-child strong,
 #lab-result tr:last-child th {
@@ -144,7 +144,7 @@
   position: absolute;
   inset: 0 auto 0 50%;
   width: 1px;
-  background: #51657c;
+  background: var(--line-strong);
   pointer-events: none;
 }
 #lab-caption {
@@ -157,9 +157,10 @@
 #lab-caption span {
   justify-self: start;
   margin-inline: 12px;
-  padding: 5px 8px;
-  background: #0b141ee0;
-  color: #d5e4ef;
+  padding: 4px 8px;
+  background: rgba(20, 20, 20, 0.88);
+  color: var(--text);
+  border: 1px solid var(--line);
   border-radius: 3px;
 }
 .lab-player {
@@ -206,9 +207,10 @@
   margin-top: 7px;
 }
 #lab-message {
-  padding: 7px 16px;
-  background: #1b2b39;
-  color: #c0d8e6;
+  padding: 6px 12px;
+  background: var(--chrome);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
 }
 #lab-log {
   overflow-wrap: anywhere;

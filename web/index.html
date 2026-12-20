@@ -3,48 +3,49 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23e0a83a' d='M1 6 12 0l11 6-11 6zM1 9l10 5v10L1 18zm12 5 10-5v9l-10 6z'/%3E%3C/svg%3E" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%232680eb' d='M1 6 12 0l11 6-11 6zM1 9l10 5v10L1 18zm12 5 10-5v9l-10 6z'/%3E%3C/svg%3E" />
     <title>OVO</title>
   </head>
   <body>
     <main class="viewport">
       <canvas id="view" aria-label="Warehouse simulation"></canvas>
       <div class="reference" aria-hidden="true">
-        <svg id="axes" width="64" height="64" viewBox="-32 -32 64 64">
-          <g stroke-width="1.6" stroke-linecap="round">
-            <line stroke="#e07b67"/><line stroke="#4cc394"/><line stroke="#5aa9e6"/>
+        <svg id="axes" width="58" height="58" viewBox="-29 -29 58 58">
+          <g stroke-width="1.5" stroke-linecap="round">
+            <line stroke="#d75a5a"/><line stroke="#4eb585"/><line stroke="#4b94e6"/>
           </g>
-          <circle r="2" fill="#d8dee8"/>
-          <text fill="#e07b67">X</text><text fill="#4cc394">Y</text><text fill="#5aa9e6">Z</text>
+          <circle r="1.8" fill="#cccccc"/>
+          <text fill="#d75a5a">X</text><text fill="#4eb585">Y</text><text fill="#4b94e6">Z</text>
         </svg>
         <span id="scale" hidden></span>
       </div>
     </main>
     <header class="bar">
       <div class="brand">
-        <svg width="18" height="19" viewBox="0 0 24 24" fill="#e0a83a" aria-hidden="true">
-          <path d="M1 6 12 0l11 6-11 6zM1 9l10 5v10L1 18zm12 5 10-5v9l-10 6z"/>
-        </svg>
-        <b>OVO</b><span id="world-name"></span><small id="fleet-size"></small>
+        <span class="app-mark" aria-hidden="true">OV</span>
+        <span id="world-name"></span>
+        <small id="fleet-size"></small>
       </div>
       <div class="transport">
         <span id="link" class="link"></span>
         <div class="clock"><b id="clock">00:00:00</b><small id="tick">0</small></div>
-        <button id="play" class="primary">Run</button>
-        <button id="step" title="Advance 1 s">+1s</button>
-        <select id="speed" title="Speed"></select>
+        <div class="transport-group">
+          <button id="play" class="primary">Run</button>
+          <button id="step" title="Advance 1 s">+1s</button>
+          <select id="speed" title="Speed"></select>
+        </div>
       </div>
       <div class="views">
         <button id="fit-view" title="Fit view" aria-label="Fit view"><svg viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg><span>Fit</span></button>
         <button id="view-mode">2D</button>
-        <button id="tools" title="Panel" aria-label="Panel" aria-expanded="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="1.5"/><path d="M12 3v14"/></svg></button>
+        <button id="tools" title="Inspector" aria-label="Inspector" aria-expanded="true"><svg viewBox="0 0 20 20"><rect x="2" y="3" width="16" height="14" rx="1.5"/><path d="M12 3v14"/></svg></button>
       </div>
     </header>
     <aside class="side">
       <div id="model-warning" hidden></div>
       <nav class="tabs" id="workspace-tabs" hidden aria-label="Workspace">
         <div class="tab-group">
-          <button id="operations-tab" aria-pressed="true">Ops</button>
+          <button id="operations-tab" aria-pressed="true">Properties</button>
           <button id="analysis-tab" aria-pressed="false">Analysis</button>
         </div>
         <div class="tab-links">
@@ -55,131 +56,160 @@
       </nav>
       <a id="return-live" href="/" hidden>Studio run · Return</a>
       <div id="analysis" hidden>
-        <section>
-          <div class="shift-row"><h3>Overlay</h3><small id="sample"></small></div>
-          <select id="layer" aria-label="Map overlay">
-            <option value="route">Routes &amp; locks</option>
-            <option value="waiting">Wait time</option>
-            <option value="moving">Travel time</option>
-            <option value="idle">Idle time</option>
-            <option value="shield">Shield triggers</option>
-            <option value="picks">Pick density</option>
-            <option value="none">None</option>
-          </select>
-          <div id="layer-key"></div>
-          <label class="sweep-label"><input type="checkbox" id="sweep" checked /> Sweep 1.5 s</label>
-        </section>
-        <section>
-          <div class="shift-row"><h3>Telemetry</h3><a href="/api/sim/history.csv" download>CSV</a></div>
-          <select id="series" aria-label="Metric">
-            <option value="waiting_agents">Waiting</option>
-            <option value="orders_per_hour">Orders / h</option>
-            <option value="putaways_per_hour">Putaways / h</option>
-            <option value="pending_tasks">Pending tasks</option>
-            <option value="avg_order_cycle_s">Cycle · s</option>
-            <option value="charging_agents">Charging</option>
-            <option value="energy_per_transfer_wh">Wh / move</option>
-            <option value="avg_retrieval_height_m">Pick height · m</option>
-            <option value="safety_shield_triggers">Shield</option>
-          </select>
-          <div id="trend"></div>
-          <div id="traffic-totals"></div>
-        </section>
-        <section><h3>Active waits</h3><div id="blockers"></div></section>
-        <section>
-          <h3>Cycle · min</h3><div id="cycle-dist" class="dist"></div>
-          <h3>Battery · %</h3><div id="battery-dist" class="dist"></div>
-        </section>
-        <section>
-          <div class="shift-row"><h3>Zones</h3><a href="/api/sim/analysis" download="ovo-analysis.json">JSON</a></div>
-          <div id="zone-stats"></div>
-        </section>
+        <details class="sec" open>
+          <summary><span>Overlay</span><small id="sample"></small></summary>
+          <div class="sec-body">
+            <select id="layer" aria-label="Map overlay">
+              <option value="route">Routes &amp; locks</option>
+              <option value="waiting">Wait time</option>
+              <option value="moving">Travel time</option>
+              <option value="idle">Idle time</option>
+              <option value="shield">Shield triggers</option>
+              <option value="picks">Pick density</option>
+              <option value="none">None</option>
+            </select>
+            <div id="layer-key"></div>
+            <label class="sweep-label"><input type="checkbox" id="sweep" checked /> Footprint sweep (1.5 s)</label>
+          </div>
+        </details>
+        <details class="sec" open>
+          <summary><span>Telemetry</span><a href="/api/sim/history.csv" download>CSV</a></summary>
+          <div class="sec-body">
+            <select id="series" aria-label="Metric">
+              <option value="waiting_agents">Waiting</option>
+              <option value="orders_per_hour">Orders / h</option>
+              <option value="putaways_per_hour">Putaways / h</option>
+              <option value="pending_tasks">Pending tasks</option>
+              <option value="avg_order_cycle_s">Cycle (s)</option>
+              <option value="charging_agents">Charging</option>
+              <option value="energy_per_transfer_wh">Wh / move</option>
+              <option value="avg_retrieval_height_m">Pick height (m)</option>
+              <option value="safety_shield_triggers">Shield</option>
+            </select>
+            <div id="trend"></div>
+            <div id="traffic-totals" class="prop-list"></div>
+          </div>
+        </details>
+        <details class="sec" open>
+          <summary><span>Active Waits</span></summary>
+          <div class="sec-body"><div id="blockers"></div></div>
+        </details>
+        <details class="sec" open>
+          <summary><span>Distributions</span></summary>
+          <div class="sec-body">
+            <div class="sub-label">Cycle (min)</div>
+            <div id="cycle-dist" class="dist"></div>
+            <div class="sub-label">Battery (%)</div>
+            <div id="battery-dist" class="dist"></div>
+          </div>
+        </details>
+        <details class="sec" open>
+          <summary><span>Zones</span><a href="/api/sim/analysis" download="ovo-analysis.json">JSON</a></summary>
+          <div class="sec-body"><div id="zone-stats" class="prop-list"></div></div>
+        </details>
       </div>
       <div id="operations">
-      <section>
-        <h3>Metrics</h3>
-        <div id="kpis" class="kpis"></div>
-        <div id="shift-summary" hidden>
-          <div class="shift-row"><b id="shift-state"></b><span id="shift-time"></span></div>
-          <progress id="shift-progress" aria-label="Shift progress"></progress>
-          <div id="shift-parameters"></div>
-          <div class="shift-row"><span>In</span><b id="shift-in"></b></div>
-          <div class="shift-row"><span>Out</span><b id="shift-out"></b></div>
-          <div id="shift-shortage"></div>
-          <div id="shift-operations"></div>
-        </div>
-        <div class="seg">
-          <button id="shift-action" hidden>Shift</button>
-          <a class="recording" href="/api/sim/recording" download="ovo-recording.json" title="Export session recording">Export</a>
-        </div>
-      </section>
-      <section>
-        <div class="shift-row"><h3>Control</h3><small id="ai-badge" class="mono-badge"></small></div>
-        <div class="seg3">
-          <button id="ai-heuristic">Heuristic</button>
-          <button id="ai-router">RL Router</button>
-          <button id="ai-stack">Full RL</button>
-        </div>
-        <div class="seg3">
-          <button id="pilot-algorithm">Algo</button>
-          <button id="pilot-rl">RL Full</button>
-          <button id="pilot-maneuver">RL Transit</button>
-        </div>
-        <div class="seg">
-          <button id="shield">Shield</button>
-          <label class="file">Load JSON…<input id="pilot-file" type="file" accept=".json,application/json" /></label>
-        </div>
-      </section>
-      <section>
-        <h3>Inbound &amp; Fleet</h3>
-        <div class="seg">
-          <button id="inbound-6">+6 pallets</button>
-          <button id="inbound-24">+24 pallets</button>
-        </div>
-        <form id="find" class="find"><input id="find-id" type="number" min="0" placeholder="Unit #" /><button>Inspect</button></form>
-        <details id="dock-details">
-          <summary>Docks</summary>
-          <div id="dock-content"></div>
+        <details class="sec" open>
+          <summary><span>Session</span></summary>
+          <div class="sec-body">
+            <div id="kpis" class="prop-grid"></div>
+          </div>
         </details>
-      </section>
-      <section>
-        <h3>Obstacles</h3>
-        <div class="seg">
-          <select id="obstacle-size" aria-label="Obstacle size">
-            <option value="box">Box · 1.2m</option>
-            <option value="spill">Spill · 2.4m</option>
-            <option value="cleaning">Zone · 4.0m</option>
-          </select>
-          <select id="obstacle-duration" aria-label="Duration">
-            <option value="60">1 min</option>
-            <option value="300">5 min</option>
-            <option value="0">Manual</option>
-          </select>
+        <details class="sec" open>
+          <summary><span>Shift</span><span id="shift-time" class="sum-meta"></span></summary>
+          <div class="sec-body">
+            <div id="shift-summary" hidden>
+              <div class="shift-row"><b id="shift-state"></b><span id="shift-parameters"></span></div>
+              <progress id="shift-progress" aria-label="Shift progress"></progress>
+              <div class="shift-row"><span>Inbound</span><b id="shift-in"></b></div>
+              <div class="shift-row"><span>Outbound</span><b id="shift-out"></b></div>
+              <div id="shift-shortage"></div>
+              <div id="shift-operations"></div>
+            </div>
+            <div class="btn-row">
+              <button id="shift-action" hidden>New Shift</button>
+              <a class="recording" href="/api/sim/recording" download="ovo-recording.json" title="Export session recording">Export</a>
+            </div>
+          </div>
+        </details>
+        <details class="sec" open>
+          <summary><span>Control</span><small id="ai-badge" class="sum-badge"></small></summary>
+          <div class="sec-body">
+            <div class="field-row">
+              <span class="field-label">Policy</span>
+              <div class="seg3">
+                <button id="ai-heuristic">Heuristic</button>
+                <button id="ai-router">Router</button>
+                <button id="ai-stack">Full RL</button>
+              </div>
+            </div>
+            <div class="field-row">
+              <span class="field-label">Pilot</span>
+              <div class="seg3">
+                <button id="pilot-algorithm">Algo</button>
+                <button id="pilot-rl">RL Full</button>
+                <button id="pilot-maneuver">Transit</button>
+              </div>
+            </div>
+            <div class="btn-row">
+              <button id="shield" class="toggle-btn">Shield</button>
+              <label class="file">Import…<input id="pilot-file" type="file" accept=".json,application/json" /></label>
+            </div>
+          </div>
+        </details>
+        <details class="sec" open>
+          <summary><span>Inbound &amp; Fleet</span></summary>
+          <div class="sec-body">
+            <div class="btn-row">
+              <button id="inbound-6">+6 Pallets</button>
+              <button id="inbound-24">+24 Pallets</button>
+            </div>
+            <form id="find" class="find"><input id="find-id" type="number" min="0" placeholder="Unit #" /><button>Inspect</button></form>
+            <details id="dock-details">
+              <summary>Docks</summary>
+              <div id="dock-content"></div>
+            </details>
+          </div>
+        </details>
+        <details class="sec">
+          <summary><span>Obstacles</span></summary>
+          <div class="sec-body">
+            <div class="btn-row">
+              <select id="obstacle-size" aria-label="Obstacle size">
+                <option value="box">Box · 1.2 m</option>
+                <option value="spill">Spill · 2.4 m</option>
+                <option value="cleaning">Zone · 4.0 m</option>
+              </select>
+              <select id="obstacle-duration" aria-label="Duration">
+                <option value="60">1 min</option>
+                <option value="300">5 min</option>
+                <option value="0">Manual</option>
+              </select>
+            </div>
+            <button id="obstacle-drop" class="wide">Place Obstacle</button>
+            <ul id="obstacle-list" class="obstacles"></ul>
+          </div>
+        </details>
+        <div class="legend">
+          <span><i style="background:#2d9d78"></i>Normal</span>
+          <span><i style="background:#8b7ad8"></i>Yield</span>
+          <span><i style="background:#e68619"></i>Shield</span>
+          <span><i style="background:#38a9c4"></i>Charge</span>
+          <span><i style="background:#d7373f"></i>Fault</span>
         </div>
-        <button id="obstacle-drop" class="wide">Place</button>
-        <ul id="obstacle-list" class="obstacles"></ul>
-      </section>
-      <section class="legend">
-        <h3>Signals</h3>
-        <span><i style="background:#34c38f"></i>ok</span>
-        <span><i style="background:#9d86e8"></i>yield</span>
-        <span><i style="background:#e0a83a"></i>shield</span>
-        <span><i style="background:#38bcd4"></i>charge</span>
-        <span><i style="background:#e5534b"></i>fault</span>
-      </section>
       </div>
     </aside>
     <dialog id="shift-dialog" aria-labelledby="shift-heading">
       <form id="shift-form">
-        <header><h2 id="shift-heading">Shift</h2><button id="shift-close" type="button" aria-label="Close">×</button></header>
+        <header><h2 id="shift-heading">New Shift</h2><button id="shift-close" type="button" aria-label="Close">×</button></header>
         <div class="shift-fields">
           <label>Start<input name="start" type="time" required value="09:00"></label>
           <label>Duration (min)<input name="minutes" type="number" min="1" max="4320" value="60" required></label>
-          <label>In / h<input name="inbound" type="number" step="any" min="0" value="40" required></label>
-          <label>Out / h<input name="outbound" type="number" step="any" min="0" value="40" required></label>
+          <label>Inbound / h<input name="inbound" type="number" step="any" min="0" value="40" required></label>
+          <label>Outbound / h<input name="outbound" type="number" step="any" min="0" value="40" required></label>
         </div>
         <div class="shift-fields">
-          <label>Init fill (%)<input name="fill" type="number" min="0" max="90" value="30" step="any" required></label>
+          <label>Initial fill (%)<input name="fill" type="number" min="0" max="90" value="30" step="any" required></label>
           <label>SKUs<input name="skus" type="number" min="1" max="4294967295" value="400" required></label>
           <label>Seed<input name="seed" type="number" min="0" max="9007199254740991" value="7" required></label>
         </div>
@@ -192,7 +222,7 @@
               <label>Charge gap (s)<input name="spacing" type="number" min="0" max="3600" placeholder="Auto"></label>
             </div>
             <label><input type="checkbox" name="replenish" checked> Pre-wave replenish</label>
-            <label><input type="checkbox" name="reslot"> Reslot heavy / hot SKUs</label>
+            <label><input type="checkbox" name="reslot"> Reslot heavy &amp; hot SKUs</label>
             <label><input type="checkbox" name="night"> Night consolidation (22:00–06:00)</label>
           </fieldset>
         </section>

@@ -53,10 +53,10 @@
   font-family: inherit;
 }
 #studio .launch {
-  background: var(--good);
-  color: #091812;
-  border-color: transparent;
-  font-weight: 650;
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+  font-weight: 600;
 }
 #studio button:disabled {
   opacity: 0.4;
@@ -75,7 +75,7 @@
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto auto;
   min-height: 0;
-  background: #0e131a;
+  background: var(--bg);
 }
 .drawing-tools {
   padding: 9px 14px;
@@ -206,15 +206,17 @@ body > a {
 }
 #return-live:not([hidden]) {
   display: block;
-  padding: 8px 14px;
-  font-size: 12px;
-  background: #193447;
+  padding: 6px 10px;
+  font-size: 11px;
+  background: var(--panel-head);
+  border-bottom: 1px solid var(--line);
 }
 #studio-state {
-  background: #1b2b39;
-  padding: 6px 14px;
-  color: #b5ccdc;
-  font-size: 12px;
+  background: var(--chrome);
+  border-top: 1px solid var(--line);
+  padding: 6px 12px;
+  color: var(--muted);
+  font-size: 11px;
   max-height: 10dvh;
   overflow: auto;
 }
