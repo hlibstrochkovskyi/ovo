@@ -80,12 +80,7 @@ The [pilot](training/train_pilot.py) first copies an expert controller. Then it 
 
 The [fleet trainer](training/train_macro.py) scores dispatch, storage and routing over a whole shift. In the physical simulation, each shipped order or pallet put away earns one point. If $`N`$ is their combined count, the score is
 
-```math
-\begin{aligned}
-R &= N - 0.5T - W/600 - D/40 \\[2pt]
-  &\quad - 2\ln(1 + H/20) - 50K
-\end{aligned}
-```
+$$R = N - 0.5T - \frac{W}{600} - \frac{D}{40} - 2\ln\left(1 + \frac{H}{20}\right) - 50K$$
 
 The penalties cover late orders $`T`$, combined seconds waiting in traffic $`W`$, deadlocks broken $`D`$, safety interventions $`H`$ and collisions $`K`$. Ten trucks waiting one minute each cost one point, cancelling the gain from one extra shipment.
 
