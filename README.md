@@ -17,7 +17,11 @@ cargo run --release -p ovo-server -- \
   serve --shift-plan examples/peak-shift.json
 ~~~
 
-Open [127.0.0.1:8787](http://127.0.0.1:8787). The [64-truck shift](examples/peak-shift.json) starts paused. Choose **Full RL** under **Control** to use the models in the clips, then press **Run**. Try **8×** for the first minute. Click a truck to see its route and lidar readings.
+Open [127.0.0.1:8787](http://127.0.0.1:8787). The [64-truck shift](examples/peak-shift.json) starts paused. Choose **Full RL** under **Control** to load all four models before pressing **Run**. Try **8×** for the first minute.
+
+![Overhead view of forklifts carrying pallets through two cross aisles, turning into rack aisles and waiting for traffic](docs/media/fleet.webp)
+
+Six minutes into the shift, two loaded trucks head up the same aisle on the left. The first turns right and the second turns left one row earlier. The clip runs at 5× speed.
 
 ## Follow pallet 1744
 
@@ -28,26 +32,41 @@ Open [127.0.0.1:8787](http://127.0.0.1:8787). The [64-truck shift](examples/peak
 
 About 80 seconds into the shift, forklift **006** picks up the pallet at dock **IN-02**. After another 53 seconds, it sets the load on the top shelf, **4.5 m** above the floor. The clips show the pickup at 2× speed and the lift at 5×.
 
-## How the fleet makes decisions
+## What the forklift sees
 
-The **dispatcher** chooses a job, the **slotter** picks a storage location, the **router** finds a path and the **pilot** steers the truck. You can switch each one from hand-written rules to a trained model independently.
+![Forklift 016 passes another truck and turns into an aisle. Red lidar rays shorten as the other truck and racks come into range. The blue line traces the planned route.](docs/media/lidar.webp)
 
-Consider two jobs. One pickup is 15 m farther away but has one extra point of priority. All else equal, the [default dispatcher](crates/ovo-sim/src/wms.rs) gives the farther job a five-point lead.
+Click a forklift to see its planned route in blue and **32 lidar rays** in red. Watch the rays from **016** shorten as **035** passes. The [viewer](crates/ovo-server/src/lib.rs) shows up to 15 m. The [pilot](crates/ovo-sim/src/nn.rs) uses a 12 m range. The clip runs at 2× speed.
+
+The pilot adjusts the driving controller’s speed and steering commands. A separate [safety check](crates/ovo-sim/src/shield.rs) looks ahead and can brake before a collision.
+
+## How the fleet picks a job
+
+The **dispatcher** assigns jobs, the **slotter** chooses storage locations and the [router](crates/ovo-sim/src/traffic.rs) plans around reserved lanes. Each can run with or without a learned model, independently of the pilot.
+
+At [tick 5971](docs/dispatch-5971.csv), forklift **035** had two pallets to choose from at dock IN-05. The [default dispatcher](crates/ovo-sim/src/wms.rs) scores each job using this rule.
 
 $$
 S = 20P + 35U - d - \frac{L}{4} - 12C
 $$
 
-Higher scores win. $P$ is priority, $U$ rises as the deadline approaches, and $C$ measures congestion in the destination aisle. The two distances are straight-line estimates in meters, $d$ to the pickup and $L$ from pickup to drop-off.
+Higher scores win. $P$ is priority, $U$ rises as the deadline approaches, and $C$ measures congestion in the destination aisle. The distances $d$ (to pickup) and $L$ (pickup to drop-off) are straight-line estimates in meters.
 
-The [trained dispatcher](models/dispatcher.json) adds $25\tanh(w^\top x + b)$ to each score. Its 16 inputs include battery charge, traffic at the pickup and how far away the other jobs are. The model can add or subtract at most 25 points per job. It can reverse that five-point decision, but it can’t overturn a lead of more than 50.
+The [trained dispatcher](models/dispatcher.json) adds $25\tanh(w^\top x + b)$ to each score. Its 16 inputs include battery charge, traffic at the pickup and the job’s distance relative to the other options. The correction stays within 25 points per job.
 
-The [router](crates/ovo-sim/src/traffic.rs) checks when a lane will be free and can penalize routes with upcoming reservations. The [pilot](crates/ovo-sim/src/nn.rs) uses 32 simulated lidar rays and the truck’s state to adjust speed and steering. A separate [safety check](crates/ovo-sim/src/shield.rs) looks ahead and can brake before a collision.
+| | Job 37 | Job 53 |
+| --- | ---: | ---: |
+| To pickup | 21.8 m | 20.6 m |
+| Loaded distance | 23.7 m | 45.5 m |
+| Base score | **18.68** | 13.04 |
+| With model | 16.82 | **17.96** |
+
+The rules favored job 37, which had a shorter loaded trip and a tighter deadline. With the model enabled, the truck took job 53.
 
 <details>
 <summary>How the models learn</summary>
 
-The [driving trainer](training/train_pilot.py) starts by copying an expert controller. Then it lets the learner drive and asks the expert what to do in the situations the learner gets itself into. This is called DAgger. [PPO fine-tuning](training/finetune_ppo.py) can then adjust the pilot using rewards from simulated maneuvers.
+The [pilot](training/train_pilot.py) first copies an expert controller. Then it drives and learns from the expert’s corrections, a method called DAgger. [PPO fine-tuning](training/finetune_ppo.py) can further adjust the pilot using rewards from simulated maneuvers.
 
 The [fleet trainer](training/train_macro.py) evaluates dispatch, storage and routing over whole shifts. In its evolution strategy, it nudges the weights in opposite directions and tests both versions on the same orders. Completing more jobs helps. Late orders, waiting, deadlocks, safety interventions and collisions all lower the score in the physical simulation.
 
