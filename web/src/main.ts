@@ -7,10 +7,12 @@ import { Fleet } from "./fleet";
 import { cargo } from "./model";
 import { Obstacles } from "./obstacles";
 import { Panel } from "./panel";
+import { initCustomSelects } from "./select";
 import { Warehouse } from "./warehouse";
 import "./style.css";
 
 THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+initCustomSelects();
 
 if (runPrefix) {
   document.querySelectorAll<HTMLAnchorElement>('a[href^="/api/"]').forEach(a => a.href = runPrefix + a.pathname);

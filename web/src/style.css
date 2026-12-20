@@ -112,9 +112,39 @@ button.primary.on::before { width: 2px; height: 7px; border: solid currentColor;
   display: flex; align-items: center; background: var(--well); border: 1px solid var(--line);
   border-radius: 8px; padding: 2px; gap: 2px;
 }
-.transport-group button, .transport-group select { border-color: transparent; height: 24px; border-radius: 6px; padding: 0 8px; font-size: 11.5px; }
-.transport-group select { padding-right: 22px; background-color: transparent; }
-.transport-group button:not(.primary):hover, .transport-group select:hover { background-color: var(--surface); border-color: transparent; }
+.transport-group button, .transport-group .ui-select { border-color: transparent; height: 24px; border-radius: 6px; padding: 0 8px; font-size: 11.5px; }
+.transport-group .ui-select { background: transparent; gap: 5px; }
+.transport-group button:not(.primary):hover, .transport-group .ui-select:hover, .transport-group .ui-select.open { background: var(--surface); border-color: transparent; }
+.transport-group :focus-visible { outline: none; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25); }
+
+.ui-select-native { display: none !important; }
+.ui-select {
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 8px;
+  text-align: left; width: auto;
+}
+.ui-select-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-chev { flex: none; color: var(--muted); transition: transform 0.12s ease; }
+.ui-select.open .ui-chev { transform: rotate(180deg); color: var(--text); }
+.ui-select.open { border-color: var(--line-strong); background: var(--surface-hover); }
+#analysis .ui-select, .btn-row .ui-select, .exp-side .ui-select, .lab-options .ui-select, .properties .ui-select { width: 100%; }
+#agent-fault .ui-select { flex: 1; min-width: 0; }
+.lab-models .ui-select { flex: 1; max-width: 280px; }
+
+.ui-menu {
+  position: fixed; z-index: 1000; padding: 4px; max-height: 260px; overflow: auto;
+  background: #161619; border: 1px solid rgba(255, 255, 255, 0.11); border-radius: 8px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(0, 0, 0, 0.4);
+  display: grid; gap: 1px;
+}
+.ui-menu-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  width: 100%; height: 26px; padding: 0 8px; border: 0; border-radius: 5px;
+  background: transparent; color: var(--muted); font-size: 12px; font-weight: 450;
+  text-align: left; white-space: nowrap; cursor: pointer;
+}
+.ui-menu-item:hover, .ui-menu-item:focus-visible { background: #242429; color: var(--text); outline: none; }
+.ui-menu-item.selected { color: #ffffff; font-weight: 500; }
+.ui-check { flex: none; color: #ededf0; }
 .views { gap: 5px; }
 .views button { background: transparent; border-color: transparent; color: var(--muted); height: 28px; }
 .views button:hover { background: var(--surface); color: var(--text); border-color: transparent; }
