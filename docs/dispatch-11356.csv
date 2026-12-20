@@ -1,0 +1,3 @@
+tick,forklift,task,source,destination,dist_to_start_m,task_length_m,urgency,priority,agent_soc,aisle_congestion,task_kind_code,source_aisle_congestion,pending_pressure,base_score,model_score
+11356,12,9,IN-05-S00,Z1-A002-B019L-L00-P00,24.529585,35.0891,10.0,2.0,0.62915736,0.0,0.0,0.0,0.84375,356.69815,356.4462
+11356,12,36,IN-05-S02,Z1-A002-B016R-L03-P01,25.416727,26.95631,10.0,2.0,0.62915736,0.0,0.0,0.0,0.84375,357.84421,351.517

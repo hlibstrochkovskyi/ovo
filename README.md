@@ -4,7 +4,7 @@
 
 OVO simulates autonomous forklifts sharing a warehouse. We ran 30 shifts to see how dispatch, storage, routing and driving decisions affect the number of orders shipped. With 20 trucks, the fleet shipped the most orders on average when all four models were enabled. With 40 or 60 trucks, enabling only the learned router worked best.
 
-![Three loaded forklifts passing each other between the racks and the shipping docks](docs/media/traffic.webp)
+![A loaded forklift reverses into the junction as two empty trucks turn toward the docks. Another truck waits between the racks.](docs/media/traffic.webp)
 
 The Rust engine advances in 50 ms steps. It tracks each truck’s steering, braking, fork height, load and battery. If a truck blocks an aisle, you can rewind the shift and see who was waiting for whom.
 
@@ -23,22 +23,24 @@ Open [127.0.0.1:8787](http://127.0.0.1:8787). The [64-truck shift](examples/peak
 
 ![Overhead view of forklifts carrying pallets through two cross aisles, turning into rack aisles and waiting for traffic](docs/media/fleet.webp)
 
-Six minutes into the shift, two loaded trucks head up the same aisle on the left. The first turns right and the second turns left one row earlier. The clip runs at 5× speed.
+About five minutes in, **014** comes down the center aisle with a load and turns toward the right side of the screen. On the left, **010** picks up a pallet at IN-02. The clip runs at 5× speed.
 
-## Follow pallet 1744
+## Follow pallet 1745
 
 <p>
-  <img src="docs/media/pickup.webp" width="49%" alt="Forklift 006 lines up with a pallet at IN-02, slides its forks underneath and reverses with the load">
+  <img src="docs/media/pickup.webp" width="49%" alt="Forklift 006 lines up with a pallet at IN-03, slides its forks underneath and reverses with the load">
   <img src="docs/media/putaway.webp" width="49%" alt="Forklift 006 turns in the aisle, raises the same pallet to the top shelf, sets it down and withdraws its forks">
 </p>
 
-About 80 seconds into the shift, forklift **006** picks up the pallet at dock **IN-02**. After another 53 seconds, it sets the load on the top shelf, **4.5 m** above the floor. The clips show the pickup at 2× speed and the lift at 5×.
+Forklift **006** picks up the pallet at **IN-03** about 2½ minutes into the shift. Just over two minutes later, it places the load on the top shelf, **4.5 m** above the floor. The clips show the pickup at 2× speed and the lift at 5×.
 
 ## What the forklift sees
 
-![Forklift 016 passes another truck and turns into an aisle. Red lidar rays shorten as the other truck and racks come into range. The blue line traces the planned route.](docs/media/lidar.webp)
+![Forklift 016 drives alongside a rack and stops. Red lidar rays end at stored pallets and shorten as forklift 035 passes. The blue line shows the planned route.](docs/media/lidar.webp)
 
-Click a forklift to see its planned route in blue and **32 lidar rays** in red. Watch the rays from **016** shorten as **035** passes. The [viewer](crates/ovo-server/src/lib.rs) shows up to 15 m. The [pilot](crates/ovo-sim/src/nn.rs) uses a 12 m range. The clip runs at 2× speed.
+Click a forklift to see its route in blue and **32 lidar rays** in red. Watch the rays from **016** stop at the pallets along the rack, then shorten on the other side as **035** passes. The clip runs at 2× speed.
+
+The [viewer](crates/ovo-server/src/lib.rs) and [pilot](crates/ovo-sim/src/nn.rs) share the same [12 m scan](crates/ovo-sim/src/collision.rs). Each ray measures the first obstacle **40 cm above the floor**. A low load blocks the truck’s own forward view. Lift it above that height and the rays pass underneath.
 
 The [driving network](models/warehouse_pilot.json) takes 52 inputs $x$, including lidar readings, truck motion and target position. It predicts two corrections $f_\theta(x)$, one for speed and one for steering. The pilot scales them and adds them to the controller’s normalized command $u_0$.
 
@@ -52,7 +54,7 @@ Each network output lies between −1 and 1, so it can change either command by 
 
 The **dispatcher** assigns jobs, the **slotter** chooses storage locations and the [router](crates/ovo-sim/src/traffic.rs) plans around reserved lanes. Each can run with or without a learned model, independently of the pilot.
 
-At [tick 5971](docs/dispatch-5971.csv), forklift **035** had two pallets to choose from at dock IN-05. The [default dispatcher](crates/ovo-sim/src/wms.rs) scores each job using this rule.
+At [tick 11356](docs/dispatch-11356.csv), forklift **012** had two pallets to choose from at dock IN-05. The [default dispatcher](crates/ovo-sim/src/wms.rs) scores each job using this rule.
 
 $$
 S = 20P + 35U - d - \frac{L}{4} - 12C
@@ -62,14 +64,14 @@ Higher scores win. $P$ is priority, $U$ rises as the deadline approaches, and $C
 
 The [trained dispatcher](models/dispatcher.json) adds $25\tanh(w^\top x + b)$ to each score. Its 16 inputs include battery charge, traffic at the pickup and the job’s distance relative to the other options. The correction stays within 25 points per job.
 
-| | Job 37 | Job 53 |
+| | Job 9 | Job 36 |
 | --- | ---: | ---: |
-| To pickup | 21.8 m | 20.6 m |
-| Loaded distance | 23.7 m | 45.5 m |
-| Base score | **18.68** | 13.04 |
-| With model | 16.82 | **17.96** |
+| To pickup | 24.5 m | 25.4 m |
+| Loaded distance | 35.1 m | 27.0 m |
+| Base score | 356.70 | **357.84** |
+| With model | **356.45** | 351.52 |
 
-The rules favored job 37, which had a shorter loaded trip and a tighter deadline. With the model enabled, the truck took job 53.
+Both jobs had the same priority and urgency. The shorter loaded trip gave job 36 a 1.15-point lead. The model subtracted 6.33 points from job 36 and just 0.25 from job 9, so job 9 won.
 
 <details>
 <summary>How the models learn and how a shift is scored</summary>
@@ -97,7 +99,7 @@ The [30 test runs](docs/shift-results.csv) cover three fleet sizes, five policie
 
 ![Mean orders shipped with 20, 40 and 60 forklifts. All four models led with 20 trucks. The router alone led with 40 and 60.](docs/media/orders.svg)
 
-With 60 trucks, changing only the router raised the average from **14 to 19.5**. With 20 trucks, all four models together did best. These results cover just two order schedules.
+With 20 trucks, all four models together raised the average from **12 to 17.5**. With 60 trucks, the router alone raised it from **14 to 19.5**. All 30 runs finished without collisions. These results cover just two order schedules.
 
 To repeat the [comparison](examples/full-ai-experiment.json) without the viewer, use Python 3 and the release build.
 
@@ -105,10 +107,10 @@ To repeat the [comparison](examples/full-ai-experiment.json) without the viewer,
 cargo build --release -p ovo-server
 python3 training/experiment.py \
   examples/full-ai-experiment.json \
-  --out training/runs/readme --jobs 3
+  --out training/runs/lidar-comparison --jobs 3
 ~~~
 
-Open `training/runs/readme/report.html` for the charts. The [experiment runner](training/experiment.py) also writes `runs.csv` and checks that every run with the same seed received the same orders.
+Open `training/runs/lidar-comparison/report.html` for the charts. The [experiment runner](training/experiment.py) also writes `runs.csv` and checks that every run with the same seed received the same orders.
 
 ## License
 
